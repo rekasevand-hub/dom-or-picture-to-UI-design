@@ -366,6 +366,91 @@ def _roundtrip(out: Path, design: dict, adapter, *, scale: float = 1.0, limit: i
     return report
 
 
+def _calibrate_once(out: Path, design: dict, adapter, readback: dict, *, scale: float) -> dict:
+    """DOM 真值 vs 回读的一次性校准（零 Token）。返回计划；没有 DOM 真值就跳过。
+
+    DOM 真值取 run 目录的 `00_dom.json`（采集端落的 `getBoundingClientRect()`）；
+    画板原点从适配器的首个 frame 位置推：`--origin-x` 在 image 管线里是 22000，
+    DOM 路线由 `src/main.py` 决定，所以这里不写死——用回读的 absolute 与设计稿 x
+    的中位差当作原点，避免把整页平移当成"漂移"。
+    """
+    from src.app.services.rendering.dom_readback_calibration import (
+        calibrate_design,
+    )
+
+    dom_path = out / "00_dom.json"
+    if not dom_path.is_file():
+        print("[cal ] 没有 00_dom.json，跳过校准")
+        return {"skipped": "no-dom-truth"}
+    dom_nodes = json.loads(dom_path.read_text(encoding="utf-8"))
+    origin = _infer_origin(design, readback)
+    plan = calibrate_design(design, dom_nodes, readback, origin=origin)
+    (out / "readback_calibration.json").write_text(
+        json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    counts = plan.get("counts") or {}
+    print(
+        "[cal ] origin=(%s,%s) compared=%s changes=%s skipped=%s applied=%s"
+        % (
+            origin[0],
+            origin[1],
+            counts.get("compared"),
+            counts.get("changes"),
+            counts.get("skipped"),
+            plan.get("applied"),
+        )
+    )
+    return plan
+
+
+def _infer_origin(design: dict, readback: dict) -> tuple[float, float]:
+    """用"回读 absolute − 设计稿 x/y"的中位数当画板原点。"""
+    deltas = []
+    measured = {}
+
+    def visit(node):
+        name = str(node.get("name") or "")
+        box = node.get("absolute")
+        if name and isinstance(box, dict):
+            measured.setdefault(name, []).append(box)
+        for child in node.get("children") or []:
+            if isinstance(child, dict):
+                visit(child)
+
+    for child in (readback or {}).get("children") or []:
+        if isinstance(child, dict):
+            visit(child)
+    used: dict[str, int] = {}
+    for element in design.get("elements") or []:
+        name = str(element.get("name") or "")
+        bucket = measured.get(name)
+        if not bucket:
+            continue
+        cursor = used.get(name, 0)
+        if cursor >= len(bucket):
+            continue
+        used[name] = cursor + 1
+        box = bucket[cursor]
+        try:
+            deltas.append(
+                (
+                    float(box.get("x")) - float(element.get("x") or 0),
+                    float(box.get("y")) - float(element.get("y") or 0),
+                )
+            )
+        except (TypeError, ValueError):
+            continue
+    if not deltas:
+        return (0.0, 0.0)
+
+    def median(values):
+        values.sort()
+        return round(values[len(values) // 2])
+
+    # 原点一般是个整数千位；取整避免把 21999.6 这种噪声带进真值比较
+    return (median([d[0] for d in deltas]), median([d[1] for d in deltas]))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -383,6 +468,11 @@ def main() -> int:
         "--screen-name",
         default=SCREEN_NAME,
         help="首个画板名与清理前缀（默认 Screen）",
+    )
+    ap.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="导出后按 DOM 真值做一次确定性回读校准，再重画一遍（默认关）",
     )
     ap.add_argument(
         "--readback-depth",
@@ -477,6 +567,23 @@ def main() -> int:
             encoding="utf-8",
         )
         print(f"[read ] 节点树已回写 {out / 'readback_tree.json'}")
+        calibration = None
+        if args.calibrate:
+            calibration = _calibrate_once(
+                out, design, adapter, tree, scale=args.scale
+            )
+            if calibration.get("applied"):
+                # 校准改的是设计稿几何，必须重新发射才生效：清掉旧画板再画一次。
+                adapter._send("remove_nodes_by_name", {"name": SCREEN_NAME, "prefix": True})
+                adapter.render_design(design)
+                tree = adapter._send(
+                    "get_node_tree",
+                    {"nodeId": adapter.frame_id, "depth": max(1, int(args.readback_depth))},
+                )
+                (out / "readback_tree_after_calibration.json").write_text(
+                    json.dumps(tree, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                print("[cal ] 校准已重画")
         try:
             image_report = adapter.image_fill_report(adapter.frame_id)
             (out / "image_report.json").write_text(

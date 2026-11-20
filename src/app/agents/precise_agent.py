@@ -1349,6 +1349,16 @@ class PreciseAgent:
             logger.info("人工框选像素底 %d 块已贴上（manual_crops.json）", added)
         # 无论直出还是 VLM 生成，image/avatar 元素按原截图裁剪回填真实像素
         backfill_design_image_crops(design, image)
+        # 逃生舱：采集期截下的 2× 透明 PNG 覆盖掉上面那层"从整页截图裁一块"的近似
+        # （裁剪会把节点背后的底色一起带进来，叠在渐变卡片上就是一块方块）。
+        if route == "dom":
+            from src.app.services.structure.escape_raster import (
+                backfill_escape_rasters,
+            )
+
+            escaped = backfill_escape_rasters(design, out)
+            if escaped:
+                logger.info("逃生舱位图回填 %d 块（超纲 CSS 原子）", escaped)
         if bool(getattr(cfg, "dom_network_asset_recovery", False)) and route == "dom":
             from src.app.services.structure.network_asset_recovery import (
                 recover_network_assets,

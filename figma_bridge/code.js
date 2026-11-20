@@ -736,6 +736,21 @@ function applyLetterSpacing(text, params) {
   }
 }
 
+// 装饰线：CSS 的 `text-decoration-line` 可以同时有下划线与删除线，Figma 的
+// TextNode.textDecoration 是**单值**枚举，只能挑一个落。优先级取删除线——
+// 它承载语义（原价 / 已失效），下划线多是链接的默认样式，丢掉损失更小。
+function applyTextDecoration(text, params) {
+  const raw = String((params && params.textDecoration) || "").toLowerCase();
+  if (!raw) return;
+  const value = raw.indexOf("line-through") >= 0
+    ? "STRIKETHROUGH"
+    : (raw.indexOf("underline") >= 0 ? "UNDERLINE" : "");
+  if (!value) return;
+  try {
+    text.textDecoration = value;
+  } catch (err) {}
+}
+
 async function createText(params) {
   validateParent(params);
   // 先解析字体再建节点：strict 失败时不留下未挂载的孤立文本节点。
@@ -784,6 +799,7 @@ async function createText(params) {
     } catch (err) {}
   }
   applyLetterSpacing(text, params);
+  applyTextDecoration(text, params);
   const textColor = hexToRgb(params.textColor);
   if (textColor) {
     text.fills = [{ type: "SOLID", color: textColor }];

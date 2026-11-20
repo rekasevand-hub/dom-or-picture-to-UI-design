@@ -200,6 +200,8 @@ def _style_from_node(
         boxShadow=node.get("boxShadow"),
         keep_page_color=keep_page_color,
         bg_under=bg_under,
+        textDecoration=node.get("textDecoration"),
+        bgPaint=node.get("bgPaint"),
     )
     font_style = str(node.get("fontStyle") or "").strip().lower()
     if font_style and font_style != "normal":
@@ -813,6 +815,27 @@ class DomProvider(BaseProvider):
             nodes = json.load(f)
         g = new_graph(ctx.image_path, ctx.image_w, ctx.image_h, "dom")
         rects = [_node_box(n, ctx.image_w, ctx.image_h) for n in nodes]
+        # 逃生舱子树：这些节点（及其后代）不参与矢量重建——原页面上那块像素已经被
+        # 2× 透明截图整块带走了（见 capture.capture_escape_rasters）。只跳过后代、
+        # 不跳过自己：自己要以 image 元素的形式落一个。
+        escape_nodes = {
+            i: n for i, n in enumerate(nodes) if str(n.get("escapePng") or "").strip()
+        }
+        escape_subtree: set[int] = set()
+        if escape_nodes:
+            children: dict[int, list[int]] = {}
+            for index, node in enumerate(nodes):
+                parent = node.get("pIdx")
+                if isinstance(parent, int):
+                    children.setdefault(parent, []).append(index)
+            stack = list(escape_nodes)
+            while stack:
+                current = stack.pop()
+                for child in children.get(current, []):
+                    if child in escape_subtree:
+                        continue
+                    escape_subtree.add(child)
+                    stack.append(child)
         # 站点 profile 可覆盖若干**经验阈值**；无 profile 时用的就是 DEFAULTS。
         # ctx.profile 优先（闭环搜索一次进程里试多组阈值，不走磁盘）。
         prof = ctx.profile if ctx.profile is not None else load_profile(ctx.url)
@@ -854,6 +877,8 @@ class DomProvider(BaseProvider):
         # 容器候选：语义角色 / 明显背景块 / 大区块(面积与占比见 DEFAULTS) /
         # 白底透明但带可见描边的空盒子（复选框、分页选中项、下拉选择框，见 _outlined_box）
         for i, n in enumerate(nodes):
+            if i in escape_nodes or i in escape_subtree:
+                continue
             if (
                 _normalize_role(n) in CONTAINER_ROLES
                 or _distinct_bg(n)
@@ -899,6 +924,8 @@ class DomProvider(BaseProvider):
         # 行线缺失（真实页 9 条线占整页差异 6.1%）。
         seen_edges: set[tuple] = set()
         for i, n in enumerate(nodes):
+            if i in escape_nodes or i in escape_subtree:
+                continue
             for edge in n.get("edges") or []:
                 try:
                     side, width, color = str(edge[0]), float(edge[1]), edge[2]
@@ -942,6 +969,38 @@ class DomProvider(BaseProvider):
                 )
         # 元素候选：交互 / 叶子文本 / 图片 / 图标字形叶子
         for i, n in enumerate(nodes):
+            if i in escape_subtree:
+                continue
+            if i in escape_nodes:
+                escaped = escape_nodes[i]
+                bbox = _canvas_bbox(escaped, ctx.image_w, ctx.image_h, min_size=cmin)
+                if bbox is None:
+                    continue
+                clip = _node_clip(escaped, ctx.image_w, ctx.image_h)
+                is_overlay, z_index = overlay_ctx[i]
+                reason = str(escaped.get("escape") or "")
+                add_element(
+                    g,
+                    bbox,
+                    type_="image",
+                    source="dom:escape",
+                    # 底色显式透明：这块像素由逃生舱 PNG 自己带，不能再垫一层白。
+                    style={"fillColor": "transparent"},
+                    overlay=is_overlay,
+                    z_index=z_index,
+                    clip=clip,
+                    name=_layer_name(
+                        escaped,
+                        text=reason,
+                        fallback_tag="raster",
+                        label_max=label_max,
+                    ),
+                    dom_index=i,
+                    escape_png=str(escaped["escapePng"]),
+                    escape_scale=int(escaped.get("escapeScale") or 1),
+                    escape_reason=reason,
+                )
+                continue
             is_image = n["tag"] in ("img", "svg")
             text = strip_icon_glyphs(n.get("text", ""))
             # 图标的两种 DOM 依据：私有区字形叶子（iconBox）或元素自带图标标识

@@ -133,23 +133,25 @@ def _text_overflows_box(spec: dict[str, Any], style: dict[str, Any]) -> bool:
 
 
 def _single_line_text(spec: dict[str, Any]) -> bool:
-    """Whether Figma should keep this text on one auto-width line."""
+    """Whether the output端 should keep this text on one auto-width line.
+
+    DOM 路线里"浏览器说这是一行"（`textEmLines == 1`）就是最硬的证据：那一行是浏览器
+    用真实字体在自己的盒宽里排出来的，跨端唯一的风险是**输出端字体略宽 → 二次折行**。
+    所以单行判定只认行数，不再看 `clip` / `clipToBounds` / 祖先容量上限：
+    那几个字段描述的是"外层容器会不会裁"，与"这行字要不要折"无关。把它们当否决条件
+    会让每个住在 `overflow:hidden` 卡片里的标题都退化成固定宽 + 自动高——正是跨端
+    意外折行的入口（基准页 ERP 表头、标签全中）。
+    """
     if spec.get("singleLine"):
         return True
     try:
         measured_lines = int(spec.get("textEmLines") or 0)
-        explicit_max_lines = int(spec.get("maxLines") or 0)
     except (TypeError, ValueError):
         return False
     lines = spec.get("lines")
     if isinstance(lines, list) and len(lines) > 1:
         return False
-    return (
-        measured_lines == 1
-        and explicit_max_lines < 1
-        and not spec.get("clip")
-        and not spec.get("clipToBounds")
-    )
+    return measured_lines == 1
 
 
 def _semantic_plugin_data(spec: Mapping[str, Any]) -> dict[str, str]:
@@ -539,6 +541,7 @@ class PrototypeAdapter(ABC):
                     "opacity": spec.get("opacity"),
                     "richRuns": spec.get("richRuns"),
                     "whiteSpace": spec.get("whiteSpace"),
+                    "textDecoration": spec.get("textDecoration"),
                     "textAnchor": _control_text_anchor(
                         has_text_box=tbox is not None,
                         has_run_box=run_box,

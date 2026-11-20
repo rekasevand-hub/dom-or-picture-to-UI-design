@@ -1024,6 +1024,7 @@ def _capture_pixel_ratio(
     return ratio
 
 
+
 def build_direct_design(
     som_json: dict,
     profile=None,
@@ -1317,6 +1318,8 @@ def build_direct_design(
             "textAlign",
             "whiteSpace",
             "maxLines",
+            "textDecoration",
+            "gradient",
             "fontStyle",
             "fontWeightValue",
             "fontFamilyRequested",
@@ -1457,6 +1460,10 @@ def build_direct_design(
             "clientHeight",
             "scrollWidth",
             "scrollHeight",
+            # 逃生舱：这块图元是 2× 透明截图，不是矢量（见 structure/escape_raster）
+            "escapePng",
+            "escapeScale",
+            "escapeReason",
         ):
             if e.get(key) not in (None, "", 0, False):
                 element[key] = e[key]

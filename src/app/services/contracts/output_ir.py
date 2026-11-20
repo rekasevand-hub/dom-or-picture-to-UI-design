@@ -39,6 +39,8 @@ _CAPABILITIES = {
             "runtime-image-replace": True,
             "visibility": True,
             "letter-spacing": True,
+            "text-decoration": True,
+            "css-effect-rasterized": False,
             "shadow": True,
             "gradient": True,
             "component-instance": False,
@@ -63,6 +65,8 @@ _CAPABILITIES = {
             "runtime-image-replace": False,
             "visibility": False,
             "letter-spacing": False,
+            "text-decoration": False,
+            "css-effect-rasterized": False,
             "shadow": False,
             "gradient": False,
             "component-instance": False,
@@ -84,12 +88,15 @@ _DEGRADED_FALLBACKS = {
         "runtime-image-replace": "creation-only-image-box",
         "visibility": "omit-or-flatten",
         "letter-spacing": "linebreak-workaround",
+        "text-decoration": "plain-text-no-decoration",
+        "css-effect-rasterized": "transparent-2x-raster",
         "shadow": "reference-crop-or-explicit-loss",
         "gradient": "reference-crop-or-explicit-loss",
         "component-instance": "editable-widget-equivalent",
         "interaction": "not-implemented",
     },
     "figma": {
+        "css-effect-rasterized": "transparent-2x-raster",
         "multi-page": "single-frame-per-write",
         "component-instance": "editable-frame-or-shape",
         "interaction": "not-implemented",
@@ -448,9 +455,21 @@ def _node(
         required.add("clip")
     if _number(style.get("letterSpacing"), 0.0):
         required.add("letter-spacing")
+    if str(style.get("textDecoration") or "").strip():
+        required.add("text-decoration")
+    if str(element.get("rasterizedFrom") or "").strip():
+        # 这块视觉是 2× 透明截图（旋转印章 / clip-path / backdrop-filter），
+        # 两端都无法原生重建——记一笔"故意的降级"，别让它从账本里消失。
+        required.add("css-effect-rasterized")
     if style.get("shadows"):
         required.add("shadow")
-    if "gradient" in str(style.get("fillColor") or "").lower():
+    if (
+        isinstance(style.get("gradient"), Mapping)
+        # 图像/视觉资产路线把渐变挂在元素顶层（见 direct_design 的 visualAssets 分支），
+        # DOM 路线挂在 style 里：两处都算，否则账本会漏报 axure 的渐变降级。
+        or isinstance(element.get("gradient"), Mapping)
+        or "gradient" in str(style.get("fillColor") or "").lower()
+    ):
         required.add("gradient")
     if "visible" in element:
         required.add("visibility")

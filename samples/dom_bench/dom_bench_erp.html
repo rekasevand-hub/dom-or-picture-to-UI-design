@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>ERP · DOM bench</title>
+<link rel="stylesheet" href="./bench.css" />
+</head>
+<body>
+  <div class="flex" style="min-height:1024px;">
+    <!-- 深色侧栏：多层嵌套 + 图标 + 选中态 -->
+    <aside class="w-56 bg-sidebar border-r flex flex-col" style="flex:none;">
+      <div class="flex items-center gap-2 px-4 py-4 border-b">
+        <svg class="icon-lg" viewBox="0 0 24 24" fill="none" stroke="#e5484d" stroke-width="2">
+          <path d="M3 20h18M6 20V9l6-5 6 5v11" />
+        </svg>
+        <span class="text-base font-semibold">Ridge ERP</span>
+      </div>
+      <nav class="mt-2 flex-1">
+        <div class="side-item side-item-active">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" />
+            <rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" />
+          </svg>
+          库存总览
+        </div>
+        <div class="side-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M4 6h16M4 12h16M4 18h10" />
+          </svg>
+          物料清单
+        </div>
+        <div class="side-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M3 17l5-5 4 4 8-8" /><path d="M15 8h5v5" />
+          </svg>
+          出入库流水
+        </div>
+        <div class="side-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="8" r="4" /><path d="M4 20c0-4 4-6 8-6s8 2 8 6" />
+          </svg>
+          供应商
+        </div>
+        <div class="side-item">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="3" /><path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
+          </svg>
+          系统设置
+        </div>
+      </nav>
+      <div class="p-4 border-t">
+        <div class="flex items-center gap-2">
+          <div class="w-8 h-8 rounded-full bg-panel-2 flex items-center justify-center text-xs">张</div>
+          <div class="flex-1 min-w-0">
+            <div class="text-sm truncate">张明远</div>
+            <div class="text-xs t-dim truncate">仓储管理员</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 主区：面包屑顶栏 + 表单 + 表格 -->
+    <div class="flex-1 flex flex-col min-w-0">
+      <div class="flex items-center justify-between px-6 py-3 border-b bg-panel">
+        <div class="flex items-center text-sm">
+          <span class="t-muted">供应链</span>
+          <span class="crumb-sep">/</span>
+          <span class="t-muted">库存管理</span>
+          <span class="crumb-sep">/</span>
+          <span class="t-white font-medium">物料新建</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="pill pill-ok">草稿已保存</span>
+          <button class="btn">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+            新建
+          </button>
+          <button class="btn btn-primary">提交审核</button>
+        </div>
+      </div>
+
+      <div class="p-6 flex flex-col gap-4">
+        <!-- 表单卡片：三层嵌套（外层留白 → 卡片 → 内容） -->
+        <section class="rounded-xl border bg-panel overflow-hidden">
+          <div class="px-5 py-3 border-b flex items-center justify-between">
+            <h2 class="text-base font-semibold">基础信息</h2>
+            <span class="text-xs t-dim">带 * 为必填</span>
+          </div>
+          <div class="p-5">
+            <div class="grid grid-cols-3 gap-4">
+              <div>
+                <label class="field-label">物料编码 *</label>
+                <input class="field-input" type="text" value="MT-2026-00817" />
+              </div>
+              <div>
+                <label class="field-label">物料名称 *</label>
+                <input class="field-input" type="text" value="高精度铝合金支架 V2" />
+              </div>
+              <div>
+                <label class="field-label">规格型号</label>
+                <input class="field-input" type="text" placeholder="如 120×80×15mm" />
+              </div>
+              <div>
+                <label class="field-label">安全库存</label>
+                <input class="field-input num" type="text" value="1200" />
+              </div>
+              <div>
+                <label class="field-label">当前库存</label>
+                <input class="field-input num" type="text" value="8642" />
+              </div>
+              <div>
+                <label class="field-label">单位成本 (¥)</label>
+                <input class="field-input num" type="text" value="36.75" />
+              </div>
+            </div>
+            <div class="mt-4">
+              <label class="field-label">备注</label>
+              <textarea class="field-textarea" rows="3">该物料用于 X 系列机型的承重结构件，入库前需完成三坐标抽检；与旧版 MT-2026-00816 不通用。</textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- 数据表格：表头 + 短数字 + 长 JSON 文本 -->
+        <section class="rounded-xl border bg-panel overflow-hidden">
+          <div class="px-5 py-3 border-b flex items-center justify-between">
+            <h2 class="text-base font-semibold">最近出入库记录</h2>
+            <div class="flex items-center gap-2">
+              <span class="text-xs t-muted">共 42 条</span>
+              <button class="btn" style="height:28px; padding:0 10px; font-size:12px;">导出</button>
+            </div>
+          </div>
+          <table class="table">
+            <colgroup>
+              <col style="width:64px;" /><col style="width:120px;" /><col style="width:96px;" />
+              <col style="width:88px;" /><col style="width:104px;" /><col />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>#</th><th>单据号</th><th>类型</th><th class="num">数量</th>
+                <th class="num">金额 (¥)</th><th>扩展字段</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>1</td><td class="mono">IN-260817-01</td><td><span class="pill pill-ok">入库</span></td>
+                <td class="num">1200</td><td class="num">44,100.00</td>
+                <td class="truncate mono">{"warehouse":"WH-SH-03","batch":"B20260817A","qc":"pass","operator":"zhangmy"}</td>
+              </tr>
+              <tr>
+                <td>2</td><td class="mono">OUT-260816-07</td><td><span class="pill">出库</span></td>
+                <td class="num">340</td><td class="num">12,495.00</td>
+                <td class="truncate mono">{"line":"X-2200","station":"SMT-4","shift":"night"}</td>
+              </tr>
+              <tr>
+                <td>3</td><td class="mono">IN-260815-04</td><td><span class="pill pill-ok">入库</span></td>
+                <td class="num">980</td><td class="num">36,015.50</td>
+                <td class="truncate mono">{"warehouse":"WH-SZ-01","batch":"B20260815C","qc":"pass"}</td>
+              </tr>
+              <tr>
+                <td>4</td><td class="mono">ADJ-260814-02</td><td><span class="pill pill-accent">盘亏</span></td>
+                <td class="num">-16</td><td class="num">-588.00</td>
+                <td class="truncate mono">{"reason":"cycle-count","approvedBy":"liuq","note":"库位 B-14 标签破损"}</td>
+              </tr>
+              <tr>
+                <td>5</td><td class="mono">OUT-260813-11</td><td><span class="pill">出库</span></td>
+                <td class="num">720</td><td class="num">26,460.00</td>
+                <td class="truncate mono">{"line":"X-2200","station":"ASM-2","shift":"day"}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

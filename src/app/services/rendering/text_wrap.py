@@ -196,43 +196,56 @@ def ellipsize(
     return (line + mark) if line else mark
 
 
+def clamp_of(spec: dict) -> int:
+    """这个盒子真实生效的行数钳制（CSS `-webkit-line-clamp` 或祖先可见行数）。"""
+    try:
+        return int(spec.get("maxLines") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def fit_measured_lines(
     spec: dict,
     lines: list[str],
 ) -> list[str]:
-    """Apply row clipping and CSS ellipsis to already measured line breaks."""
-    result = [str(line) for line in lines if str(line)]
-    try:
-        clamp = int(spec.get("maxLines") or 0)
-    except (TypeError, ValueError):
-        clamp = 0
-    ellipsis = (
-        str(spec.get("textOverflow") or "").strip().lower() == "ellipsis"
-    )
-    white_space = str(spec.get("whiteSpace") or "").strip().lower()
-    if result and (clamp == 1 or ellipsis) and white_space not in {
-        "pre",
-        "pre-wrap",
-        "pre-line",
-        "break-spaces",
-    }:
-        result = [re.sub(r"\s+", " ", result[0]).strip()]
-    if clamp > 0 and len(result) > clamp:
-        result = result[:clamp]
+    """按行数钳制浏览器实测出来的行，截断只发生在"真的超了"的时候。
+
+    历史实现用本地估算字宽给**每一行**再截一次尾：行明明是浏览器在自己的字体里
+    排好的，估算只要偏宽一点（`ellipsize` 还要预留两个字宽），一行"已经排好、
+    明明放得下"的文字就会被砍掉末尾字符。ERP 基准页上一版渲染里满屏都是这种
+    假省略号（"基础信息"→"基…"、"物料编码 *"→"物料编码 *…"）。现在的规则只有三条：
+
+    1. 单行盒（`clamp == 1`，或 `nowrap + ellipsis`）：并成一行、压掉换行与多余
+       空白；估算确实放不下才补"…"；
+    2. 行数超钳制：截到钳制行数，末行贴"…"（这一行本来就是被裁掉的，不再回测宽度）；
+    3. 其余情况：浏览器给几行就画几行，一个字符都不动。
+    """
+    result = [str(line) for line in lines if str(line).strip()]
     if not result:
         return result
-    if clamp > 0 or ellipsis:
-        try:
-            width = float(spec.get("width") or 0)
-        except (TypeError, ValueError):
-            width = 0
-        if width > 0:
-            result[-1] = ellipsize(
-                result[-1],
-                width,
-                font_size_of(spec),
-                letter_spacing=letter_spacing_of(spec),
-            )
+    clamp = clamp_of(spec)
+    ellipsis = str(spec.get("textOverflow") or "").strip().lower() == "ellipsis"
+    white_space = str(spec.get("whiteSpace") or "").strip().lower()
+    preformatted = white_space in {"pre", "pre-wrap", "pre-line", "break-spaces"}
+    single_line_box = clamp == 1 or (ellipsis and white_space == "nowrap")
+    if single_line_box and not preformatted:
+        joined = re.sub(r"\s+", " ", " ".join(result)).strip()
+        if ellipsis or clamp == 1:
+            try:
+                width = float(spec.get("width") or 0)
+            except (TypeError, ValueError):
+                width = 0.0
+            if width > 0 and (
+                estimate_width(joined, font_size_of(spec), letter_spacing_of(spec))
+                > width * _OVERFLOW_RATIO
+            ):
+                joined += "\u2026"
+        return [joined]
+    if clamp > 0 and len(result) > clamp:
+        # 真的超了钳制：截到 clamp 行，末行贴省略号（这一行本来就看不见了，
+        # 不再回测宽度——回测只会连前面那几行一起啃）。
+        result = result[:clamp]
+        result[-1] = result[-1].rstrip() + "\u2026"
     return result
 
 
@@ -305,10 +318,7 @@ def max_lines_of(spec: dict, line_height: int) -> int:
     的"两行标题"盒子就是 2 x 行高（h=43 / lh=22）——浏览器既然在这个盒子里排了
     两行，我们照同样行数排就不会错。
     """
-    try:
-        clamp = int(spec.get("maxLines"))
-    except (TypeError, ValueError):
-        clamp = 0
+    clamp = clamp_of(spec)
     if clamp >= 1:
         return min(clamp, _MAX_LINES_CAP)
     try:
@@ -340,10 +350,7 @@ def wrap_for_spec(spec: dict) -> list[str] | None:
     ]
     if measured:
         measured = fit_measured_lines(spec, measured)
-        try:
-            clamp = int(spec.get("maxLines") or 0)
-        except (TypeError, ValueError):
-            clamp = 0
+        clamp = clamp_of(spec)
         if clamp > 0 and len(measured) > clamp:
             measured = measured[:clamp]
             if width > 0:
@@ -380,10 +387,7 @@ def wrap_for_spec(spec: dict) -> list[str] | None:
         return None
     line_height = line_height_of(spec, font_size)
     max_lines = max_lines_of(spec, line_height)
-    try:
-        explicit_max_lines = int(spec.get("maxLines") or 0)
-    except (TypeError, ValueError):
-        explicit_max_lines = 0
+    explicit_max_lines = clamp_of(spec)
     if max_lines < 1 or (max_lines == 1 and explicit_max_lines < 1):
         return None
     return wrap_lines(body, width, font_size, max_lines, letter_spacing)

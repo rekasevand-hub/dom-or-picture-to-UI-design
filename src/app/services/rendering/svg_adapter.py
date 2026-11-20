@@ -141,6 +141,18 @@ class SVGMockAdapter(PrototypeAdapter):
             el.set("letter-spacing", ("%.2f" % ls).rstrip("0").rstrip("."))
 
     @staticmethod
+    def _apply_text_decoration(el: ET.Element, spec: dict[str, Any]) -> None:
+        """`text-decoration` → SVG 同名表现属性（删除线原价 / 下划线）。
+
+        只认 style_utils 归一过的两类取值；CSS 的 `overline` 等不落在 SVG 的
+        `text-decoration` 简写里，硬塞会让 Chromium 丢掉整条声明。
+        """
+        value = str(spec.get("textDecoration") or "").strip().lower()
+        tokens = [t for t in value.replace(",", " ").split() if t]
+        if tokens:
+            el.set("text-decoration", " ".join(tokens))
+
+    @staticmethod
     def _rect_corners(spec: dict[str, Any]) -> list[int] | None:
         """非均匀四角半径 [tl,tr,br,bl]；均匀 / 缺失返回 None（走 <rect rx/ry>）。"""
         corners = spec.get("borderRadiusCorners")
@@ -266,6 +278,9 @@ class SVGMockAdapter(PrototypeAdapter):
             self._append_shadow(spec, shadow, radius)
 
         corners = self._rect_corners(spec)
+        gradient_fill = self._gradient_fill(spec, width, height)
+        if gradient_fill:
+            fill = gradient_fill
         if corners:
             shape = ET.Element("path")
             shape.set("d", self._rounded_rect_path(x, y, width, height, corners))
@@ -320,6 +335,61 @@ class SVGMockAdapter(PrototypeAdapter):
         )
         self.defs.append(filt)
         return fid
+
+    def _gradient_fill(self, spec: dict[str, Any], w: float, h: float) -> str | None:
+        """把 style.gradient 落成 `<linearGradient userSpaceOnUse>`，返回 `url(#id)`。
+
+        用 userSpaceOnUse 而不是默认的 objectBoundingBox：CSS 渐变线的长度是
+        `|w·sinθ| + |h·cosθ|`（要刚好覆盖盒子），与盒子宽高比无关；objectBoundingBox
+        会把非正方形的盒子拉斜，45° 渐变在大卡片上会明显歪。几何按 CSS 的方向向量
+        `(sinθ, -cosθ)`（y 轴朝下）算，与浏览器同一口径。
+        """
+        gradient = spec.get("gradient")
+        if not isinstance(gradient, dict):
+            return None
+        stops = [item for item in gradient.get("detailedStops") or [] if item.get("color")]
+        if len(stops) < 2:
+            return None
+        if str(gradient.get("type") or "linear").lower() != "linear":
+            return None  # 径向渐变不在本次范围，按纯色兜底
+        try:
+            # cssAngle 是新字段；老产物（视觉资产解析器）只有 angle，语义同为 CSS 度数，
+            # 兜底取它——否则整页渐变会一律退化成"从上到下"。
+            raw_angle = gradient.get("cssAngle")
+            if raw_angle is None:
+                raw_angle = gradient.get("angle")
+            css_angle = float(180.0 if raw_angle is None else raw_angle)
+            x = float(spec.get("x", 0))
+            y = float(spec.get("y", 0))
+        except (TypeError, ValueError):
+            return None
+        import math
+
+        radians = math.radians(css_angle)
+        dx, dy = math.sin(radians), -math.cos(radians)
+        length = abs(w * dx) + abs(h * dy)
+        if length <= 0:
+            return None
+        cx, cy = x + w / 2.0, y + h / 2.0
+        self._gradient_seq = getattr(self, "_gradient_seq", 0) + 1
+        gid = "grad%d" % self._gradient_seq
+        el = ET.Element("linearGradient")
+        el.set("id", gid)
+        el.set("gradientUnits", "userSpaceOnUse")
+        el.set("x1", "%.2f" % (cx - dx * length / 2.0))
+        el.set("y1", "%.2f" % (cy - dy * length / 2.0))
+        el.set("x2", "%.2f" % (cx + dx * length / 2.0))
+        el.set("y2", "%.2f" % (cy + dy * length / 2.0))
+        for stop in stops:
+            node = ET.SubElement(el, "stop")
+            try:
+                offset = float(stop.get("offset") or 0.0)
+            except (TypeError, ValueError):
+                offset = 0.0
+            node.set("offset", "%.4f" % max(0.0, min(1.0, offset)))
+            node.set("stop-color", str(stop["color"]))
+        self.defs.append(el)
+        return "url(#%s)" % gid
 
     def _append_shadow(self, spec: dict[str, Any], shadow: dict, radius: int) -> None:
         """把一层 CSS 盒子投影画成一个矩形色块（+ 可选模糊）。
@@ -523,6 +593,7 @@ class SVGMockAdapter(PrototypeAdapter):
         elif align == "end":
             text_el.set("text-anchor", "end")
         self._apply_letter_spacing(text_el, spec)
+        self._apply_text_decoration(text_el, spec)
         self._apply_opacity(text_el, spec)
         text_el.text = text
         self._apply_text_whitespace(text_el, text)
@@ -569,6 +640,7 @@ class SVGMockAdapter(PrototypeAdapter):
         elif width > 0 and align == "end":
             text_el.set("text-anchor", "end")
         self._apply_letter_spacing(text_el, spec)
+        self._apply_text_decoration(text_el, spec)
         self._apply_opacity(text_el, spec)
         top = spec.get("y", 0) + self._baseline_inset(spec)
         for i, line in enumerate(lines):

@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from src.app.utils.style_utils import css_color_to_hex
+from src.app.utils.style_utils import css_color_to_hex, parse_css_gradient
 
 VISUAL_ASSETS_SCHEMA_VERSION = "dom-visual-assets/1.0"
 _URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE)
@@ -57,29 +57,12 @@ def _verified_asset(row: Mapping[str, Any] | None) -> bool:
 
 
 def _parse_gradient(css: str) -> dict[str, Any] | None:
-    body = str(css or "").strip()
-    match = re.search(r"(linear|radial)-gradient\((.*)\)", body, re.IGNORECASE)
-    if not match:
-        return None
-    kind = match.group(1).lower()
-    inside = match.group(2)
-    stops = []
-    for color, offset in _GRADIENT_STOP_RE.findall(inside):
-        normalized = css_color_to_hex(color) or color
-        stop: dict[str, Any] = {"color": normalized}
-        if offset:
-            stop["offset"] = float(offset.rstrip("%")) / 100.0
-        stops.append(stop)
-    if len(stops) < 2:
-        return None
-    angle_match = re.search(r"([-+]?\d*\.?\d+)deg", inside)
-    return {
-        "type": kind,
-        "angle": float(angle_match.group(1)) if angle_match else None,
-        "stops": [stop["color"] for stop in stops],
-        "detailedStops": stops,
-        "css": body,
-    }
+    """渐变解析的唯一实现：转调 style_utils.parse_css_gradient。
+
+    这里原先自带一套颜色/角度正则，与 style_utils 那份各自演进——其中一份只认
+    rgb()、另一份只认十六进制，同一个渐变在两条路上会得到不同结果。现在只有一份。
+    """
+    return parse_css_gradient(css)
 
 
 def _background_layers(node: Mapping[str, Any]) -> list[dict[str, Any]]:

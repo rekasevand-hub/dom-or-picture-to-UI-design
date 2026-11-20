@@ -2,6 +2,8 @@
 """Playwright 抓取：同一次会话产出截图 + DOM JSON，dsf=1 保证坐标对齐。"""
 
 from __future__ import annotations
+
+import base64
 import json
 import logging
 import shutil
@@ -181,6 +183,12 @@ PROBE_JS = r"""
 DOM_JS = r"""
 (fontProbePrefix = '') => {
   const out = [];
+  // 逃生舱标记是上一遍采集留下的：先清掉，否则节点数变化后下标会串到别的元素上。
+  try {
+    document.querySelectorAll('[data-wb-esc]').forEach((node) => {
+      node.removeAttribute('data-wb-esc');
+    });
+  } catch (e) {}
   const genericFontFamilies = new Set([
     'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy',
     'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace',
@@ -1129,6 +1137,15 @@ DOM_JS = r"""
     // 同理：只有图标字形叶子 / 非均匀边框的节点才多带字段
     if (iconBox) rec.iconBox = true;
     if (bgImage) rec.bgImage = true;
+    // 渐变/图案底：`background-image` 里的 paint 层。只带"纯 paint"（没有 url、
+    // 没有多重叠加）的那一种——带 url 的仍走 bgUrls/backgroundLayers 的图片链，
+    // 多重叠加的（渐变 + 图片）各端语义不一致，宁可按纯色兜底。
+    const bgPaintRaw = String(cs.backgroundImage || '').trim();
+    if (bgPaintRaw && bgPaintRaw !== 'none'
+        && /^(linear|radial)-gradient\(/i.test(bgPaintRaw)
+        && !/url\(/i.test(bgPaintRaw)) {
+      rec.bgPaint = bgPaintRaw.slice(0, 400);
+    }
     if (bgUrls.length) rec.bgUrls = bgUrls;
     if (backgroundLayers.length) rec.backgroundLayers = backgroundLayers;
     if (edges) rec.edges = edges;
@@ -1149,8 +1166,69 @@ DOM_JS = r"""
     // 上面已经被 display/visibility 那条判掉，这里只带 0<op<1 的。
     const ls = (cs.letterSpacing || '').trim();
     if (ls && ls !== 'normal') rec.letterSpacing = ls;
+    // 装饰线（删除线原价、下划线链接）：只在真会画字的节点上带，且只留两端都支持的
+    // 两类。`text-decoration-line` 在 computed 里是空格分隔的多值，原样带出，
+    // 归一化交给 style_utils.build_style。
+    const deco = (cs.textDecorationLine || '').trim().toLowerCase();
+    if ((hasText || placeholder) && deco && deco !== 'none') {
+      const kept = deco.split(/\s+/).filter(
+        (token) => token === 'underline' || token === 'line-through',
+      );
+      if (kept.length) rec.textDecoration = kept.join(' ');
+    }
     const op = parseFloat(cs.opacity);
     if (isFinite(op) && op > 0 && op < 1) rec.opacity = op;
+    // ── 逃生舱候选：Figma 原生映射 / Axure RP8 都保真不了的原子视觉
+    // 判据只认**会造成视觉差异**的三类，认出来的节点在 python 侧按 2× 透明截图
+    // 转成 Image 资源（见 _capture_escape_rasters）；普通文本/控件必须保持原生。
+    //   css-transform：非零旋转/斜切（倾斜印章、斜置角标）
+    //   css-effect  ：clip-path / backdrop-filter / filter / mask（毛玻璃、裁形）
+    // 渐变不在此列——linear-gradient 已走原生 fills，只有复杂图案才需要位图。
+    let escapeReason = '';
+    {
+      const m = String(cs.transform || '').match(/^matrix\(([^)]+)\)$/);
+      if (m) {
+        const parts = m[1].split(',').map((v) => parseFloat(v));
+        if (parts.length >= 4
+            && (Math.abs(parts[1]) > 0.01 || Math.abs(parts[2]) > 0.01)) {
+          escapeReason = 'css-transform';
+        }
+      }
+      if (!escapeReason) {
+        const clipPath = String(cs.clipPath || 'none');
+        const backdrop = String(cs.backdropFilter || cs.webkitBackdropFilter || 'none');
+        const filter = String(cs.filter || 'none');
+        const mask = String(cs.maskImage || cs.webkitMaskImage || 'none');
+        if ((clipPath && clipPath !== 'none')
+            || (backdrop && backdrop !== 'none')
+            || (filter && filter !== 'none')
+            || (mask && mask !== 'none')) {
+          escapeReason = 'css-effect';
+        }
+      }
+    }
+    if (escapeReason) {
+      // 只留最外层候选：祖先已经要整块位图，子节点再截一次只是多一份重复像素。
+      let ancestorEscaped = false;
+      for (let p = logicalParentOf.get(el) || el.parentElement; p;
+           p = logicalParentOf.get(p) || p.parentElement) {
+        if (p.hasAttribute && p.hasAttribute('data-wb-esc')) {
+          ancestorEscaped = true;
+          break;
+        }
+      }
+      // 交互控件与超大区块不进逃生舱：控件必须保持可编辑，整屏区块截图太贵且会
+      // 把正文一起烤成像素（正是本机制要避免的事）。小尺寸的纯文本原子（倾斜印章、
+      // 斜置角标）放行——它们的文字是装饰的一部分，不烤进去就永远画不对。
+      const tooBig = r.width > 1200 || r.height > 1200;
+      const interactiveTag = /^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(el.tagName);
+      const smallAtom = r.width * r.height <= 120 * 120;
+      if (!ancestorEscaped && !tooBig && !interactiveTag && (!hasText || smallAtom)) {
+        rec.escape = escapeReason;
+        // 给 python 侧一个稳定的选择器（文档序 = out 下标，与 dom_index 一致）
+        el.setAttribute('data-wb-esc', String(out.length));
+      }
+    }
     if (fontProbeId) el.setAttribute('data-p1-font-probe-id', fontProbeId);
     indexOf.set(el, out.length);
     out.push(rec);
@@ -1907,6 +1985,123 @@ _LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 _STEALTH_INIT = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
 
 
+ESCAPE_SCOPE_JS = r"""
+(idx) => {
+  const selector = '[data-wb-esc="' + idx + '"]';
+  const el = document.querySelector(selector);
+  if (!el) return false;
+  let style = document.getElementById('__wb_esc_style');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = '__wb_esc_style';
+    (document.head || document.documentElement).appendChild(style);
+  }
+  // visibility:hidden 连元素自己的底色/边框一起不画（不像 opacity:0 仍占绘制），
+  // 所以被隐藏的祖先不会给逃生舱截图留下"背景底"——截出来才是真透明。
+  style.textContent =
+    'html.__wb_esc * { visibility: hidden !important; }'
+    + 'html.__wb_esc ' + selector + ', html.__wb_esc ' + selector + ' * '
+    + '{ visibility: visible !important; }';
+  document.documentElement.classList.add('__wb_esc');
+  return true;
+}
+"""
+
+ESCAPE_RESET_JS = r"""
+() => {
+  document.documentElement.classList.remove('__wb_esc');
+  const style = document.getElementById('__wb_esc_style');
+  if (style) style.textContent = '';
+}
+"""
+
+
+def capture_escape_rasters(
+    page,
+    nodes: list[dict],
+    escapes_dir: Path,
+    *,
+    scale: int = 2,
+    max_nodes: int = 24,
+) -> dict[int, dict]:
+    """把"超纲 CSS/SVG 原子"逐节点截成 2× 透明 PNG（逃生舱）。
+
+    为什么要截图而不是继续用盒子：倾斜印章、clip-path 裁形、backdrop-filter
+    这类效果的本质是"一整块非矩形像素"，矢量重建要么画不出来、要么把子元素
+    一个个挪错位。截图把它们降级成一张 Image，视觉零丢失，代价是这块不可编辑
+    —— 所以只对**原子装饰节点**开这个口子（候选判定在 DOM_JS 里，带 `escape`）。
+
+    透明度的实现是 `visibility` 蒙版而不是 `omit_background`：后者只清画布背景，
+    节点自己的祖先底色（卡片渐变、页面底）会照旧被截进来，贴回去就是一块实心色。
+    """
+    targets = [
+        index
+        for index, node in enumerate(nodes)
+        if isinstance(node, dict) and node.get("escape")
+    ][:max_nodes]
+    if not targets:
+        return {}
+    escapes_dir = Path(escapes_dir)
+    escapes_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        scroll = page.evaluate("() => [window.scrollX || 0, window.scrollY || 0]")
+    except Exception:  # noqa: BLE001 - 拿不到滚动就当 0（多数采集就在页顶）
+        scroll = [0, 0]
+    session = None
+    manifest: dict[int, dict] = {}
+    for index in targets:
+        node = nodes[index]
+        try:
+            if not page.evaluate(ESCAPE_SCOPE_JS, index):
+                continue
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("逃生舱候选 %s 定位失败：%s", index, exc)
+            continue
+        try:
+            if session is None:
+                session = page.context.new_cdp_session(page)
+            clip = {
+                "x": max(0.0, float(node.get("x") or 0) + float(scroll[0])),
+                "y": max(0.0, float(node.get("y") or 0) + float(scroll[1])),
+                "width": max(1.0, float(node.get("w") or 0)),
+                "height": max(1.0, float(node.get("h") or 0)),
+                "scale": scale,
+            }
+            answer = session.send(
+                "Page.captureScreenshot",
+                {
+                    "format": "png",
+                    "clip": clip,
+                    "captureBeyondViewport": True,
+                    "fromSurface": True,
+                },
+            )
+            payload = base64.b64decode(answer["data"])
+        except Exception as exc:  # noqa: BLE001 - 单点失败不影响整页采集
+            logger.debug("逃生舱 %s 截图失败：%s", index, exc)
+            payload = b""
+        finally:
+            try:
+                page.evaluate(ESCAPE_RESET_JS)
+            except Exception:  # noqa: BLE001
+                pass
+        if not payload:
+            continue
+        name = f"esc_{index}.png"
+        (escapes_dir / name).write_bytes(payload)
+        manifest[index] = {
+            "png": f"escapes/{name}",
+            "scale": scale,
+            "reason": str(node.get("escape") or ""),
+        }
+    if session is not None:
+        try:
+            session.detach()
+        except Exception:  # noqa: BLE001
+            pass
+    return manifest
+
+
 def _capture_session(
     url: str,
     cfg: "Config",
@@ -2126,6 +2321,12 @@ def _capture_session(
                             full_page=True,
                             timeout=max(1000, int(screenshot_timeout_ms)),
                         )
+                        escape_manifest = capture_escape_rasters(
+                            page, nodes, attempt_dir / "escapes"
+                        )
+                        for escape_index, meta in escape_manifest.items():
+                            nodes[escape_index]["escapePng"] = meta["png"]
+                            nodes[escape_index]["escapeScale"] = meta["scale"]
                         dom_p.write_text(
                             json.dumps(nodes, ensure_ascii=False), encoding="utf-8"
                         )
@@ -2204,6 +2405,12 @@ def _capture_session(
                     )
                     frame_snapshot_errors = frame_snapshot.errors
                     frame_capture_truncated = frame_snapshot.truncated
+                    escape_manifest = capture_escape_rasters(
+                        page, nodes, attempt_dir / "escapes"
+                    )
+                    for escape_index, meta in escape_manifest.items():
+                        nodes[escape_index]["escapePng"] = meta["png"]
+                        nodes[escape_index]["escapeScale"] = meta["scale"]
                     dom_p.write_text(
                         json.dumps(nodes, ensure_ascii=False), encoding="utf-8"
                     )
@@ -2272,6 +2479,9 @@ def _capture_session(
         "diagnostics": str(diagnostics_p) if diagnostics_p.exists() else None,
         "m0_image": str(m0_image_p) if m0_image_p.exists() else None,
         "m0_dom": str(m0_dom_p) if m0_dom_p.exists() else None,
+        "escapes": str(attempt_dir / "escapes")
+        if (attempt_dir / "escapes").is_dir()
+        else None,
         "width": width,
         "height": height,
         "device_scale_factor": cfg.device_scale_factor,
@@ -2337,6 +2547,14 @@ def _promote_attempt(result: dict, out: Path) -> None:
         target = out / "00_dom_diagnostics.json"
         if Path(diagnostics).resolve() != target.resolve():
             shutil.copyfile(diagnostics, target)
+    escapes = result.get("escapes")
+    if escapes and Path(escapes).is_dir():
+        # 逃生舱位图：整目录搬过去，DOM JSON 里的 `escapePng` 是相对 run 根的路径，
+        # 后面的设计稿回填按同样的相对路径找。
+        target_dir = out / "escapes"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for png in Path(escapes).glob("*.png"):
+            shutil.copyfile(png, target_dir / png.name)
     if m0_image and Path(m0_image).is_file():
         target = out / "00_screenshot_m0.png"
         if Path(m0_image).resolve() != target.resolve():

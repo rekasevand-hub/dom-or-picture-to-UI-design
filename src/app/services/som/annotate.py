@@ -168,6 +168,14 @@ def annotate_som(graph: dict, output_dir: str) -> dict:
                 **({"sourceCrop": e["sourceCrop"]} if e.get("sourceCrop") else {}),
                 # 图标字形叶子：直出时按 bbox 裁原图像素（与 image 同一条链）
                 **({"iconCrop": True} if e.get("iconCrop") else {}),
+                # 逃生舱位图：这块是 2× 透明截图，不是矢量重建（见 structure/escape_raster）
+                **({"escapePng": e["escapePng"]} if e.get("escapePng") else {}),
+                **({"escapeScale": e["escapeScale"]} if e.get("escapeScale") else {}),
+                **(
+                    {"escapeReason": e["escapeReason"]}
+                    if e.get("escapeReason")
+                    else {}
+                ),
                 # 祖先裁剪矩形（同上）：不带这个信息，滚出容器的列会被
                 # 直出画到容器边界外（真实页多出一截“工艺/线别”文字）
                 **({"clip": e["clip"]} if e.get("clip") else {}),

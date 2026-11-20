@@ -77,7 +77,9 @@ def add_element(graph: dict, bbox: list[int], type_: str = "rectangle", text: st
                 asset_identity: dict | None = None,
                 source_crop: dict | None = None,
                 clip: list[int] | None = None, name: str = "",
-                dom_index: int | None = None) -> None:
+                dom_index: int | None = None,
+                escape_png: str = "", escape_scale: int = 0,
+                escape_reason: str = "") -> None:
     """加一个元素；text_line_box 标记 bbox 取自“文本行框”（按像素用、不 snap）；
     icon_crop 标记“图标字形叶子”（直出时按 bbox 裁原图像素，与 image 同一条回填链）；
     clip 是“祖先裁剪矩形”（overflow ≠ visible 的祖先边界），输出端据此裁边。
@@ -149,6 +151,12 @@ def add_element(graph: dict, bbox: list[int], type_: str = "rectangle", text: st
         el["name"] = name
     if dom_index is not None:
         el["domIndex"] = int(dom_index)
+    if escape_png:
+        # 逃生舱位图（相对 run 根的路径）：这个图元不是矢量重建出来的，而是把原页面
+        # 上那块"超纲像素"整块截下来，设计稿阶段再回填成 imageBase64。
+        el["escapePng"] = str(escape_png)
+        el["escapeScale"] = int(escape_scale or 1)
+        el["escapeReason"] = str(escape_reason or "css-effect")
     graph["elements"].append(el)
 
 

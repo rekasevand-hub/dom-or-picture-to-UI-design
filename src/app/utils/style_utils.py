@@ -266,6 +266,110 @@ def parse_box_shadow(value) -> list[dict]:
     return shadows
 
 
+_GRADIENT_STOP_RE = re.compile(
+    r"(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\))\s*([-+]?\d*\.?\d+%)?",
+)
+
+
+def _paint_hex(value, bg: str | None = None) -> str | None:
+    """CSS 颜色（#rgb / #rrggbb / #rrggbbaa / rgb() / rgba()）→ #RRGGBB。
+
+    `css_color_to_hex` 只认 rgb()/rgba()（computed style 的产物），而**手写的 CSS
+    源码**（渐变里最常见）用的是十六进制。这里补上十六进制那一半，8 位的按 alpha
+    在给定底色上合成——渐变停靠点常常带透明度。
+    """
+    text = str(value or "").strip()
+    match = re.match(r"^#([0-9a-fA-F]{3,8})$", text)
+    if not match:
+        return css_color_to_hex(text, bg=bg)
+    digits = match.group(1)
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    if len(digits) == 6:
+        return "#" + digits.lower()
+    if len(digits) == 8:
+        alpha = int(digits[6:8], 16) / 255.0
+        rgb = [int(digits[i:i + 2], 16) for i in (0, 2, 4)]
+        base = _hex_to_rgb(bg)
+        if base is not None and alpha < 0.99:
+            rgb = [
+                int(alpha * channel + (1 - alpha) * base[i] + 0.5)
+                for i, channel in enumerate(rgb)
+            ]
+        elif alpha < 0.99:
+            return None
+        return "#%02x%02x%02x" % tuple(rgb)
+    return None
+
+
+def parse_css_gradient(css):
+    """`linear-gradient(...)` / `radial-gradient(...)` → 结构化的渐变描述。
+
+    只做**确定性**解析：颜色 + 停靠点 + 角度，认不出来的（`repeating-`、`color-mix()`、
+    锥形渐变、带 `in oklch` 的插值）一律返回 None，由调用方决定退回位图或纯色。
+
+    角度口径：CSS 以「向上」为 0°、顺时针为正。`angle` 沿用既有字段名、保持 CSS
+    度数（既有 Figma 路径一直这么吃，不在这里改语义），`cssAngle` 是给 SVG 的显式
+    副本——SVG 按它算 x1/y1/x2/y2 的方向向量。两端各拿各的，不靠各自猜。
+    """
+    body = str(css or "").strip()
+    match = re.search(r"(linear|radial)-gradient\((.*)\)\s*$", body, re.IGNORECASE)
+    if not match or "color-mix(" in body.lower():
+        return None
+    kind = match.group(1).lower()
+    inside = match.group(2)
+    stops = []
+    for color, offset in _GRADIENT_STOP_RE.findall(inside):
+        hex_color = _paint_hex(color)
+        if not hex_color:
+            continue
+        stop = {"color": hex_color}
+        if offset:
+            try:
+                stop["offset"] = round(float(offset.rstrip("%")) / 100.0, 4)
+            except ValueError:
+                pass
+        stops.append(stop)
+    if len(stops) < 2:
+        return None
+    # 没写位置的停靠点按 CSS 规则均分（首尾贴边），否则 Figma 端会全挤在 0。
+    for index, stop in enumerate(stops):
+        if "offset" not in stop:
+            stop["offset"] = round(index / (len(stops) - 1), 4)
+    angle_match = re.search(r"([-+]?\d*\.?\d+)deg", inside)
+    if angle_match:
+        css_angle = float(angle_match.group(1))
+    else:
+        # 关键字方向（`to right` / `to bottom right`…）：CSS 以「向上」为 0°、顺时针
+        # 为正，所以 to right = 90°、to bottom = 180°。缺省（只有颜色）是 to bottom。
+        css_angle = 180.0
+        for words, degrees in (
+            ("to top left", 315.0),
+            ("to left top", 315.0),
+            ("to top right", 45.0),
+            ("to right top", 45.0),
+            ("to bottom left", 225.0),
+            ("to left bottom", 225.0),
+            ("to bottom right", 135.0),
+            ("to right bottom", 135.0),
+            ("to top", 0.0),
+            ("to right", 90.0),
+            ("to bottom", 180.0),
+            ("to left", 270.0),
+        ):
+            if words in inside.lower():
+                css_angle = degrees
+                break
+    return {
+        "type": kind,
+        "cssAngle": css_angle,
+        "angle": css_angle,
+        "stops": [stop["color"] for stop in stops],
+        "detailedStops": stops,
+        "css": body,
+    }
+
+
 def build_style(
     bg=None,
     page_bg=None,
@@ -286,6 +390,8 @@ def build_style(
     keep_page_color: bool = False,
     bg_under: str | None = None,
     borderStyle=None,
+    textDecoration=None,
+    bgPaint=None,
 ) -> dict:
     """把原始 CSS 值归一成 DesignSpec style 字段（透明/缺失不写）。
 
@@ -359,6 +465,25 @@ def build_style(
     ls = css_px_float(letterSpacing)
     if ls is not None and abs(ls) >= 0.01:
         style["letterSpacing"] = round(ls, 2)
+    # 装饰线：`text-decoration-line` 是逗号/空格分隔的多值（"underline line-through"）。
+    # 只透传两端都能画的两类，其余（overline/blink）丢弃——否则会把不支持的取值
+    # 一路带到发射端，插件 setTextDecoration 直接抛错。
+    decoration = [
+        token
+        for token in str(textDecoration or "").replace(",", " ").split()
+        if token in {"underline", "line-through"}
+    ]
+    if decoration:
+        style["textDecoration"] = " ".join(decoration)
+    # 渐变底：纯色 fillColor 只能是近似，卡片那种大面积渐变靠它还原不了。
+    # 解析失败的（锥形/重复/插值语法）不写，调用方按纯色兜底并如实记账。
+    gradient = parse_css_gradient(bgPaint)
+    if gradient is not None:
+        style["gradient"] = gradient
+        if not style.get("fillColor") and gradient["stops"]:
+            # Figma/SVG 都要求渐变节点同时有底色（渐变是叠加在填充之上的第一层 paint），
+            # 缺底色时半透明停靠点会透出画布白。
+            style["fillColor"] = gradient["stops"][0]
     # 元素透明度：整棵子树的合成系数，两端都下发（Figma node.opacity / SVG opacity）。
     op = parse_opacity(opacity)
     if op is not None:
