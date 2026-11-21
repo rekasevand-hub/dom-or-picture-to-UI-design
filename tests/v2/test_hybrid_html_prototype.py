@@ -32,6 +32,7 @@ from hybrid_html_prototype import (  # noqa: E402
     _cluster_rows,
     apply_llm_overrides,
     extract_html,
+    nav_expectations,
     normalise_html,
     prompt_payload,
     structure_gate,
@@ -699,6 +700,110 @@ def test_sparse_glyph_rejects_button_arrow_but_keeps_solid_icon():
     # 大图不参与判定
     big = np.full((80, 80, 3), 255, np.uint8)
     assert _sparse_glyph(big, [0, 0, 80, 80]) is False
+
+
+def test_text_coverage_ignores_currency_and_space_noise():
+    """`¥/￥`、全角数字、多余空格都不该算漏字；真正的差异仍要算。"""
+    pack = {
+        "content_outline": [
+            {"section": "s", "items": ["￥1.16 ￥2.00", "1017 新版：编程更强", "PC端"]}
+        ]
+    }
+    html = '<div>¥1.16 ¥2.00</div><div>1017新版:编程更强</div><div>PC 端</div>'
+    assert text_coverage(html, pack) == 1.0
+    # 少一项就是少一项，不能因为归一化把该抓的也放过
+    assert text_coverage("<div>¥1.16 ¥2.00</div>", pack) < 1.0
+
+
+def test_nav_expectations_reads_header_sidebar_and_sidebar_rows():
+    pack = {
+        "canvas": {"width": 1920, "height": 826},
+        "macro_layout": {"topbar": {"height": 61}, "sidebar": {"width": 281}},
+        "content_outline": [
+            {"role": "header", "items": ["FlexWeaver ｜ 自动备份 ｜ 刘治强"]},
+            {"role": "sidebar", "items": ["输入关键字过滤菜单", "首页", "系统管理", "移动端"]},
+        ],
+    }
+    texts = [
+        {"box": [10, 10, 170, 17], "text": "TETUORUTO"},
+        {"box": [33, 100, 142, 20], "text": "输入关键字过滤菜单"},
+        {"box": [50, 176, 40, 22], "text": "首页"},
+        {"box": [50, 224, 75, 24], "text": "系统管理"},
+        {"box": [49, 274, 45, 26], "text": "d"},  # OCR 把 PC端 读成 d
+        {"box": [49, 325, 59, 24], "text": "移动端"},
+    ]
+    nav = nav_expectations(pack, texts)
+    assert nav["labels"] == ["自动备份", "刘治强", "首页", "系统管理", "移动端"]
+    # 侧栏 4 行菜单（含被 OCR 读错的 `d`）——文案清单抓不到，只能靠行数
+    assert nav["sidebar_rows"] == 4
+
+
+def test_structure_gate_flags_nav_missing_and_label_overlap():
+    structure = {
+        "absolute_ratio": 0.0,
+        "widgets": {"button": 1},
+        "content_width": 1000,
+        "content_height": 800,
+        "body_text": "首页 系统管理 移动端 手动执行",
+        "sidebar_text_count": 3,
+        "label_overlaps": [
+            {"text": "以auto用户身份执行", "tag": "button", "ratio": 0.72, "inter": 4200}
+        ],
+    }
+    nav = {"labels": ["首页", "系统管理", "PC端", "移动端"], "sidebar_rows": 4}
+    gate = structure_gate(
+        structure, 0.95, {"width": 1000, "height": 800}, nav_expected=nav
+    )
+    assert gate["ok"] is False
+    assert "nav-missing" in gate["reasons"]
+    assert gate["nav_missing"] == ["PC端"]
+    assert gate["nav_sidebar"] == {"expected": 4, "actual": 3}
+    assert "label-overlap" in gate["reasons"]
+
+    # 轻微压边只记 warning，不一票否决
+    soft = dict(structure)
+    soft["label_overlaps"] = [
+        {"text": "x", "tag": "button", "ratio": 0.22, "inter": 240}
+    ]
+    gate_soft = structure_gate(
+        soft, 0.95, {"width": 1000, "height": 800}, nav_expected={"labels": []}
+    )
+    assert gate_soft["ok"] is True
+    assert "label-overlap" in gate_soft["warnings"]
+
+
+def test_nav_sidebar_row_count_catches_ocr_blind_loss():
+    """OCR 把 `PC端` 读成 `d` 时，文案清单齐了，但侧栏行数 3 < 4 仍要拦住。"""
+    structure = {
+        "absolute_ratio": 0.0,
+        "widgets": {},
+        "content_width": 1920,
+        "content_height": 826,
+        "body_text": "首页 系统管理 移动端",
+        "sidebar_text_count": 3,
+        "label_overlaps": [],
+    }
+    nav = {"labels": ["首页", "系统管理", "移动端"], "sidebar_rows": 4}
+    gate = structure_gate(
+        structure, 0.95, {"width": 1920, "height": 826}, nav_expected=nav
+    )
+    assert gate["ok"] is False
+    assert "nav-missing" in gate["reasons"]
+
+
+def test_param_variants_put_disable_thinking_first():
+    variants = _param_variants(0, "", True)
+    assert variants[0] == {"extra_body": {"thinking": {"type": "disabled"}}}
+    assert variants[1] == {"extra_body": {"reasoning_effort": "none"}}
+    assert variants[-1] == {}
+    assert _param_variants(0, "", False) == [{}]
+
+
+def test_prompt_mentions_double_ring_badge():
+    from hybrid_html_prototype import ROUND1_RULES
+
+    assert "box-shadow: inset 0 0 0 3px" in ROUND1_RULES
+    assert "双框" in ROUND1_RULES
 
 
 def test_reasoning_effort_accepts_none_and_max():

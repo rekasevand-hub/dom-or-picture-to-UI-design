@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,10 @@ ROUND1_ATTEMPTS = 2
 ABSOLUTE_RATIO_MAX = 0.15
 # 结构门禁：文案覆盖率下限。低于此值说明它在"贴图/留白"，不是在还原页面。
 TEXT_COVERAGE_MIN = 0.60
+# 文本-控件碰撞：交叠占较小一方面积的比例。过半 + 像素面积够大 → 硬失败；
+# 其余只记 warning（轻微压边很常见，不该一票否决）。
+LABEL_OVERLAP_HARD_RATIO = 0.5
+LABEL_OVERLAP_HARD_AREA = 1200
 # 表格识别：连续多少行同列数才当表；列数下限刻意取 3——两列且每行两格，多半是
 # "标签 | 取值"的表单行，不是数据表（FluxWeaver 的表单正是这个形状）。
 TABLE_MIN_ROWS = 3
@@ -1357,6 +1362,8 @@ __COLUMNS_RULE__
     `position:relative`，徽章 `position:absolute` 贴 `top/right`（`anchor`）。
     **禁止**挂到页面根部——那会跑到画布角落被裁掉。倾斜章用
     `transform:rotate(-12deg)`，不要贴图。
+    若原图是**双框印章**（内环 + 外环），用 `box-shadow: inset 0 0 0 3px <色>`
+    或嵌套一个内框来实现双环，**不要**画成实心块、也不要只描一圈。
 
 【语义标签（下游要出原生交互控件）】
 12. 搜索框 `<input type="search">`；表单输入 `<input>` / `<textarea>`；按钮 `<button>`；
@@ -1523,6 +1530,7 @@ LLM_OPTIONS: dict[str, Any] = {
     "stream": True,
     "thinking_budget": 0,     # 0 = 不注入
     "reasoning_effort": "",   # "" = 不注入
+    "disable_thinking": False,  # True = 按网关支持情况关思考
 }
 
 
@@ -1547,13 +1555,20 @@ def _usage_dict(usage: Any) -> dict:
     }
 
 
-def _param_variants(thinking_budget: int, reasoning_effort: str) -> list[dict]:
-    """参数注入的降级顺序：全量 → 只走 extra_body → 全不注入。
+def _param_variants(
+    thinking_budget: int, reasoning_effort: str, disable_thinking: bool = False
+) -> list[dict]:
+    """参数注入的降级顺序：显式关思考 → 全量 → 只走 extra_body → 全不注入。
 
-    不同网关对 `reasoning_effort` / `thinking_budget` 的接受位置不一致，有的直接
-    400 拒收未知字段。按"能给就给、给不了就退"的顺序试，别让一个可选参数把整轮跑挂。
+    不同网关对 `reasoning_effort` / `thinking_budget` / `thinking` 的接受位置不一致，
+    有的直接 400 拒收未知字段。按"能给就给、给不了就退"的顺序试，别让一个可选参数
+    把整轮跑挂。
     """
     variants: list[dict] = []
+    if disable_thinking:
+        # OpenAI 兼容层常见两种关思考写法，先试结构化的 `thinking.type`，再退档位
+        variants.append({"extra_body": {"thinking": {"type": "disabled"}}})
+        variants.append({"extra_body": {"reasoning_effort": "none"}})
     if thinking_budget > 0 or reasoning_effort:
         head: dict = {"extra_body": {}}
         if thinking_budget > 0:
@@ -1648,6 +1663,7 @@ def call_vision(
     effort = str(
         reasoning_effort if reasoning_effort is not None else LLM_OPTIONS["reasoning_effort"]
     ).strip()
+    no_think = bool(LLM_OPTIONS.get("disable_thinking"))
 
     client = openai.OpenAI(
         base_url=cfg.vision_base_url,
@@ -1664,7 +1680,7 @@ def call_vision(
     errors: list[str] = []
     # 注：本环境 openai==1.3.5 不认 `stream_options` 这个 kwarg，但服务端流式响应
     # 自带 usage（实测 p/c/total 都在），所以不需要额外注入。
-    for variant in _param_variants(budget, effort):
+    for variant in _param_variants(budget, effort, no_think):
         for mode in (("stream",) if use_stream else ()) + ("plain",):
             payload = {**core, **variant}
             if mode == "stream":
@@ -1687,6 +1703,7 @@ def call_vision(
                     "stream": bool(payload.get("stream")),
                     "thinking_budget": budget or None,
                     "reasoning_effort": effort or None,
+                    "disable_thinking": no_think or None,
                     "mode": mode,
                     "params": sorted(k for k in payload if k not in {"messages"}),
                     "finish_reason": finish,
@@ -1783,6 +1800,11 @@ def probe_model(
                 # 推理模型会先思考再回答，32 太小会被思考吃光（实测 reply 为空）
                 "max_tokens": 256,
             }
+            # 按当前档位探测，确保"关思考 + 看图"能同时成立
+            if LLM_OPTIONS.get("disable_thinking"):
+                payload["extra_body"] = {"thinking": {"type": "disabled"}}
+            elif LLM_OPTIONS.get("reasoning_effort"):
+                payload["extra_body"] = {"reasoning_effort": LLM_OPTIONS["reasoning_effort"]}
             response = client.chat.completions.create(**payload)
             message = response.choices[0].message
             text = (message.content or "").strip().replace("\n", " ")[:40]
@@ -1840,12 +1862,48 @@ def probe_model(
     )
     (supported if ok_budget else rejected).append("thinking_budget")
 
-    ok_effort, _ = attempt("reasoning_effort low", max_tokens=64, reasoning_effort="low")
-    if not ok_effort:
-        ok_effort, _ = attempt(
-            "reasoning_effort→body", max_tokens=64, extra_body={"reasoning_effort": "low"}
-        )
-    (supported if ok_effort else rejected).append("reasoning_effort")
+    def effort_probe(label: str, **kwargs) -> tuple[bool, int, int]:
+        """关思考探测。判据用 `reasoning_content` 字数——该网关不回报
+        `completion_tokens_details.reasoning_tokens`（永远是 None），只能看正文流。"""
+        try:
+            payload = {
+                "model": cfg.vision_model,
+                "messages": ping,
+                "temperature": 0,
+                "max_tokens": 256,
+                **kwargs,
+            }
+            response = client.chat.completions.create(**payload)
+            message = response.choices[0].message
+            usage = _usage_dict(response.usage)
+            text = (message.content or "").strip()
+            thinking = str(getattr(message, "reasoning_content", "") or "")
+            print(
+                "  %-24s ok      think_chars=%d c=%s chars=%d"
+                % (label, len(thinking), usage.get("completion_tokens"), len(text))
+            )
+            return True, len(thinking), len(text)
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc).replace("\n", " ")[:150]
+            print("  %-24s reject  %s: %s" % (label, type(exc).__name__, detail))
+            return False, -1, 0
+
+    configured = LLM_OPTIONS["reasoning_effort"] or "low"
+    probes = [
+        ("effort none", {"extra_body": {"reasoning_effort": "none"}}),
+        ("thinking.type=disabled", {"extra_body": {"thinking": {"type": "disabled"}}}),
+        ("effort %s" % configured, {"extra_body": {"reasoning_effort": configured}}),
+    ]
+    zero_thinking: list[str] = []
+    for label, kwargs in probes:
+        ok, think_chars, chars = effort_probe(label, **kwargs)
+        (supported if ok else rejected).append(label)
+        if ok and think_chars == 0 and chars > 0:
+            zero_thinking.append(label)
+    print(
+        "[probe] 关思考生效: %s"
+        % (", ".join(zero_thinking) if zero_thinking else "无（各档位仍在输出 reasoning_content）")
+    )
 
     print("[probe] 支持: %s" % (", ".join(supported) or "无"))
     print("[probe] 不支持/未接受: %s" % (", ".join(rejected) or "无"))
@@ -1961,7 +2019,8 @@ def repair_css_units(html: str) -> tuple[str, int]:
     return _UNITLESS_RE.sub(replace, html), fixes
 
 
-STRUCTURE_JS = """() => {
+STRUCTURE_JS = """(cfg) => {
+  const sidebarW = (cfg && cfg.sidebar_width) || 0;
   // 结构门禁的度量全在浏览器里算：绝对定位占比 + 语义控件数 + 真排版容器数。
   const nodes = Array.from(document.querySelectorAll('body *'));
   let visible = 0;
@@ -1988,9 +2047,82 @@ STRUCTURE_JS = """() => {
     table: tag('table'),
   };
   const doc = document.documentElement;
-  // 内容真实尺寸取**裁剪盒内部**的 scroll 尺寸：裁剪盒把溢出藏起来了，
-  // 直接量 documentElement 永远是画布尺寸，门禁就失效了。
   const clip = document.getElementById('hybrid-clip');
+
+  // ── 文本-控件碰撞：正文文字压在按钮/输入框上（`以auto用户身份执行` 压按钮）──
+  // 只取"最内层文本容器"（自己直接含文本节点、没有含文字的子元素），否则外层
+  // 容器会连带整段区域造成大量误报；控件内部的文字（按钮 label）不算。
+  const isTextLeaf = (el) => {
+    if (!el.childNodes) return false;
+    let hasText = false, hasChildWithText = false;
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3 && node.textContent.trim()) hasText = true;
+      if (node.nodeType === 1 && node.textContent && node.textContent.trim()) hasChildWithText = true;
+    }
+    return hasText && !hasChildWithText;
+  };
+  const controls = Array.from(document.querySelectorAll('button,input,textarea,select'))
+    .map((el) => ({el, rect: el.getBoundingClientRect(), tag: el.tagName.toLowerCase()}))
+    .filter((item) => item.rect.width >= 8 && item.rect.height >= 8);
+  const overlaps = [];
+  if (controls.length) {
+    const range = document.createRange();
+    const candidates = Array.from(document.querySelectorAll('body *')).filter((el) => {
+      if (el.closest('button,input,textarea,select')) return false;
+      if (!isTextLeaf(el)) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width >= 4 && rect.height >= 4;
+    });
+    for (const el of candidates) {
+      // 用 Range 量**文字墨迹**：`white-space:nowrap` + `overflow:visible` 时
+      // getBoundingClientRect 还是 66px，但文字实际已经压到隔壁按钮上了
+      range.selectNodeContents(el);
+      const rects = Array.from(range.getClientRects()).filter(
+        (rect) => rect.width >= 2 && rect.height >= 2
+      );
+      for (const rect of rects) {
+        const area = rect.width * rect.height;
+        if (area <= 0) continue;
+        for (const control of controls) {
+          // 控件嵌在这个文字容器里（`<label><input>文案</label>`）不算碰撞，
+          // 但同一段文字压到**别的**控件仍要算——只跳过这一个控件。
+          if (el.contains(control.el)) continue;
+          const cx = Math.max(0, Math.min(rect.right, control.rect.right) - Math.max(rect.left, control.rect.left));
+          const cy = Math.max(0, Math.min(rect.bottom, control.rect.bottom) - Math.max(rect.top, control.rect.top));
+          const inter = cx * cy;
+          if (inter < 400) continue;
+          const ratio = inter / Math.min(area, control.rect.width * control.rect.height);
+          // 完全包含（搜索框里的 `/` 快捷键、图标）是**有意嵌套**，不算碰撞
+          if (ratio >= 0.95) continue;
+          if (ratio < 0.15) continue;
+          overlaps.push({
+            text: (el.textContent || '').trim().slice(0, 24),
+            tag: control.tag,
+            ratio: Math.round(ratio * 100) / 100,
+            inter: Math.round(inter),
+          });
+        }
+      }
+    }
+  }
+  overlaps.sort((a, b) => b.ratio - a.ratio);
+
+  // 侧栏里有几段可见文字（导航行数兜底：OCR 把 `PC端` 读成 `d` 时只能靠这个）
+  let sidebarTexts = 0;
+  if (sidebarW > 0) {
+    const seen = new Set();
+    for (const el of document.querySelectorAll('body *')) {
+      if (el.closest('button,input,textarea,select')) continue;
+      if (!isTextLeaf(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) continue;
+      if (rect.right > sidebarW + 8) continue;
+      const text = (el.textContent || '').trim();
+      if (!text) continue;
+      seen.add(text);
+    }
+    sidebarTexts = seen.size;
+  }
   return {
     visible_elements: visible,
     absolute_elements: absolute,
@@ -2005,11 +2137,17 @@ STRUCTURE_JS = """() => {
     scroll_height: doc.scrollHeight,
     client_width: doc.clientWidth,
     client_height: doc.clientHeight,
+    // 导航完整性核对用：可见文本（innerText 已排除 display:none）
+    body_text: (document.body.innerText || '').slice(0, 20000),
+    label_overlaps: overlaps.slice(0, 5),
+    sidebar_text_count: sidebarTexts,
   };
 }"""
 
 
-def render_html(html_path: Path, png_path: Path, width: int, height: int) -> dict:
+def render_html(
+    html_path: Path, png_path: Path, width: int, height: int, sidebar_width: int = 0
+) -> dict:
     from playwright.sync_api import sync_playwright
 
     errors: list[str] = []
@@ -2024,7 +2162,9 @@ def render_html(html_path: Path, png_path: Path, width: int, height: int) -> dic
         page.goto(html_path.resolve().as_uri(), wait_until="load")
         page.wait_for_timeout(400)
         try:
-            structure = page.evaluate(STRUCTURE_JS) or {}
+            structure = page.evaluate(
+                STRUCTURE_JS, {"sidebar_width": int(sidebar_width or 0)}
+            ) or {}
         except Exception as exc:  # noqa: BLE001 - 度量失败不该让整轮渲染失败
             structure = {"error": f"{type(exc).__name__}: {exc}"}
         # 只截视口：页面溢出多少都按画布裁，和"用户看到的第一屏"一致。
@@ -2036,18 +2176,138 @@ def render_html(html_path: Path, png_path: Path, width: int, height: int) -> dic
     return {"console_errors": errors[:5], "structure": structure}
 
 
-def structure_gate(structure: dict, coverage: float, canvas: dict | None = None) -> dict:
-    """结构门禁：文案覆盖率 + 绝对定位占比 + 语义控件统计。
+def _normalise_text(text: str) -> str:
+    """文案比对口径：全/半角、空格、常见标点差异都不是"漏字"。
+
+    模型写 `¥1.16`、原图 OCR 是 `￥1.16`；写 `1017 新版`、原图是 `1017新版`——
+    逐字比较会把这两类都算成漏字，覆盖率被格式噪声压低 10~17 个点（实测
+    marketplace 0.857 vs 0.690 的差里有一大半是这个）。NFKC 负责货币符与
+    全角字母数字，再去掉所有空白与标点差异。
+    """
+    value = unicodedata.normalize("NFKC", str(text or ""))
+    value = value.translate(_PUNCT_MAP)
+    return re.sub(r"\s+", "", value)
+
+
+_PUNCT_MAP = str.maketrans(
+    {
+        "，": ",",
+        "。": ".",
+        "、": ",",
+        "；": ";",
+        "：": ":",
+        "（": "(",
+        "）": ")",
+        "【": "[",
+        "】": "]",
+        "「": '"',
+        "」": '"',
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+        "—": "-",
+        "–": "-",
+        "－": "-",
+        "／": "/",
+        "　": " ",
+        "・": "·",
+    }
+)
+
+# 导航项判定：只认顶栏右侧与侧栏里的短文案，品牌字标（左侧大 logo 区）不参与，
+# 否则模型把 logo 画成图就会被误判成"漏导航"。
+NAV_MAX_CHARS = 8
+
+
+def nav_expectations(pack: dict, texts: list[dict]) -> dict:
+    """导航完整性核对清单（确定性，无模型）。
+
+    两个来源互相印证：
+    1. **文案清单**：`content_outline` 里 `header` / `sidebar` 区块的短文案
+       （`｜` 拆开，2~8 字，纯拉丁超 6 字的多半是品牌字标，丢掉）。
+    2. **侧栏行数**：按 OCR 框的 x 左沿聚类（同一列、间距规律），得到"应该有几行菜单"。
+       这一条是为了接住 OCR 本身读错的情况——FluxWeaver 的 `PC端` 被 OCR 读成 `d`，
+       文案清单里根本没有它，只能靠行数兜底。
+    """
+    width = float((pack.get("canvas") or {}).get("width") or 0)
+    macro = pack.get("macro_layout") or {}
+    topbar_h = float((macro.get("topbar") or {}).get("height") or 0)
+    sidebar_w = float((macro.get("sidebar") or {}).get("width") or 0)
+
+    labels: list[str] = []
+    for section in pack.get("content_outline") or []:
+        if str(section.get("role") or "") not in {"header", "sidebar"}:
+            continue
+        for line in section.get("items") or []:
+            for part in str(line).split("｜"):
+                text = part.strip()
+                if not (2 <= len(text) <= NAV_MAX_CHARS):
+                    continue
+                if not any(ch.isalnum() for ch in text):
+                    continue
+                # 纯拉丁的长串是品牌字标（TETUORUTO），模型会画成图，不该算导航
+                if not any("\u4e00" <= ch <= "\u9fff" for ch in text) and len(text) > 6:
+                    continue
+                if text not in labels:
+                    labels.append(text)
+
+    sidebar_rows = 0
+    if sidebar_w > 0:
+        inside = []
+        for item in texts:
+            try:
+                x, y, w, h = (float(v) for v in item["box"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if y < topbar_h - 4 or x + w > sidebar_w + 8:
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            inside.append((x, text))
+        if inside:
+            # x 左沿聚成一组（±10px），取成员最多的那组的行数
+            groups: dict[int, list[str]] = {}
+            for x, text in inside:
+                key = int(round(x / 10.0))
+                groups.setdefault(key, []).append(text)
+            # 合并相邻桶，避免 49/50 被拆成两组
+            merged: list[tuple[float, list[str]]] = []
+            for key in sorted(groups):
+                bucket = groups[key]
+                centre = key * 10.0
+                if merged and abs(centre - merged[-1][0]) <= 14:
+                    merged[-1] = (merged[-1][0], merged[-1][1] + bucket)
+                else:
+                    merged.append((centre, list(bucket)))
+            sidebar_rows = max(len(bucket) for _centre, bucket in merged)
+    return {"labels": labels[:12], "sidebar_rows": int(sidebar_rows)}
+
+
+def structure_gate(
+    structure: dict,
+    coverage: float,
+    canvas: dict | None = None,
+    nav_expected: list[str] | None = None,
+) -> dict:
+    """结构门禁：覆盖率 + 绝对定位 + 导航完整性 + 文本/控件碰撞。
 
     `absolute_ratio > 0.15` 就是"绝对定位 div 海洋"的确定性指纹——v1 的 FluxWeaver
     稿子 DOM 里 152 个可见元素全部 absolute，下游判定互相遮挡后只剩 3 个容器，
     Axure 只出了 4 个控件。这个指标比看总分更早发现问题。
+
+    本轮新增两条**零 token** 的硬信号：
+    - `nav-missing`：顶栏/侧栏导航短文案必须在 DOM 文本里全量出现（拦 `PC端` 丢失）；
+    - `label-overlap`：正文文字压在按钮/输入框上（拦 `以auto用户身份执行` 压按钮）。
+      轻微交叠只记 warning，交叠过半且面积够大才升级成硬失败。
     """
     widgets = {str(k): int(v or 0) for k, v in (structure.get("widgets") or {}).items()}
     total_widgets = sum(widgets.values())
     ratio = float(structure.get("absolute_ratio") or 0.0)
     coverage = float(coverage)
     reasons: list[str] = []
+    warnings: list[str] = []
     if coverage < TEXT_COVERAGE_MIN:
         reasons.append("text-coverage")
     if ratio > ABSOLUTE_RATIO_MAX:
@@ -2070,9 +2330,42 @@ def structure_gate(structure: dict, coverage: float, canvas: dict | None = None)
             overflow["height"] = [round(height), round(content_h)]
         if overflow:
             reasons.append("canvas-overflow")
+
+    # 导航完整性：文案逐条核 + 侧栏行数兜底（OCR 读错时只能靠行数）
+    nav = nav_expected or {}
+    nav_list = list(nav.get("labels") or []) if isinstance(nav, dict) else list(nav)
+    sidebar_rows = int(nav.get("sidebar_rows") or 0) if isinstance(nav, dict) else 0
+    missing_nav: list[str] = []
+    nav_count = {}
+    if nav_list or sidebar_rows:
+        body = _normalise_text(str(structure.get("body_text") or ""))
+        missing_nav = [label for label in nav_list if _normalise_text(label) not in body]
+        sidebar_texts = int(structure.get("sidebar_text_count") or 0)
+        if sidebar_rows:
+            nav_count = {"expected": sidebar_rows, "actual": sidebar_texts}
+        if missing_nav:
+            reasons.append("nav-missing")
+        elif sidebar_rows and sidebar_texts and sidebar_texts < sidebar_rows:
+            # 文案清单可能被 OCR 读错（`PC端` → `d`），行数对不上同样算漏
+            reasons.append("nav-missing")
+
+    # 文本-控件碰撞
+    overlaps = [item for item in (structure.get("label_overlaps") or []) if isinstance(item, dict)]
+    severe = [
+        item
+        for item in overlaps
+        if float(item.get("ratio") or 0) >= LABEL_OVERLAP_HARD_RATIO
+        and int(item.get("inter") or 0) >= LABEL_OVERLAP_HARD_AREA
+    ]
+    if severe:
+        reasons.append("label-overlap")
+    elif overlaps:
+        warnings.append("label-overlap")
+
     return {
         "ok": not reasons,
         "reasons": reasons,
+        "warnings": warnings,
         "absolute_ratio": round(ratio, 3),
         "absolute_elements": int(structure.get("absolute_elements") or 0),
         "visible_elements": int(structure.get("visible_elements") or 0),
@@ -2082,21 +2375,25 @@ def structure_gate(structure: dict, coverage: float, canvas: dict | None = None)
         "grid_elements": int(structure.get("grid_elements") or 0),
         "table_rows": int(structure.get("table_rows") or 0),
         "canvas_overflow": overflow,
+        "nav_expected": nav_list,
+        "nav_missing": missing_nav,
+        "nav_sidebar": nav_count,
+        "label_overlaps": overlaps[:5],
     }
 
 
 def text_coverage(html: str, pack: dict) -> float:
-    """HTML 里逐字出现了多少条原始 OCR 文案（防"整页贴图"式作弊）。
+    """HTML 里出现了多少条原始 OCR 文案（防"整页贴图"式作弊）。
 
-    v2 的 pack 不再带逐条坐标，所以这里从 `content_outline` 还原文案集合
-    （表格取每个单元格，行文案按 `｜` 拆回单元格），口径与 v1 完全一致：
-    一条文案在 HTML 里**逐字**出现过才算命中，不接受模糊匹配。
+    匹配口径：两边都先做 `_normalise_text`（NFKC + 去空白 + 标点归一），
+    再整条包含判定。**不做模糊匹配**——`¥1.16` 与 `￥1.16`、`1017 新版` 与
+    `1017新版` 视为同一条，但"两个字的差异"仍然算漏。
     """
     texts = _outline_texts(pack)
     if not texts:
         return 1.0
-    haystack = html.replace("\n", "")
-    hit = sum(1 for text in texts if text in haystack)
+    haystack = _normalise_text(html)
+    hit = sum(1 for text in texts if _normalise_text(text) in haystack)
     return round(hit / float(len(texts)), 3)
 
 
@@ -2134,11 +2431,16 @@ def _generate_and_score(messages, out_dir: Path, index: int, width: int, height:
     html_path = out_dir / f"{label}.html"
     html_path.write_text(html, encoding="utf-8")
     render_png = out_dir / f"{label}_browser.png"
-    info = render_html(html_path, render_png, width, height)
+    pack = _pack_for(out_dir)
+    sidebar_width = int((pack.get("macro_layout") or {}).get("sidebar", {}).get("width") or 0)
+    info = render_html(html_path, render_png, width, height, sidebar_width=sidebar_width)
     metrics = score_pair(ref_path_for(out_dir), render_png)
-    coverage = text_coverage(html, _pack_for(out_dir))
+    coverage = text_coverage(html, pack)
     gate = structure_gate(
-        info.get("structure") or {}, coverage, canvas={"width": width, "height": height}
+        info.get("structure") or {},
+        coverage,
+        canvas={"width": width, "height": height},
+        nav_expected=nav_expectations(pack, _ocr_texts_for(out_dir)),
     )
     return {
         "round": index,
@@ -2230,6 +2532,17 @@ def _pack_for(out_dir: Path) -> dict:
     return json.loads((out_dir / "grounding_pack.json").read_text(encoding="utf-8"))
 
 
+def _ocr_texts_for(out_dir: Path) -> list[dict]:
+    """导航清单要按坐标挑，只能读 `ocr_truth.json`（这份**永不进 pack**）。"""
+    path = out_dir / "ocr_truth.json"
+    if not path.is_file():
+        return []
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+
+
 def ref_path_for(out_dir: Path) -> Path:
     """从 run 目录里的 pack 反查原图路径（_generate_and_score 只需要打分用）。"""
     pack_path = out_dir / "grounding_pack.json"
@@ -2238,10 +2551,17 @@ def ref_path_for(out_dir: Path) -> Path:
 
 
 def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
-    """门禁优先、分数次之。返回 (胜出稿, 是否至少有一份过门禁)。"""
+    """门禁优先、告警次之、分数再次。返回 (胜出稿, 是否至少有一份过门禁)。"""
     usable = [entry for entry in entries if (entry.get("gate") or {}).get("ok")]
     pool = usable or entries
-    winner = max(pool, key=lambda entry: entry["metrics"].get("within30", 0))
+    winner = max(
+        pool,
+        key=lambda entry: (
+            # 告警越少越好（`label-overlap` 这类轻微交叠只扣优先级，不一票否决）
+            -len((entry.get("gate") or {}).get("warnings") or []),
+            entry["metrics"].get("within30", 0),
+        ),
+    )
     for entry in entries:
         entry["accepted"] = entry is winner
     return winner, bool(usable)
@@ -2641,6 +2961,12 @@ def _parser() -> argparse.ArgumentParser:
         help="思考深度档位（OpenAI 协议推理模型；不传不注入）",
     )
     parser.add_argument(
+        "--no-thinking",
+        dest="no_thinking",
+        action="store_true",
+        help="显式关闭思考：先试 extra_body.thinking={type:disabled}，再退 reasoning_effort=none",
+    )
+    parser.add_argument(
         "--stream",
         dest="stream",
         action="store_true",
@@ -2752,18 +3078,20 @@ def main(argv: list[str] | None = None) -> int:
     LLM_OPTIONS["stream"] = bool(getattr(args, "stream", True))
     LLM_OPTIONS["thinking_budget"] = int(getattr(args, "thinking_budget", 0) or 0)
     LLM_OPTIONS["reasoning_effort"] = str(getattr(args, "reasoning_effort", "") or "")
+    LLM_OPTIONS["disable_thinking"] = bool(getattr(args, "no_thinking", False))
     llm_info.update(
         {
             "max_tokens_effective": LLM_OPTIONS["max_tokens"] or int(cfg.vision_max_tokens),
             "stream": LLM_OPTIONS["stream"],
             "thinking_budget": LLM_OPTIONS["thinking_budget"] or None,
             "reasoning_effort": LLM_OPTIONS["reasoning_effort"] or None,
+            "disable_thinking": LLM_OPTIONS["disable_thinking"] or None,
         }
     )
     if getattr(args, "probe_model", False):
         return probe_model(cfg)
     print(
-        "[llm ] model=%s base_url=%s key=%s max_tokens=%d stream=%s budget=%s effort=%s"
+        "[llm ] model=%s base_url=%s key=%s max_tokens=%d stream=%s budget=%s effort=%s nothink=%s"
         % (
             llm_info["model"],
             llm_info["base_url"],
@@ -2772,6 +3100,7 @@ def main(argv: list[str] | None = None) -> int:
             llm_info["stream"],
             llm_info["thinking_budget"] or "-",
             llm_info["reasoning_effort"] or "-",
+            llm_info["disable_thinking"] or "-",
         )
     )
     emit = {item.strip() for item in str(args.emit).split(",") if item.strip() and item != "none"}
