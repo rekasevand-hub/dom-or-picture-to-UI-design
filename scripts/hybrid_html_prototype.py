@@ -287,6 +287,8 @@ def _extract_asset_crops(
         patch = image[box[1] : box[1] + box[3], box[0] : box[0] + box[2]]
         if patch.size and _looks_like_input_box(patch, box, texts or []):
             continue
+        if patch.size and _sparse_glyph(patch, box):
+            continue  # 按钮里的 `→`、单个字形的碎片，不是可复用素材
         kept.append(box)
         if len(kept) >= 8:
             break
@@ -308,6 +310,25 @@ def _extract_asset_crops(
             }
         )
     return records
+
+
+def _sparse_glyph(patch, box: list[int]) -> bool:
+    """小块 + 大面积留白 → 是箭头/单字形碎片，不是可复用素材。
+
+    按钮里的 `→`、标签旁的小三角会被连通域当成"图标"裁出来，模型再把它塞回按钮里，
+    看起来就像按钮里嵌了张错图。判据：短边 ≤64、面积 ≤3600，且"偏离自身主色 >28"
+    的像素不足 12%——真图标（实心/多彩）占比远高于此。
+    """
+    import numpy as np
+
+    if min(int(box[2]), int(box[3])) > 64 or int(box[2]) * int(box[3]) > 3600:
+        return False
+    flat = np.asarray(patch).reshape(-1, 3)
+    if flat.size == 0:
+        return False
+    base = np.median(flat, axis=0)
+    delta = np.abs(flat.astype(np.int16) - base.astype(np.int16)).max(axis=1)
+    return float((delta > 28).mean()) < 0.12
 
 
 def _overlap_ratio(a: list[int], b: list[int]) -> float:
@@ -580,11 +601,16 @@ def _same_card_group(a: dict, b: dict, canvas: tuple[int, int]) -> bool:
 
 def _group_card_grids(
     sections: list[dict], canvas: tuple[int, int], texts: list[dict] | None = None
-) -> tuple[list[dict], int, list[list[int]]]:
-    """把相邻的同规格卡片合并成 `card-grid`，并附上每张卡自己的悬浮徽章。"""
+) -> tuple[list[dict], int, list[list[int]], list[list[int]]]:
+    """把相邻的同规格卡片合并成 `card-grid`，并附上每张卡自己的悬浮徽章。
+
+    返回 `(outline, columns_hint, card_boxes, badge_boxes)`：`badge_boxes` 用于把
+    已被识别成徽章的连通域从 `assets` 里剔掉。
+    """
     merged: list[dict] = []
     columns_hint = 0
     card_boxes: list[list[int]] = []
+    badge_boxes: list[list[int]] = []
     index = 0
     while index < len(sections):
         group = [sections[index]]
@@ -595,15 +621,21 @@ def _group_card_grids(
         if len(group) >= 2:
             columns_hint = max(columns_hint, len(group))
             cards = []
+            sizes: list[list[int]] = []
             for item in group:
                 box = list(item.get("_box") or [])
                 if box:
                     card_boxes.append(box)
+                    sizes.append([int(box[2]), int(box[3])])
                 badges = (
                     detect_card_badges(box, texts, canvas)
                     if box and texts
                     else []
                 )
+                for badge in badges:
+                    if badge.get("_box"):
+                        badge_boxes.append(badge["_box"])
+                    badge.pop("_box", None)  # 内部坐标，绝不进 pack
                 fragments = {
                     fragment
                     for badge in badges
@@ -615,23 +647,30 @@ def _group_card_grids(
                     if line.strip() not in fragments
                 ]
                 cards.append({"items": items, "badges": badges})
-            merged.append(
-                {
-                    "_band_y": min(
-                        (float(item.get("_band_y") or item["_sort"]) for item in group),
-                        default=0.0,
-                    ),
-                    "section": f"卡片网格（{len(group)} 个同规格卡片并排）",
-                    "role": "card-grid",
-                    "columns": len(group),
-                    "cards": cards,
-                }
-            )
+            # 同规格卡片的宽度容差 5%（`_same_card_group` 已判过），取首张即可代表本组。
+            # 关键是**每组自己的尺寸**——全页共用一个中位数会把 76 高的底栏也套成 637。
+            grid_size = sizes[0] if sizes else []
+            entry = {
+                "_band_y": min(
+                    (float(item.get("_band_y") or item["_sort"]) for item in group),
+                    default=0.0,
+                ),
+                "section": f"卡片网格（{len(group)} 个同规格卡片并排）",
+                "role": "card-grid",
+                "columns": len(group),
+                "cards": cards,
+            }
+            if grid_size:
+                entry["card_size"] = grid_size
+            merged.append(entry)
             index = cursor
             continue
         merged.append(sections[index])
         index += 1
-    return merged, columns_hint, card_boxes
+    for entry in merged:
+        # `_box` 只服务于分组，绝不进 pack
+        entry.pop("_box", None)
+    return merged, columns_hint, card_boxes, badge_boxes
 
 
 # ── v2.5：外置标尺 / 2D 行带 / 块级几何 / 卡片徽章 ────────────────────────
@@ -874,6 +913,7 @@ def build_block_hints(
     canvas: tuple[int, int],
     macro: dict,
     bands: list[dict] | None = None,
+    card_sizes: list[list[int]] | None = None,
 ) -> dict:
     """块级尺寸与字号阶梯——给"多大"的锚点，不给"在哪"的坐标。"""
     width, height = (float(canvas[0]), float(canvas[1]))
@@ -883,8 +923,14 @@ def build_block_hints(
     if card_boxes:
         widths = sorted(box[2] for box in card_boxes)
         heights = sorted(box[3] for box in card_boxes)
-        hints["card_width"] = int(round(widths[len(widths) // 2]))
-        hints["card_height"] = int(round(heights[len(heights) // 2]))
+        # 多组不同规格的卡片网格时，**绝不能**给一个全页中位数：marketplace 只有一组
+        # 卡（637 高），底栏那条 76 高的横条也会被套成 637，直接把页面撑到画布外。
+        sizes = sorted({tuple(int(v) for v in size) for size in (card_sizes or []) if size})
+        if len(sizes) <= 1:
+            hints["card_width"] = int(round(widths[len(widths) // 2]))
+            hints["card_height"] = int(round(heights[len(heights) // 2]))
+        else:
+            hints["card_sizes"] = [list(size) for size in sizes]
         # 同一行两张卡之间的水平间隙
         gaps = []
         for left in card_boxes:
@@ -1018,6 +1064,8 @@ def detect_card_badges(card_box: list[int], texts: list[dict], canvas: tuple[int
                 "approx_size": [int(box[2]), int(box[3])],
                 "rotated": rotated,
                 "_fragments": [str(entry["text"]).strip() for entry in cluster],
+                # 内部用：把这个区域从 assets 里剔掉（别再把折扣章当图标贴回卡片）
+                "_box": [int(v) for v in box],
             }
         )
     badges.sort(key=lambda badge: -badge["approx_size"][0])
@@ -1075,18 +1123,8 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
     containers.sort(key=lambda n: (-(n["bbox"][2] * n["bbox"][3]), n["bbox"][1], n["bbox"][0]))
 
     macro = _macro_layout(containers, canvas, image)
-    # 品牌块先出图（它要按**未掩膜**的原图裁），再跑通用素材，避免重复与误裁
+    # 品牌块先出图（它要按**未掩膜**的原图裁）
     logo_record, logo_box = _brand_logo_asset(image, canvas, macro, texts, out_dir)
-    assets = _extract_asset_crops(
-        image,
-        [it["box"] for it in texts],
-        out_dir,
-        canvas,
-        texts=texts,
-        skip_boxes=[logo_box] if logo_box else None,
-    )
-    if logo_record:
-        assets = [logo_record] + assets
     # 外置刻度尺参考图（送模型的就是这张，画面本体零遮挡）
     ruler = build_ruler_image(image, out_dir / "reference_ruler.png")
 
@@ -1144,16 +1182,33 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         )
 
     sections.sort(key=lambda entry: entry["_sort"])
-    outline, columns_hint, card_boxes = _group_card_grids(sections, canvas, texts)
+    outline, columns_hint, card_boxes, badge_boxes = _group_card_grids(sections, canvas, texts)
     if columns_hint:
         macro["grid_columns"] = columns_hint
     for entry in outline:
         entry.pop("_sort", None)
         entry.pop("_box", None)
 
+    # 通用素材放到徽章识别**之后**：已被判成浮动徽章的连通域必须从 assets 里剔掉，
+    # 否则模型会把"5.8折"的章面 PNG 当成品牌图标贴到卡片标题左边（实测踩过）。
+    skip_boxes = [box for box in ([logo_box] if logo_box else []) + badge_boxes if box]
+    assets = _extract_asset_crops(
+        image,
+        [it["box"] for it in texts],
+        out_dir,
+        canvas,
+        texts=texts,
+        skip_boxes=skip_boxes,
+    )
+    if logo_record:
+        assets = [logo_record] + assets
+
     # v2.5：2D 行带 + 块级几何（有空间关系，没有逐字坐标）
     row_bands = build_row_bands(containers, texts, canvas)
-    block_hints = build_block_hints(card_boxes, texts, canvas, macro, row_bands)
+    grid_sizes = [entry["card_size"] for entry in outline if entry.get("card_size")]
+    block_hints = build_block_hints(
+        card_boxes, texts, canvas, macro, row_bands, card_sizes=grid_sizes
+    )
     # 把"哪个区块属于哪一行"显式写出来：否则模型按文档顺序排，右边那栏会掉到下一段
     _link_sections_to_bands(outline, row_bands)
     for entry in outline:
@@ -1280,8 +1335,10 @@ __COLUMNS_RULE__
    （`display:flex` + `justify-content:space-between`，或按 `w_pct` 分配列宽），
    **不许**让右栏掉到下一段——截图里"大标题 + 右侧搜索框"就是同一行。
    `y_range` 只用来判断上下顺序与段间距，**不是**给你写绝对定位的坐标。
-7. `block_hints` 给的是块级尺寸：卡片网格用 `repeat(__COLS__,minmax(0,1fr))`，
-   单卡高度约 `card_height`；字号按 `type_scale`（caption / body / h2 / h1）；
+7. `block_hints` 给的是块级尺寸：卡片网格用 `repeat(__COLS__,minmax(0,1fr))`；
+   **单卡高度以 `content_outline` 里该 `card-grid` 自带的 `card_size: [w,h]` 为准**
+   （不同区块的卡片尺寸可能差很大，`block_hints.card_height` 只是兜底）；
+   字号按 `type_scale`（caption / body / h2 / h1）；
    `compact_controls` 里的小控件按它给的宽度渲染，**不要 `flex:1` 拉满整列**。
 8. 表单行用 `display:grid;grid-template-columns:160px 1fr`；band 里的
    `fields[].control_width` 是该输入框的近似宽度。
@@ -1291,6 +1348,9 @@ __COLUMNS_RULE__
    单元格 `overflow:hidden`。**严禁**表格比画布宽（会右溢被裁）。
 10. 全页每个区块**只画一次**：不许把卡片区、表格、按钮行在页面底部再画一遍
    （重复块会把内容撑到画布外，底部被裁掉）。
+10b. **紧凑元素不许意外折行**：侧栏导航项、顶栏链接、标签、按钮统一
+   `white-space:nowrap`（侧栏 `系统管理` 被折成两行就是这么来的）；
+   需要省略时用 `text-overflow:ellipsis;overflow:hidden`，不要靠换行塞进去。
 
 【徽章】
 11. `content_outline` 里每张 card 的 `badges` 必须挂在**该卡片内部**：卡片
@@ -1307,7 +1367,9 @@ __COLUMNS_RULE__
 13. 文案逐字取自 `content_outline`，不得改写、不得编造；同一段文案**只出现一次**。
 14. `assets` 里的真实素材必须用 `<img src="assets/…">`（路径原样）：`kind:"logo"` 的
     放左上角、按 `width/height` 原尺寸，别拉伸；其余按 `placement` 摆位。
-    **禁止**用色块或假 SVG 替代，更**禁止**把素材拉伸成整页背景。
+    **每个 `assets` 路径全页最多使用一次**（同一张图贴两处＝错）；
+    徽章/折扣章**不要**贴图，用 CSS 画；按钮里的箭头直接用文本 `→`，不要用素材图。
+    **禁止**用色块或假 SVG 替代真实素材，更**禁止**把素材拉伸成整页背景。
 15. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
     `'Noto Sans SC','Open Sans','Microsoft YaHei',sans-serif`。
 

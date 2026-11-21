@@ -626,6 +626,81 @@ def test_repair_css_units_skips_unitless_line_height():
     assert "letter-spacing:2" in fixed and "letter-spacing:2px" not in fixed
 
 
+def test_group_card_grids_emits_card_size_and_badge_boxes():
+    """每个 card-grid 自带本组 card_size；徽章区域要能拿到 box（供 assets 剔除）。"""
+    from hybrid_html_prototype import _group_card_grids
+
+    canvas = (1000, 800)
+    cards = [
+        {
+            "role": "card",
+            "_box": [100, 200, 300, 400],
+            "_sort": 200,
+            "_band_y": 200,
+            "items": ["模型 A", "5.8折"],
+        },
+        {
+            "role": "card",
+            "_box": [500, 200, 300, 400],
+            "_sort": 200,
+            "_band_y": 200,
+            "items": ["模型 B"],
+        },
+    ]
+    texts = [
+        {"box": [330, 220, 30, 20], "text": "5.8"},
+        {"box": [335, 245, 20, 18], "text": "折"},
+        {"box": [110, 300, 60, 24], "text": "模型 A"},
+    ]
+    outline, columns, card_boxes, badge_boxes = _group_card_grids(cards, canvas, texts)
+    assert columns == 2
+    assert len(card_boxes) == 2
+    assert outline[0]["card_size"] == [300, 400]
+    assert badge_boxes, "徽章区域必须回传，否则 assets 剔不掉折扣章"
+    assert all("_box" not in entry for entry in outline)
+    assert all("_box" not in badge for card in outline[0]["cards"] for badge in card["badges"])
+
+
+def test_block_hints_uses_per_grid_card_sizes_when_they_differ():
+    from hybrid_html_prototype import build_block_hints
+
+    texts = [{"box": [0, 0, 100, 20], "text": "x"}]
+    cards = [[0, 0, 1000, 600], [0, 700, 1000, 80]]
+    hints = build_block_hints(
+        cards, texts, (1200, 900), {"grid_columns": 2}, None,
+        card_sizes=[[1000, 600], [1000, 80]],
+    )
+    assert hints["card_sizes"] == [[1000, 80], [1000, 600]]
+    # 尺寸不一致时绝不能再给一个全页中位数
+    assert "card_height" not in hints and "card_width" not in hints
+
+    # 只有一组规格时保留原来的全局值
+    single = build_block_hints(cards[:1], texts, (1200, 900), {}, None, card_sizes=[[1000, 600]])
+    assert single["card_height"] == 600
+
+
+def test_sparse_glyph_rejects_button_arrow_but_keeps_solid_icon():
+    import numpy as np
+
+    from hybrid_html_prototype import _sparse_glyph
+
+    # 白底上的细箭头：只有几个笔画像素
+    arrow = np.full((28, 28, 3), 255, np.uint8)
+    arrow[13:15, 8:20] = 40
+    arrow[8:13, 14:16] = 40
+    assert _sparse_glyph(arrow, [0, 0, 28, 28]) is True
+
+    # 实心多彩图标：不该被当成碎片
+    icon = np.zeros((24, 24, 3), np.uint8)
+    icon[:, :12] = (40, 120, 220)
+    icon[:, 12:] = (230, 80, 40)
+    assert _sparse_glyph(icon, [0, 0, 24, 24]) is False
+
+    # 大图不参与判定
+    big = np.full((80, 80, 3), 255, np.uint8)
+    assert _sparse_glyph(big, [0, 0, 80, 80]) is False
+
+
 def test_reasoning_effort_accepts_none_and_max():
     from hybrid_html_prototype import _parser
 
