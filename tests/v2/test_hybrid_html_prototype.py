@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -8,11 +11,24 @@ if str(PROJECT_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from hybrid_html_prototype import (  # noqa: E402
+    ABSOLUTE_RATIO_MAX,
+    TEXT_COVERAGE_MIN,
+    _detect_table,
+    clip_body,
+    _outline_texts,
     _overlap_ratio,
+    _placement_label,
+    _cluster_rows,
+    apply_llm_overrides,
     extract_html,
     normalise_html,
+    prompt_payload,
+    structure_gate,
     text_coverage,
 )
+
+
+# ── HTML 清洗 / 画布 ────────────────────────────────────────────────────────
 
 
 def test_extract_html_strips_fence_and_trims_to_document():
@@ -58,8 +74,43 @@ def test_normalise_html_without_head_still_lands_inside_document():
     assert html.index("hybrid-canvas") < html.index("<div>x</div>")
 
 
-def test_text_coverage_counts_verbatim_ocr_strings():
-    pack = {"ocr_texts": [{"text": "首页"}, {"text": "系统管理"}, {"text": "ab"}]}
+def test_normalise_html_wraps_body_in_fixed_clip_box():
+    """只写 overflow:hidden 压不住 scrollHeight——必须包一层定尺裁剪盒。"""
+    html = normalise_html("<html><body><div style=\"height:5000px\">x</div></body></html>", 800, 600)
+    assert 'id="hybrid-clip"' in html
+    assert "width:800px;height:600px;overflow:hidden" in html
+    # 裁剪盒必须在 body 里面、包住原内容
+    assert html.index("<body>") < html.index('id="hybrid-clip"') < html.index("height:5000px")
+    assert html.rindex("</div>") < html.rindex("</body>")
+
+
+def test_clip_body_is_noop_without_body_tag():
+    raw = "<div>fragment</div>"
+    assert clip_body(raw, 100, 50) == raw
+
+
+def test_structure_gate_flags_canvas_overflow():
+    structure = _structure(3, 50, button=1)
+    structure["scroll_width"] = 800
+    structure["scroll_height"] = 2116
+    gate = structure_gate(structure, coverage=0.95, canvas={"width": 800, "height": 1336})
+    assert gate["ok"] is False
+    assert "canvas-overflow" in gate["reasons"]
+    assert gate["canvas_overflow"]["height"] == [1336, 2116]
+
+
+# ── 文案覆盖率（v2：从 content_outline 还原，不再有 ocr_texts）───────────────
+
+
+def _pack(*sections: dict) -> dict:
+    return {"content_outline": list(sections)}
+
+
+def test_text_coverage_counts_verbatim_strings_from_outline():
+    pack = _pack(
+        {"section": "导航", "role": "header", "items": ["首页 ｜ 系统管理"]},
+        {"section": "散落", "role": "floating", "items": ["ab"]},
+    )
     html = "<div>首页</div><div>系统管理</div><span>ab</span>"
     assert text_coverage(html, pack) == 1.0
     # 少一条就是 2/3——覆盖率是"逐条命中"的硬指标，不接受模糊匹配
@@ -67,8 +118,234 @@ def test_text_coverage_counts_verbatim_ocr_strings():
     assert text_coverage("<div>首页</div>", pack) == 0.333
 
 
+def test_text_coverage_counts_table_cells_and_card_grids():
+    pack = _pack(
+        {
+            "section": "数据表格",
+            "role": "table",
+            "table": {"columns": ["#", "状态"], "rows": [["1", "SUCCESS"]]},
+        },
+        {"section": "卡片网格", "role": "card-grid", "columns": 2, "cards": [["标题甲"], ["标题乙"]]},
+    )
+    texts = _outline_texts(pack)
+    assert {"状态", "SUCCESS", "标题甲", "标题乙"} <= set(texts)
+    # 单字符（"#"、"1"）按噪声处理，不进分母——和 v1 的口径一致
+    assert "#" not in texts and "1" not in texts
+    assert text_coverage("<b>#</b><b>状态</b><b>1</b><b>SUCCESS</b><b>标题甲</b><b>标题乙</b>", pack) == 1.0
+
+
 def test_text_coverage_is_one_when_pack_has_no_texts():
-    assert text_coverage("<div>x</div>", {"ocr_texts": []}) == 1.0
+    assert text_coverage("<div>x</div>", {"content_outline": []}) == 1.0
+
+
+# ── 结构门禁 ────────────────────────────────────────────────────────────────
+
+
+def _structure(absolute: int, visible: int, **widgets) -> dict:
+    return {
+        "visible_elements": visible,
+        "absolute_elements": absolute,
+        "absolute_ratio": absolute / float(visible or 1),
+        "flex_elements": 3,
+        "grid_elements": 2,
+        "widgets": {"button": 0, "input": 0, "textarea": 0, "select": 0, "table": 0, **widgets},
+        "table_rows": 0,
+    }
+
+
+def test_structure_gate_accepts_reflowed_page():
+    gate = structure_gate(_structure(6, 120, button=2, input=1, table=1), coverage=0.95)
+    assert gate["ok"] is True
+    assert gate["reasons"] == []
+    assert gate["semantic_widgets"]["total"] == 4
+
+
+def test_structure_gate_flags_absolute_div_ocean():
+    gate = structure_gate(_structure(152, 152, button=0, input=0), coverage=0.95)
+    assert gate["ok"] is False
+    assert "absolute-ratio" in gate["reasons"]
+    # 边界：刚好等于阈值不算退化（<= 才通过）
+    edge = structure_gate(_structure(int(100 * ABSOLUTE_RATIO_MAX), 100), coverage=0.9)
+    assert edge["ok"] is True
+
+
+def test_structure_gate_flags_pasted_screenshot():
+    gate = structure_gate(_structure(0, 4), coverage=TEXT_COVERAGE_MIN - 0.01)
+    assert gate["ok"] is False
+    assert "text-coverage" in gate["reasons"]
+
+
+# ── 表格识别 ────────────────────────────────────────────────────────────────
+
+
+def _table_items(rows: list[list[str]], *, xs=(100, 300, 520), top=200, step=44) -> list[dict]:
+    items: list[dict] = []
+    for index, row in enumerate(rows):
+        y = top + index * step
+        for column, text in enumerate(row):
+            items.append({"text": text, "box": [xs[column], y, 90, 20]})
+    return items
+
+
+def test_detect_table_builds_header_and_rows():
+    rows = [
+        ["#", "执行时间", "状态"],
+        ["1", "2026-11-01 03:30:00", "SUCCESS"],
+        ["2", "2026-10-31 03:30:00", "SUCCESS"],
+        ["3", "2026-10-30 03:30:00", "SUCCESS"],
+    ]
+    detected = _detect_table(_table_items(rows), (1920, 826))
+    assert detected is not None
+    table, consumed = detected
+    assert table["columns"] == ["#", "执行时间", "状态"]
+    assert table["rows"] == rows[1:]
+    assert table["row_count"] == 3
+    assert len(consumed) == 12
+
+
+def test_detect_table_rejects_two_column_form_rows():
+    """每行两格、行行如此，是「标签 | 取值」的表单，不是数据表。"""
+    rows = [[f"字段{i}", f"取值{i}"] for i in range(5)]
+    assert _detect_table(_table_items(rows, xs=(100, 300)), (1920, 826)) is None
+
+
+def test_detect_table_rejects_misaligned_columns():
+    rows = [[f"c{r}{c}" for c in range(3)] for r in range(4)]
+    items = _table_items(rows)
+    for item in items:  # 逐行把列往右推，列边界完全对不齐
+        row_index = int((item["box"][1] - 200) / 44)
+        item["box"][0] += row_index * 70
+    assert _detect_table(items, (1920, 826)) is None
+
+
+def test_detect_table_rejects_short_band():
+    rows = [["#", "时间", "状态"], ["1", "t", "ok"]]
+    assert _detect_table(_table_items(rows), (1920, 826)) is None
+
+
+def test_cluster_rows_keeps_same_line_together_and_sorts_by_x():
+    items = [
+        {"text": "右", "box": [300, 100, 40, 20]},
+        {"text": "左", "box": [100, 102, 40, 20]},
+        {"text": "下", "box": [100, 160, 40, 20]},
+    ]
+    rows = _cluster_rows(items)
+    assert [len(row["items"]) for row in rows] == [2, 1]
+    assert [item["text"] for item in rows[0]["items"]] == ["左", "右"]
+
+
+# ── 提示词里不许有坐标 ──────────────────────────────────────────────────────
+
+
+def test_prompt_payload_carries_no_per_item_coordinates():
+    pack = {
+        "canvas": {"width": 800, "height": 600, "background": "#ffffff"},
+        "macro_layout": {
+            "sidebar": {"width": 220},
+            "topbar": {"height": 60},
+            "content": {"left": 220, "top": 60, "right": 800, "bottom": 600},
+            "main_axis": "sidebar-left",
+        },
+        "content_outline": [
+            {"section": "顶栏", "role": "header", "items": ["首页 ｜ 设置"]},
+            {"section": "数据表格", "role": "table",
+             "table": {"columns": ["#", "状态"], "rows": [["1", "OK"]]}},
+        ],
+        "assets": [{"path": "assets/crop_0.png", "width": 32, "height": 32, "placement": "左上角"}],
+        # 内部字段（不该出现在 payload 里）
+        "ocr_texts": [{"box": [10, 10, 20, 20], "text": "首页"}],
+        "regions": [{"box": [0, 0, 800, 60]}],
+    }
+    payload = prompt_payload(pack)
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert set(payload) == {"canvas", "macro_layout", "content_outline", "assets"}
+    # 四元数字数组是逐条坐标的指纹
+    assert not re.search(
+        r"\[\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\]",
+        serialized,
+    )
+    assert "ocr_texts" not in serialized and "regions" not in serialized
+
+
+def test_rules_forbid_absolute_layout_and_require_semantics():
+    from hybrid_html_prototype import _rules_for
+
+    rules = _rules_for(
+        {"width": 1440, "height": 900, "background": "#0d1117"},
+        {"sidebar": {"width": 232}, "topbar": {"height": 64}, "grid_columns": 2},
+    )
+    assert "display:flex" in rules and "display:grid" in rules and "<table>" in rules
+    assert "position:absolute" in rules  # 是禁令，不是用法
+    assert "严禁" in rules
+    assert "232px" in rules and "64px" in rules
+    assert "repeat(2" in rules
+    # 画布/底色必须钉进规则
+    assert "1440px" in rules and "900px" in rules and "#0d1117" in rules
+    # 旧的"按 box 绝对定位"话术必须消失
+    assert "ocr_texts" not in rules and "regions[i]" not in rules
+
+
+def test_rules_without_sidebar_say_so():
+    from hybrid_html_prototype import _rules_for
+
+    rules = _rules_for({"width": 800, "height": 600, "background": "#fff"}, {"main_axis": "plain"})
+    assert "本页没有侧栏" in rules
+
+
+# ── 素材方位 ────────────────────────────────────────────────────────────────
+
+
+def test_placement_label_is_nine_grid_chinese():
+    canvas = (1000, 1000)
+    assert _placement_label([0, 0, 50, 50], canvas) == "左上角"
+    assert _placement_label([950, 0, 50, 50], canvas) == "右上角"
+    assert _placement_label([0, 950, 50, 50], canvas) == "左下角"
+    assert _placement_label([950, 950, 50, 50], canvas) == "右下角"
+    assert _placement_label([475, 475, 50, 50], canvas) == "画布正中"
+    assert _placement_label([460, 0, 50, 50], canvas) == "顶部居中"
+
+
+# ── 模型切换参数 ────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _Cfg:
+    vision_model: str = "qwen3-vl-plus"
+    vision_base_url: str = "https://dashscope.example/v1"
+    vision_api_key: str | None = "default-key"
+
+
+def test_apply_llm_overrides_swaps_model_and_base_url():
+    cfg, info = apply_llm_overrides(
+        _Cfg(), model="qwen3-vl-max", base_url="https://other.example/v1"
+    )
+    assert cfg.vision_model == "qwen3-vl-max"
+    assert cfg.vision_base_url == "https://other.example/v1"
+    assert info["model"] == "qwen3-vl-max"
+    assert info["overrides"] == ["vision_base_url", "vision_model"]
+
+
+def test_apply_llm_overrides_reads_key_from_named_env(monkeypatch):
+    monkeypatch.setenv("HYBRID_TEST_KEY", "sk-secret-value")
+    cfg, info = apply_llm_overrides(_Cfg(), api_key_env="HYBRID_TEST_KEY")
+    assert cfg.vision_api_key == "sk-secret-value"
+    assert info["api_key_env"] == "HYBRID_TEST_KEY"
+    assert info["api_key_present"] is True
+    assert info["key_source"] == "env"
+    # 明文 Key 绝不能进可落盘的描述
+    assert "sk-secret-value" not in json.dumps(info)
+
+
+def test_apply_llm_overrides_falls_back_to_config_key(monkeypatch):
+    monkeypatch.delenv("MISSING_KEY_ENV", raising=False)
+    cfg, info = apply_llm_overrides(_Cfg(), api_key_env="MISSING_KEY_ENV")
+    assert cfg.vision_api_key == "default-key"
+    assert info["api_key_present"] is True
+    assert info["key_source"] == "config"
+    assert "default-key" not in json.dumps(info)
+
+
+# ── 杂项 ────────────────────────────────────────────────────────────────────
 
 
 def test_overlap_ratio_is_containment_not_iou():
