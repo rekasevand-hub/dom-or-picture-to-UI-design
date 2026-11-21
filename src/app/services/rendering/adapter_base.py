@@ -616,6 +616,18 @@ class PrototypeAdapter(ABC):
         免得两边字体度量不同、折出来的行数对不上。
         """
         measured_lines = spec.get("measuredLines")
+        if (
+            _single_line_text(spec)
+            and not spec.get("richRuns")
+            and not (
+                isinstance(measured_lines, (list, tuple)) and len(measured_lines) > 1
+            )
+        ):
+            # 单行文本绝不能带 `lines`：插件里 `lines` 分支会把 textAutoResize 强制成
+            # NONE + 固定宽度，正好覆盖掉 `singleLine`——胶囊标签 "Figma" 就因此在
+            # Figma 里被折成 "Figm/a"（盒宽 32px < 自动宽 35px）。单行的排版信息
+            # 已经在 x/y/fontSize/textAlign 里，不需要行数组。
+            return {key: value for key, value in spec.items() if key != "lines"}
         if spec.get("richRuns") and _single_line_text(spec) and not measured_lines:
             return spec
         if isinstance(measured_lines, (list, tuple)) and measured_lines:

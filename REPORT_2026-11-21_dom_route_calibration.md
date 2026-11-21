@@ -197,3 +197,93 @@ python -m src.main --url file:///.../dom_bench_marketplace.html \
 python scripts/figma_replay.py --out output/run_x --design 12_design.json --calibrate
 python scripts/dom_readback_calibrate.py --run output/run_x --apply
 ```
+
+---
+
+# 追加：Figma 真机补考（同日 15:10，插件已 Run）
+
+## A. 真机 vs 本地 SVG（同一份设计稿、同一把尺子）
+
+| 页面 | 口径 | within30 | within15 | mean |
+|---|---|---|---|---|
+| marketplace | SVG 光栅 | 98.23 | 97.63 | 1.215 |
+| marketplace | **Figma 真机** | **97.06** | **96.47** | **2.448** |
+| erp | SVG 光栅 | 99.28 | 97.31 | 1.443 |
+| erp | **Figma 真机** | **97.59** | **96.86** | **2.529** |
+
+真机比 SVG 低 1.2~1.7 分，差在字体面（Figma 拿到的不是 Segoe UI Semibold）与
+抗锯齿，不是几何——回读几何与设计稿逐节点一致（见 §B）。
+
+回读几何偏差（DOM 真值 vs Figma 回读，按"类型 + 最近几何"配对）：
+
+| 页面 | 配对 | mean \|dx\| | mean \|dy\| | max \|dx\| | max \|dy\| | 意外折行 |
+|---|---|---|---|---|---|---|
+| marketplace | 95 | 2.44 | 1.87 | 37 | 68 | 0 |
+| erp | 170 | 8.77 | 6.58 | 223 | 69 | 0 |
+
+> ERP 的 max 偏大是**同名节点**的残差：表格里成排的 `td` / `div` 图层名完全相同，
+> 按名字配对时偶尔会取到相邻行的同名节点。均值（对重复行不敏感）才是可用信号。
+
+## B. `--calibrate` A/B：三轮修正后归零，**默认关**
+
+| 轮次 | 配对方式 | 改动 | 真机 within30 | 结论 |
+|---|---|---|---|---|
+| cal1 | 名字先到先得 | 18 | **88.55**（−8.5） | 负收益：控件被配到自己的文字节点，dx=padding、dw=−2×padding |
+| cal2 | 名字 + 类型 | 18 | 88.55 | 仍负：文本元素与 Figma 字形盒本来就是两个口径 |
+| cal3 | 文本只判折行 | 4 | 88.53 | 仍负：发丝线（1px 分隔线）被配到同名容器，1px 线被拉成 69px 面板 |
+| cal4 | 以**设计稿**为漂移基准 + 发丝线护栏 | **0** | **97.06**（= 不校准） | 无操作 |
+
+结论与决策：
+1. **DOM→Figma 的发射端是忠实的**：回读与设计稿逐节点一致（design≈readback），
+   所以"回读校准"在这条链路上没有可修的东西——真正会漂的是 SVG 光栅那一侧。
+2. 校准器保留（引擎 + CLI + `figma_replay --calibrate` + 7 条单测），**`dom` 路由默认关**。
+   理由：零收益、多一次重画（~40s），且历史上三种朴素配对都会把已经正确的东西推歪。
+3. 记进报告的三条"别踩"：① 同名节点必须按类型 + 最近几何配对；② 文本元素与 Figma
+   字形盒不是同一口径（按钮文字居中，元素盒含 padding）；③ 漂移基准是**设计稿**，
+   不是 DOM 真值——设计稿允许故意偏离（逃生舱外扩 4px）。
+
+## C. 真机暴露并修掉的三个坑（都已落地）
+
+| 坑 | 现象 | 修法 |
+|---|---|---|
+| Figma 渐变角度 | 卡片/缩略图渐变整体转 90° | 真机标定 `rendered = (90 − angle) mod 360` → 传 `90 − cssAngle`；marketplace 真机 within30 从 **92.65 → 97.06** |
+| 逃生舱 PNG 没有 alpha | 倾斜印章在 Figma 里是一块黑方框 | `html/body` 背景要显式 `transparent`（body 背景会**传播到画布**，visibility 拦不住），再叠 CDP `setDefaultBackgroundColorOverride`；同时 clip 外扩 4px 收 `outline`，否则折扣章只剩中间的字 |
+| 单行文本被派发 `lines` | 胶囊 "Figma" 在 Figma 里断成 "Figm/a" | 插件里 `lines` 分支会覆盖 `singleLine`（强制 NONE + 固定宽）。单行文本不再下发 `lines`，交给 `WIDTH_AND_HEIGHT` |
+
+## D. 未闭环：`text-decoration: line-through` 未上真机（插件版本问题）
+
+真机导出里 "¥ 499" **没有删除线**。定位结果：当前运行的插件不是本 worktree 的 bundle——
+
+- 本 worktree `figma_bridge/code.js`（14:44）含 `applyTextDecoration` 与
+  `summary.textDecoration/textAutoResize`；
+- 插件回报的 `get_node_tree` **没有**这两个字段 → 跑的是旧 bundle；
+- 机器上已导入的插件大概率指向 `D:/LLM-Data/Figma_auto_agent/figma_bridge/manifest.json`
+  （`code.js` 时间戳 11-17，`grep applyTextDecoration` = 0）。
+
+处理：需要在 Figma 里重新 **Import plugin from manifest…**，指向
+`C:/Users/lzq/WorkBuddy/Worktrees/Figma_auto_agent/feature-precise-agent-router-496e1371/figma_bridge/manifest.json`，
+然后重跑 marketplace（约 1 分钟）即可确认这 2 个节点的删除线。代码侧已就绪：
+`setRangeTextDecoration` 是唯一真正生效的 API（`textDecoration` 属性是只读的，
+设了不报错也不生效——已用红蓝渐变文本导出逐像素验证）。
+
+## E. QA 巡检与 Axure 双页
+
+- `vlm_qa_inspect.py --no-vlm` 两页真机导出各跑一次：报告 + `qa_overlay.png` 落盘，
+  四桶计数全 0（**没有 VISION_API_KEY**，`--no-vlm` 只验通路与 overlay，不做归因）。
+- Axure 两页各跑两次独立进程：
+
+| 页面 | 页/控件/资源 | self_check | integrity | 逐字节 | comparison |
+|---|---|---|---|---|---|
+| marketplace | 1 / 106 / 9 | ok | ok | `bc210bcf…` 两次一致 | ok=false（content_mismatches=0，±1px 高取整） |
+| erp | 1 / 176 / 7 | ok | ok | `096a6f80…` 两次一致 | ok=false（同上） |
+
+降级账本：marketplace 6 类（auto-layout 25 / clip 21 / gradient 8 / text-decoration 9 /
+letter-spacing 2 / css-effect-rasterized 2），erp 3 类（auto-layout 37 / clip 48 /
+letter-spacing 12）。
+
+## F. 复核
+
+| 项 | 结果 |
+|---|---|
+| 七页冻结红线 | **13 / 6 / 10 / 14 / 9 / 3 / 6**（未动） |
+| 全量单测 | **1736 passed / 8 skipped / 0 failed** |

@@ -1985,6 +1985,9 @@ _LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 _STEALTH_INIT = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
 
 
+# 逃生舱截图的外扩量（px）：给 outline / 投影留出溢出的那一圈
+ESCAPE_PAD = 4
+
 ESCAPE_SCOPE_JS = r"""
 (idx) => {
   const selector = '[data-wb-esc="' + idx + '"]';
@@ -1999,7 +2002,10 @@ ESCAPE_SCOPE_JS = r"""
   // visibility:hidden 连元素自己的底色/边框一起不画（不像 opacity:0 仍占绘制），
   // 所以被隐藏的祖先不会给逃生舱截图留下"背景底"——截出来才是真透明。
   style.textContent =
-    'html.__wb_esc * { visibility: hidden !important; }'
+    'html.__wb_esc, html.__wb_esc * { visibility: hidden !important; }'
+    // body 的 background 会被**传播到画布**（CSS 背景传播规则），visibility 拦不住它；
+    // 不清掉，截出来永远是不透明的页面底色（实测 132×132×3，没有 alpha 通道）。
+    + 'html.__wb_esc, html.__wb_esc body { background: transparent !important; }'
     + 'html.__wb_esc ' + selector + ', html.__wb_esc ' + selector + ' * '
     + '{ visibility: visible !important; }';
   document.documentElement.classList.add('__wb_esc');
@@ -2060,13 +2066,34 @@ def capture_escape_rasters(
         try:
             if session is None:
                 session = page.context.new_cdp_session(page)
+                # 清掉页面默认背景色（不透明）。只靠 visibility 蒙版不够：
+                # `Page.captureScreenshot` 会把画布底色一起烤进 PNG，贴回渐变卡片上
+                # 就是一块黑方块（实测 132×132×**3**，根本没有 alpha 通道）。
+                try:
+                    session.send(
+                        "Emulation.setDefaultBackgroundColorOverride",
+                        {"color": {"r": 0, "g": 0, "b": 0, "a": 0}},
+                    )
+                except Exception:  # noqa: BLE001 - 老 CDP 不支持就退回不透明
+                    pass
+            # 外扩 PAD：`outline` / `box-shadow` 画在 border-box **之外**，
+            # getBoundingClientRect 不含它们。不扩，折扣章的双层描边圈会被裁掉
+            # （实测只剩中间的字）。图元盒子同步外扩，贴回去才对得齐。
+            pad = ESCAPE_PAD
+            box = [
+                float(node.get("x") or 0) - pad,
+                float(node.get("y") or 0) - pad,
+                float(node.get("w") or 0) + pad * 2,
+                float(node.get("h") or 0) + pad * 2,
+            ]
             clip = {
-                "x": max(0.0, float(node.get("x") or 0) + float(scroll[0])),
-                "y": max(0.0, float(node.get("y") or 0) + float(scroll[1])),
-                "width": max(1.0, float(node.get("w") or 0)),
-                "height": max(1.0, float(node.get("h") or 0)),
+                "x": max(0.0, box[0] + float(scroll[0])),
+                "y": max(0.0, box[1] + float(scroll[1])),
+                "width": max(1.0, box[2]),
+                "height": max(1.0, box[3]),
                 "scale": scale,
             }
+            node["escapeBox"] = [int(round(v)) for v in box]
             answer = session.send(
                 "Page.captureScreenshot",
                 {
@@ -2095,6 +2122,10 @@ def capture_escape_rasters(
             "reason": str(node.get("escape") or ""),
         }
     if session is not None:
+        try:
+            session.send("Emulation.setDefaultBackgroundColorOverride", {})
+        except Exception:  # noqa: BLE001
+            pass
         try:
             session.detach()
         except Exception:  # noqa: BLE001

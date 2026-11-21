@@ -973,6 +973,16 @@ class DomProvider(BaseProvider):
                 continue
             if i in escape_nodes:
                 escaped = escape_nodes[i]
+                # 逃生舱的像素比元素盒大一圈（outline/投影），盒子一并外扩才对得齐。
+                escape_box = escaped.get("escapeBox")
+                if isinstance(escape_box, (list, tuple)) and len(escape_box) == 4:
+                    escaped = {
+                        **escaped,
+                        "x": escape_box[0],
+                        "y": escape_box[1],
+                        "w": escape_box[2],
+                        "h": escape_box[3],
+                    }
                 bbox = _canvas_bbox(escaped, ctx.image_w, ctx.image_h, min_size=cmin)
                 if bbox is None:
                     continue

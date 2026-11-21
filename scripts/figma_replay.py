@@ -470,6 +470,11 @@ def main() -> int:
         help="首个画板名与清理前缀（默认 Screen）",
     )
     ap.add_argument(
+        "--no-font-report",
+        action="store_true",
+        help="跳过字体报告（font_report 在部分插件版本上会超时，并把桥接置为背压状态）",
+    )
+    ap.add_argument(
         "--calibrate",
         action="store_true",
         help="导出后按 DOM 真值做一次确定性回读校准，再重画一遍（默认关）",
@@ -554,7 +559,8 @@ def main() -> int:
         print(f"[clean] 清掉旧画板 {stale.get('removed')} 个")
         adapter.render_design(design)
         print(f"[draw ] 已下发，画板 id={adapter.frame_id}")
-        _dump_font_report(adapter, out, design)
+        if not args.no_font_report:
+            _dump_font_report(adapter, out, design)
         tree = adapter._send(
             "get_node_tree",
             {
@@ -575,6 +581,9 @@ def main() -> int:
             if calibration.get("applied"):
                 # 校准改的是设计稿几何，必须重新发射才生效：清掉旧画板再画一次。
                 adapter._send("remove_nodes_by_name", {"name": SCREEN_NAME, "prefix": True})
+                # frame_id 必须清空：_ReplayAdapter 只在"第一个 Frame"时记录画板，
+                # 旧画板已经删掉，不清空的话导出会指向一个不存在的节点。
+                adapter.frame_id = None
                 adapter.render_design(design)
                 tree = adapter._send(
                     "get_node_tree",

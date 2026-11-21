@@ -308,9 +308,10 @@ def parse_css_gradient(css):
     只做**确定性**解析：颜色 + 停靠点 + 角度，认不出来的（`repeating-`、`color-mix()`、
     锥形渐变、带 `in oklch` 的插值）一律返回 None，由调用方决定退回位图或纯色。
 
-    角度口径：CSS 以「向上」为 0°、顺时针为正。`angle` 沿用既有字段名、保持 CSS
-    度数（既有 Figma 路径一直这么吃，不在这里改语义），`cssAngle` 是给 SVG 的显式
-    副本——SVG 按它算 x1/y1/x2/y2 的方向向量。两端各拿各的，不靠各自猜。
+    角度口径：CSS 以「向上」为 0°、顺时针为正，`cssAngle` 存这个值，SVG 按它算
+    x1/y1/x2/y2 的方向向量。`angle` 是 **Figma 口径**——真机标定（2026-11-21，
+    120×120 方块三停靠点扫角：`rendered = (90 − angle) mod 360`），所以要给
+    Figma 的值是 `90 − cssAngle`。两端各拿各的，不靠各自猜。
     """
     body = str(css or "").strip()
     match = re.search(r"(linear|radial)-gradient\((.*)\)\s*$", body, re.IGNORECASE)
@@ -363,7 +364,7 @@ def parse_css_gradient(css):
     return {
         "type": kind,
         "cssAngle": css_angle,
-        "angle": css_angle,
+        "angle": round((90.0 - css_angle) % 360.0, 2),
         "stops": [stop["color"] for stop in stops],
         "detailedStops": stops,
         "css": body,

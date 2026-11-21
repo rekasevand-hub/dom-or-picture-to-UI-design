@@ -109,7 +109,11 @@ def test_plan_detects_three_kinds_and_ignores_aligned_node():
     # 卡片与面板在设计稿里本来就等于 DOM 真值（偏差只存在于回读侧）→ already-correct，
     # 真正需要改设计稿的只有"意外折行"这一条。
     assert plan["counts"]["changes"] == 1
-    assert any(item["reason"] == "already-correct" for item in plan["skipped"])
+    # 设计稿几何本来就和 DOM 一致 → 回读的偏差属于发射端，改设计稿没有意义
+    assert any(
+        item["reason"] in {"already-correct", "emitter-drift-only"}
+        for item in plan["skipped"]
+    )
 
 
 def test_apply_restores_dom_geometry_and_single_line():

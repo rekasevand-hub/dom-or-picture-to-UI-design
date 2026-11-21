@@ -64,6 +64,7 @@ def readback_index(
                     "y": _number(box.get("y")) - origin[1],
                     "w": _number(box.get("width") or node.get("width")),
                     "h": _number(box.get("height") or node.get("height")),
+                    "type": str(node.get("type") or ""),
                 }
             )
         for child in node.get("children") or []:
@@ -110,7 +111,7 @@ def plan_calibration(
 ) -> dict[str, Any]:
     """产出校准计划（不修改 design）。返回可直接落盘的 JSON。"""
     index = readback_index(readback, origin)
-    consumed: dict[str, int] = {}
+    consumed: dict[str, set[int]] = {}
     entries: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for position, element in enumerate(design.get("elements") or []):
@@ -120,12 +121,38 @@ def plan_calibration(
         if not name or name not in index:
             continue
         bucket = index[name]
-        cursor = consumed.get(name, 0)
-        if cursor >= len(bucket):
+        # 同名节点不止一个（控件 = 底框 + 文字、同 class 的 td/标签）。按顺序硬配会把
+        # 按钮的文字当成按钮本身：x/y 多出一个 padding、宽高各少两倍 padding，于是
+        # 每个控件都被判成"漂移 + 塌缩"——实测 18 条全错、校准后反而 -8.5 分。
+        # 这里的配法：① 类型要对得上（文本元素只配 TEXT，其它只配非 TEXT）；
+        # ② 在候选里挑**离设计稿几何最近**的那个（确定性：距离相同取文档序在前）。
+        used = consumed.setdefault(name, set())
+        candidates = [
+            (position_in_bucket, item)
+            for position_in_bucket, item in enumerate(bucket)
+            if position_in_bucket not in used
+        ]
+        if not candidates:
             skipped.append({"node": name, "reason": "readback-extra-name"})
             continue
-        consumed[name] = cursor + 1
-        measured = bucket[cursor]
+        want_text = str(element.get("type") or "").lower() == "text"
+        typed = [
+            item
+            for item in candidates
+            if (item[1].get("type") == "TEXT") == want_text
+            or not item[1].get("type")
+        ]
+        pool = typed or candidates
+        anchor_x = _number(element.get("x"))
+        anchor_y = _number(element.get("y"))
+        position_in_bucket, measured = min(
+            pool,
+            key=lambda item: (
+                abs(item[1]["x"] - anchor_x) + abs(item[1]["y"] - anchor_y),
+                item[0],
+            ),
+        )
+        used.add(position_in_bucket)
         truth = _dom_geometry(dom_nodes, element.get("domIndex"))
         if truth is None:
             continue
@@ -135,34 +162,70 @@ def plan_calibration(
             "w": _number(element.get("width")),
             "h": _number(element.get("height")),
         }
-        dx = measured["x"] - truth["x"]
-        dy = measured["y"] - truth["y"]
-        dw = measured["w"] - truth["w"]
-        dh = measured["h"] - truth["h"]
+        # 漂移 = 回读 − **设计稿当前值**（不是 DOM 真值）。设计稿允许故意偏离 DOM
+        # （逃生舱外扩 4px、控件文字居中留给字形盒），拿 DOM 当基准会把"我们说好的
+        # 偏离"当成漂移来修，越修越偏——实测第一版校准 18 条全错、整页 -8.5 分。
+        drift_x = measured["x"] - current["x"]
+        drift_y = measured["y"] - current["y"]
+        drift_w = measured["w"] - current["w"]
+        drift_h = measured["h"] - current["h"]
         change: dict[str, Any] = {}
         reasons: list[str] = []
-        if abs(dx) > tolerance or abs(dy) > tolerance:
-            if abs(dx) > max_shift or abs(dy) > max_shift:
+        textual = str(element.get("type") or "").lower() in {"text", "button", "input"}
+        if not textual and (abs(drift_x) > tolerance or abs(drift_y) > tolerance):
+            if abs(drift_x) > max_shift or abs(drift_y) > max_shift:
                 skipped.append(
-                    {"node": name, "reason": "shift-over-limit", "dx": dx, "dy": dy}
+                    {
+                        "node": name,
+                        "reason": "shift-over-limit",
+                        "dx": round(drift_x, 2),
+                        "dy": round(drift_y, 2),
+                    }
                 )
-            else:
+            elif abs(truth["x"] - current["x"]) > tolerance or abs(
+                truth["y"] - current["y"]
+            ) > tolerance:
+                # 只有"设计稿自己就和 DOM 不一致"才动设计稿；否则这是发射端的偏移，
+                # 改设计稿只会把已经正确的东西推歪。
                 change["x"] = truth["x"]
                 change["y"] = truth["y"]
                 reasons.append("coordinate-drift")
-        if dw < -COLLAPSE_MIN_PX or dh < -COLLAPSE_MIN_PX:
-            change["width"] = max(truth["w"], current["w"])
-            change["height"] = max(truth["h"], current["h"])
-            reasons.append("container-collapse")
+            else:
+                skipped.append(
+                    {
+                        "node": name,
+                        "reason": "emitter-drift-only",
+                        "dx": round(drift_x, 2),
+                        "dy": round(drift_y, 2),
+                    }
+                )
+        if not textual and (drift_w < -COLLAPSE_MIN_PX or drift_h < -COLLAPSE_MIN_PX):
+            # 发丝线（1~2px 分隔线）永远不做尺寸修正：它的"塌缩"多半是配到了同名容器，
+            # 一改就把 1px 的线画成整块面板（实测把顶栏盖掉 69px）。
+            if current["h"] > 4 and current["w"] > 4:
+                target_w = max(truth["w"], current["w"])
+                target_h = max(truth["h"], current["h"])
+                if (
+                    abs(target_w - current["w"]) > tolerance
+                    or abs(target_h - current["h"]) > tolerance
+                ):
+                    change["width"] = target_w
+                    change["height"] = target_h
+                    reasons.append("container-collapse")
         single_line = int(element.get("textEmLines") or 0) == 1
-        if single_line and measured["h"] >= _line_height(element) * WRAP_RATIO:
-            change["width"] = max(truth["w"], measured["w"])
+        box_is_one_line = current["h"] <= _line_height(element) * WRAP_RATIO
+        if (
+            single_line
+            and box_is_one_line
+            and measured["h"] >= _line_height(element) * WRAP_RATIO
+        ):
+            target_w = max(truth["w"], current["w"])
+            if abs(target_w - current["w"]) > tolerance:
+                change["width"] = target_w
             change["singleLine"] = True
             reasons.append("unexpected-wrap")
         if not reasons:
             continue
-        # 设计稿本来就和 DOM 真值一致（偏差只出现在回读侧）：改设计稿没有意义，
-        # 如实记为 already-correct，交给下游判断要不要 detach Auto Layout。
         effective = {
             key: value
             for key, value in change.items()
@@ -187,10 +250,10 @@ def plan_calibration(
                 "before": current,
                 "after": {**current, **change},
                 "delta": {
-                    "dx": round(dx, 2),
-                    "dy": round(dy, 2),
-                    "dw": round(dw, 2),
-                    "dh": round(dh, 2),
+                    "dx": round(drift_x, 2),
+                    "dy": round(drift_y, 2),
+                    "dw": round(drift_w, 2),
+                    "dh": round(drift_h, 2),
                 },
             }
         )

@@ -152,6 +152,31 @@ def _readback_boxes(readback: dict, origin: tuple[float, float]) -> dict[str, li
     return boxes
 
 
+def _drift_pairs(pairs: list[tuple[list[float], list[float]]]) -> dict[str, Any]:
+    """逐对（DOM 真值, 回读盒）算 |dx|/|dy|/|dw|/|dh| 的均值与最大值。"""
+    if not pairs:
+        return {"matched": 0, "mean_abs_dx": None, "max_abs_dx": None}
+    per_axis: dict[str, list[float]] = {"dx": [], "dy": [], "dw": [], "dh": []}
+    worst = []
+    for index, (truth_box, measured_box) in enumerate(pairs):
+        deltas = [measured_box[i] - truth_box[i] for i in range(4)]
+        per_axis["dx"].append(abs(deltas[0]))
+        per_axis["dy"].append(abs(deltas[1]))
+        per_axis["dw"].append(abs(deltas[2]))
+        per_axis["dh"].append(abs(deltas[3]))
+        worst.append((max(abs(v) for v in deltas), index, [round(v, 1) for v in deltas]))
+    worst.sort(reverse=True)
+    report: dict[str, Any] = {"matched": len(pairs)}
+    for axis, values in per_axis.items():
+        report[f"mean_abs_{axis}"] = round(sum(values) / len(values), 2)
+        report[f"max_abs_{axis}"] = round(max(values), 1)
+    report["worst"] = [
+        {"index": key, "delta": delta, "max_abs": round(score, 1)}
+        for score, key, delta in worst[:5]
+    ]
+    return report
+
+
 def _drift(
     truth: dict[Any, list[float]], measured: dict[Any, list[float]]
 ) -> dict[str, Any]:
@@ -370,21 +395,53 @@ def score_run(
 
     truth = _dom_boxes(dom_nodes)
     if readback is not None and Path(readback).is_file():
-        # 回读树只认图层名，所以真值要按"设计稿元素名 → domIndex → DOM 盒子"倒查一次。
-        # 设计稿的 name 就是 `_layer_name()` 的输出，与 Figma 图层名逐字节同源。
-        measured = _readback_boxes(_load_json(Path(readback), {}), origin)
-        name_truth: dict[str, list[float]] = {}
+        # 回读配对必须按"类型 + 最近几何"来，不能按名字先到先得：同名节点到处都是
+        # （控件 = 底框 + 文字、同 class 的 td），先把名字配错再算差值，得到的是
+        # 几十上百像素的假漂移（实测 dx 最大 763px）。与校准器共用同一套配对规则。
+        from src.app.services.rendering.dom_readback_calibration import readback_index
+
+        index = readback_index(_load_json(Path(readback), {}), origin)
+        used: dict[str, set[int]] = {}
+        pairs: list[tuple[list[float], list[float]]] = []
         for element in design.get("elements") or []:
             if not isinstance(element, dict):
                 continue
-            index = element.get("domIndex")
             name = str(element.get("name") or "")
-            box = truth.get(index) if isinstance(index, int) else None
-            if box is not None and name:
-                name_truth.setdefault(name, box)
-        report["drift"] = _drift(name_truth, measured)
-    else:
-        report["drift"] = _drift(truth, _design_boxes(design))
+            bucket = index.get(name)
+            if not bucket:
+                continue
+            taken = used.setdefault(name, set())
+            candidates = [
+                (position, item)
+                for position, item in enumerate(bucket)
+                if position not in taken
+            ]
+            if not candidates:
+                continue
+            want_text = str(element.get("type") or "").lower() == "text"
+            typed = [
+                item
+                for item in candidates
+                if (item[1].get("type") == "TEXT") == want_text
+                or not item[1].get("type")
+            ]
+            pool = typed or candidates
+            anchor_x = float(element.get("x") or 0)
+            anchor_y = float(element.get("y") or 0)
+            position, measured = min(
+                pool,
+                key=lambda item: (
+                    abs(item[1]["x"] - anchor_x) + abs(item[1]["y"] - anchor_y),
+                    item[0],
+                ),
+            )
+            taken.add(position)
+            box = truth.get(element.get("domIndex"))
+            if box is None:
+                continue
+            pairs.append((box, [measured["x"], measured["y"], measured["w"], measured["h"]]))
+        report["drift"] = _drift_pairs(pairs)
+        report["drift"]["matched"] = len(pairs)
     report["wrap"] = _wrap_noise(design, dom_nodes)
     report["text"] = _text_coverage(dom_nodes, design)
     report["decoration"] = _decoration_coverage(dom_nodes, design)

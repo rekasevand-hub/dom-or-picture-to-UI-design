@@ -746,6 +746,16 @@ function applyTextDecoration(text, params) {
     ? "STRIKETHROUGH"
     : (raw.indexOf("underline") >= 0 ? "UNDERLINE" : "");
   if (!value) return;
+  // `textDecoration` 是**只读**属性（设了不报错、也不生效，实测 2026-11-21：
+  // 设完导出 PNG 与不设逐像素相同）。真正能改的是 range 版 API；先设整段，
+  // 空文本时退回属性写法，两条都失败就当这条降级不落地，不阻断发射。
+  const length = String(text.characters || "").length;
+  if (length > 0) {
+    try {
+      text.setRangeTextDecoration(0, length, value);
+      return;
+    } catch (err) {}
+  }
   try {
     text.textDecoration = value;
   } catch (err) {}
@@ -2789,6 +2799,11 @@ function readNodeTree(node, depth) {
     summary.fontName = node.fontName && node.fontName !== figma.mixed ? node.fontName : null;
     summary.fontSize = typeof node.fontSize === "number" ? node.fontSize : null;
     summary.textAlignHorizontal = node.textAlignHorizontal || null;
+    // 回读要能证明"装饰线/自动尺寸到底落没落"：这两个字段是校准与验收的唯一证据源。
+    summary.textDecoration = node.textDecoration === figma.mixed
+      ? "MIXED"
+      : (node.textDecoration || null);
+    summary.textAutoResize = node.textAutoResize || null;
     if (typeof node.getStyledTextSegments === "function") {
       try {
         summary.textRuns = node
