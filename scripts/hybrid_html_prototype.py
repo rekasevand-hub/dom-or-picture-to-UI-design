@@ -1509,8 +1509,40 @@ def _param_variants(thinking_budget: int, reasoning_effort: str) -> list[dict]:
     return variants
 
 
-def _stream_call(client, payload: dict) -> tuple[str, Any, str]:
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think\s*>", re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<think\b[^>]*>[\s\S]*$", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"^[\s\S]*?</think\s*>", re.IGNORECASE)
+
+
+def strip_think(text: str) -> tuple[str, int]:
+    """剥掉混在正文里的 `<think>…</think>` 思考块，返回 `(正文, 剥离字符数)`。
+
+    推理模型的网关行为不统一：有的走 `delta.reasoning_content`（规范），有的把
+    `<think>` 直接拼进 `content`。后者如果不剥，`extract_html` 会先撞上思考文本里
+    的伪 `<html>` 片段，整页就废了。
+    """
+    source = str(text or "")
+    lowered = source.lower()
+    # 注意：只看 `<think` 会漏掉"上游吞了开头、只剩 </think>"的情况
+    if "<think" not in lowered and "</think" not in lowered:
+        return source, 0
+    cleaned = _THINK_BLOCK_RE.sub("", source)
+    # 截断导致标签未闭合：开头有 <think 没结尾，去掉从这里到末尾的全部内容
+    cleaned = _THINK_OPEN_RE.sub("", cleaned)
+    # 只有闭合标签（思考被上游裁掉了开头）：去掉闭合标签之前的部分
+    if "</think" in cleaned.lower():
+        cleaned = _THINK_CLOSE_RE.sub("", cleaned)
+    return cleaned, max(0, len(source) - len(cleaned))
+
+
+def _stream_call(client, payload: dict) -> tuple[str, str, Any, str]:
+    """流式请求。返回 `(正文, 思考文本, usage, finish_reason)`。
+
+    `reasoning_content` 与 `content` 严格分流：只有 `content` 参与 HTML 合成，
+    思考只用于记账（字数/耗时），避免推理文本污染页面。
+    """
     chunks: list[str] = []
+    thoughts: list[str] = []
     usage = None
     finish = ""
     stream = client.chat.completions.create(**payload)
@@ -1522,10 +1554,15 @@ def _stream_call(client, payload: dict) -> tuple[str, Any, str]:
             if getattr(choice, "finish_reason", None):
                 finish = str(choice.finish_reason)
             delta = getattr(choice, "delta", None)
-            piece = getattr(delta, "content", None) if delta is not None else None
+            if delta is None:
+                continue
+            thinking = getattr(delta, "reasoning_content", None)
+            if thinking:
+                thoughts.append(str(thinking))
+            piece = getattr(delta, "content", None)
             if piece:
-                chunks.append(piece)
-    return "".join(chunks), usage, finish
+                chunks.append(str(piece))
+    return "".join(chunks), "".join(thoughts), usage, finish
 
 
 def call_vision(
@@ -1571,13 +1608,18 @@ def call_vision(
             if mode == "stream":
                 payload["stream"] = True
             try:
+                started = time.time()
                 if payload.get("stream"):
-                    text, usage, finish = _stream_call(client, payload)
+                    raw_text, thinking, usage, finish = _stream_call(client, payload)
                 else:
                     response = client.chat.completions.create(**payload)
-                    text = response.choices[0].message.content or ""
+                    message = response.choices[0].message
+                    raw_text = message.content or ""
+                    thinking = str(getattr(message, "reasoning_content", "") or "")
                     usage = response.usage
                     finish = str(response.choices[0].finish_reason or "")
+                elapsed = time.time() - started
+                text, inline_think = strip_think(raw_text)
                 return text, _usage_dict(usage), {
                     "max_tokens": tokens,
                     "stream": bool(payload.get("stream")),
@@ -1586,6 +1628,12 @@ def call_vision(
                     "mode": mode,
                     "params": sorted(k for k in payload if k not in {"messages"}),
                     "finish_reason": finish,
+                    # 思考记账：分离字段的字数 + 正文里剥离出的 `<think>` 字数
+                    "reasoning_chars": len(thinking or ""),
+                    "inline_think_chars": int(inline_think),
+                    "thinking_chars": len(thinking or "") + int(inline_think),
+                    "content_chars": len(text),
+                    "request_seconds": round(elapsed, 2),
                 }
             except Exception as exc:  # noqa: BLE001 - 逐个组合降级重试
                 errors.append(f"{mode}/{','.join(sorted(variant)) or 'none'}: {type(exc).__name__}: {exc}")
@@ -1623,20 +1671,23 @@ def probe_model(
                 **kwargs,
             }
             if payload.get("stream"):
-                text, usage, finish = _stream_call(client, payload)
+                text, thinking, usage, finish = _stream_call(client, payload)
                 extra = f"chars={len(text)}"
             else:
                 response = client.chat.completions.create(**payload)
-                text = response.choices[0].message.content or ""
+                message = response.choices[0].message
+                text = message.content or ""
+                thinking = str(getattr(message, "reasoning_content", "") or "")
                 usage = _usage_dict(response.usage)
                 finish = response.choices[0].finish_reason
                 extra = ""
             usage = usage if isinstance(usage, dict) else _usage_dict(usage)
-            detail = "finish=%s tokens p=%s c=%s r=%s %s" % (
+            detail = "finish=%s tokens p=%s c=%s r=%s think_chars=%s %s" % (
                 finish,
                 usage.get("prompt_tokens"),
                 usage.get("completion_tokens"),
                 usage.get("reasoning_tokens"),
+                len(thinking),
                 extra,
             )
             print("  %-22s ok      %s" % (label, detail))
@@ -1645,6 +1696,44 @@ def probe_model(
             message = str(exc).replace("\n", " ")[:160]
             print("  %-22s reject  %s: %s" % (label, type(exc).__name__, message))
             return False, message
+
+    def attempt_vision() -> tuple[bool, str]:
+        """32×32 纯红小图，确认端点真的接受 image_url（多模态准入）。"""
+        try:
+            from PIL import Image
+
+            buffer = io.BytesIO()
+            Image.new("RGB", (32, 32), (220, 20, 20)).save(buffer, format="PNG")
+            uri = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "这张图是什么颜色？只回复颜色名。"},
+                        {"type": "image_url", "image_url": {"url": uri}},
+                    ],
+                }
+            ]
+            payload = {
+                "model": cfg.vision_model,
+                "messages": messages,
+                "temperature": 0,
+                # 推理模型会先思考再回答，32 太小会被思考吃光（实测 reply 为空）
+                "max_tokens": 256,
+            }
+            response = client.chat.completions.create(**payload)
+            message = response.choices[0].message
+            text = (message.content or "").strip().replace("\n", " ")[:40]
+            usage = _usage_dict(response.usage)
+            print(
+                "  %-22s ok      reply=%r tokens p=%s c=%s"
+                % ("image 32x32", text, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+            )
+            return True, f"reply={text!r} p={usage.get('prompt_tokens')}"
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).replace("\n", " ")[:200]
+            print("  %-22s reject  %s: %s" % ("image 32x32", type(exc).__name__, message))
+            return False, f"{type(exc).__name__}: {message}"
 
     supported: list[str] = []
     rejected: list[str] = []
@@ -1663,6 +1752,16 @@ def probe_model(
     )
     if ok_usage:
         supported.append("stream+extra_body.usage")
+
+    # 多模态准入：有些网关只代理纯文本模型，图片输入会 400/422。用 32×32 纯红小图
+    # 探一次最便宜——不通过就没必要跑管线（省掉两页几十万 token）。
+    ok_image, image_detail = attempt_vision()
+    (supported if ok_image else rejected).append("image_input")
+    if not ok_image:
+        print("[probe] 端点不接受图像输入，停止后续探测/运行")
+        return 2
+    if ok_image:
+        print("[probe] image_input ok：%s" % image_detail)
 
     max_ok = 0
     for value in ladder:
@@ -1693,7 +1792,8 @@ def probe_model(
 
 def extract_html(raw: str) -> str:
     """从模型输出里取出 HTML 文档；顺便把常见的外网引用剔掉（离线可渲染）。"""
-    text = str(raw or "")
+    # 兜底：`call_vision` 已剥离过，这里再保一次，避免直接调用时被思考文本带偏
+    text = strip_think(str(raw or ""))[0]
     fence = re.search(r"```(?:html)?\s*([\s\S]*?)```", text, re.IGNORECASE)
     if fence:
         text = fence.group(1)
@@ -1767,9 +1867,10 @@ def clip_body(html: str, width: int, height: int) -> str:
 
 
 _UNITLESS_RE = re.compile(
-    r"(?P<prop>left|top|right|bottom|width|height|margin|margin-left|margin-top|"
+    # 前置边界不能少：`height` 会匹配到 `line-height` 的尾巴，把合法行高补成 px
+    r"(?<![-\w])(?P<prop>left|top|right|bottom|width|height|margin|margin-left|margin-top|"
     r"margin-right|margin-bottom|padding|padding-left|padding-top|padding-right|"
-    r"padding-bottom|border-radius|font-size|line-height|gap|letter-spacing)"
+    r"padding-bottom|border-radius|font-size|gap)"
     r"\s*:\s*(?P<value>-?\d+(?:\.\d+)?)(?=$|[;\"'])",
     re.IGNORECASE,
 )
@@ -1782,6 +1883,11 @@ def repair_css_units(html: str) -> tuple[str, int]:
     浏览器直接当没写，元素全部塌到 (0,0)。FluxWeaver 那版就是这样：DOM 采出来 152 个
     元素的 bbox 全是 `[0,0,…]`，下游判定互相遮挡后只剩 3 个容器，Axure 只出 4 个控件。
     这类错误纯属手滑，修起来是确定性的：只给"数字后面直接跟引号/分号"的补 px。
+
+    **`line-height` / `letter-spacing` 必须排除**：这两个属性本来就允许无单位（1.5 =
+    1.5 倍行高、2 = 2px 字距）。补成 `1.5px` 会让行盒塌成 1.5px——浏览器里文字仍会
+    溢出可见，但 DOM 采到的高度是 1.5，Figma 侧按这个高度裁切，整块文字直接消失。
+    2026-11-21 的 deepseek 单变量实验就踩在这里（h1/h3/副标题 4 处全丢）。
     """
     fixes = 0
 
@@ -2469,7 +2575,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reasoning-effort",
         default="",
-        choices=["", "low", "medium", "high"],
+        choices=["", "none", "minimal", "low", "medium", "high", "max"],
         help="思考深度档位（OpenAI 协议推理模型；不传不注入）",
     )
     parser.add_argument(

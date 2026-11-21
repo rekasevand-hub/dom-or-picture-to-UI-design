@@ -513,12 +513,13 @@ def test_input_box_filter_rejects_wide_rect_with_text():
 
 def test_stream_call_concatenates_deltas_and_keeps_usage():
     class _Delta:
-        def __init__(self, content):
+        def __init__(self, content, reasoning=None):
             self.content = content
+            self.reasoning_content = reasoning
 
     class _Choice:
-        def __init__(self, content=None, finish=None):
-            self.delta = _Delta(content)
+        def __init__(self, content=None, finish=None, reasoning=None):
+            self.delta = _Delta(content, reasoning)
             self.finish_reason = finish
 
     class _Event:
@@ -541,10 +542,99 @@ def test_stream_call_concatenates_deltas_and_keeps_usage():
                         ]
                     )
 
-    text, usage, finish = _stream_call(_Client(), {"stream": True})
+    text, thinking, usage, finish = _stream_call(_Client(), {"stream": True})
     assert text == "<!DOCTYPE html><html>"
+    assert thinking == ""
     assert finish == "stop"
     assert usage.prompt_tokens == 7
+
+
+def test_stream_call_keeps_reasoning_out_of_content():
+    """推理模型把思考放在 `delta.reasoning_content` 时，正文只能拿到 content。"""
+
+    class _Delta:
+        def __init__(self, content=None, reasoning=None):
+            self.content = content
+            self.reasoning_content = reasoning
+
+    class _Choice:
+        def __init__(self, content=None, reasoning=None, finish=None):
+            self.delta = _Delta(content, reasoning)
+            self.finish_reason = finish
+
+    class _Event:
+        def __init__(self, **kwargs):
+            self.choices = [kwargs["choice"]] if kwargs.get("choice") else []
+            self.usage = kwargs.get("usage")
+
+    class _Client:
+        class chat:  # noqa: N801
+            class completions:  # noqa: N801
+                @staticmethod
+                def create(**kwargs):
+                    return iter(
+                        [
+                            _Event(choice=_Choice(reasoning="先看顶栏……")),
+                            _Event(choice=_Choice(reasoning="再排卡片。")),
+                            _Event(choice=_Choice(content="<div>x</div>")),
+                            _Event(choice=_Choice(finish="stop")),
+                        ]
+                    )
+
+    text, thinking, usage, finish = _stream_call(_Client(), {"stream": True})
+    assert text == "<div>x</div>"
+    assert thinking == "先看顶栏……再排卡片。"
+    assert finish == "stop"
+    assert usage is None
+
+
+def test_strip_think_removes_inline_and_unclosed_blocks():
+    from hybrid_html_prototype import strip_think
+
+    closed = "<think>思考</think><!DOCTYPE html><html></html>"
+    body, cut = strip_think(closed)
+    assert body == "<!DOCTYPE html><html></html>" and cut > 0
+
+    # 截断：<think 没闭合，后面全是思考，正文为空
+    body, cut = strip_think("<think>想到一半就断了")
+    assert body == "" and cut == len("<think>想到一半就断了")
+
+    # 只有闭合标签：上游吞掉了开头，闭合前都不算正文
+    body, _ = strip_think("残留思考</think><html></html>")
+    assert body == "<html></html>"
+
+    # 没有 think 标签时原样返回，避免误伤正文
+    assert strip_think("<html>ok</html>") == ("<html>ok</html>", 0)
+
+
+def test_repair_css_units_skips_unitless_line_height():
+    """`line-height:1.5` / `letter-spacing:1` 是合法写法，补 px 会把行盒压塌。"""
+    from hybrid_html_prototype import repair_css_units
+
+    html = (
+        '<div style="left:424;top:133;width:240">'
+        "<style>h1{line-height:1.1;letter-spacing:2;font-size:44;}</style>"
+        "</div>"
+    )
+    fixed, count = repair_css_units(html)
+    # 只有 left/top/width/font-size 该补 px（4 处）
+    assert count == 4
+    assert "left:424px" in fixed and "top:133px" in fixed and "width:240px" in fixed
+    assert "font-size:44px" in fixed
+    # 行高/字距保持无单位
+    assert "line-height:1.1" in fixed and "line-height:1.1px" not in fixed
+    assert "letter-spacing:2" in fixed and "letter-spacing:2px" not in fixed
+
+
+def test_reasoning_effort_accepts_none_and_max():
+    from hybrid_html_prototype import _parser
+
+    parser = _parser()
+    required = ["--image", "a.png", "--out", "b"]
+    for value in ("none", "minimal", "low", "medium", "high", "max"):
+        args = parser.parse_args(required + ["--reasoning-effort", value])
+        assert args.reasoning_effort == value
+    assert parser.parse_args(required).reasoning_effort == ""
 
 
 def test_param_variants_prefers_body_then_extra_body_then_none():
