@@ -40,12 +40,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-SCHEMA_VERSION = "hybrid-grounding-pack/2.0"
-# 提示词里给模型看的附图最大边长。这个值直接影响"尺寸能不能对上"：
-# 附图缩到 1400 时，模型会把**预览图像素**当成 CSS 像素，整页尺寸按 1400/2544≈0.55
-# 输出（实测 marketplace 首轮：标题 48px 而非 96px、卡片高 254 而非 637）。
-# 2048 让 1920 宽的页面 1:1、2544 宽的只缩 0.80，再把缩放比明确写进提示词兜底。
-PROMPT_IMAGE_MAX_EDGE = 2048
+SCHEMA_VERSION = "hybrid-grounding-pack/2.5"
+# 提示词里给模型看的附图最大边长。v2.5 附图带 40px 外置刻度尺，刻度数字就是
+# 原图 CSS 像素——缩得越少数字越清楚。2560 让 1920 页 1:1、2544 页只缩到 0.99。
+PROMPT_IMAGE_MAX_EDGE = 2560
 # 素材候选：面积与"非平坦度"双门槛，用来挑 Logo / 头像 / 插画这类真实位图。
 ASSET_MIN_AREA = 900
 ASSET_MAX_AREA_RATIO = 0.08
@@ -114,8 +112,126 @@ def _placement_label(box: list[int], canvas: tuple[int, int]) -> str:
     return f"{horizontal}{vertical}角"
 
 
+def _looks_like_input_box(patch, box: list[int], texts: list[dict]) -> bool:
+    """细长矩形 + 大片同色底 + 内含 OCR 文字 —— 这是控件，不是插图。
+
+    v2 把 FluxWeaver 顶栏的输入框、工具栏按钮都裁成了 assets，模型照着贴图，
+    页面上就出现"auto_backup 截图""暂停自动刷新 截图"。判据用实测分布定：
+    控件的宽高比普遍 ≥1.9、纯色占比 ≥0.55，且框内一定有字；而图标/印章/Logo
+    的宽高比接近 1、或者框内没有文字。
+    """
+    import numpy as np
+
+    x, y, w, h = (int(v) for v in box)
+    if w <= 0 or h <= 0:
+        return False
+    inside = [
+        item
+        for item in texts
+        if item["box"][0] >= x - 2
+        and item["box"][0] + item["box"][2] <= x + w + 2
+        and item["box"][1] >= y - 2
+        and item["box"][1] + item["box"][3] <= y + h + 2
+    ]
+    if not inside:
+        return False  # 图标 / 插画 / 印章：框内没有文字
+    flat = patch.reshape(-1, patch.shape[-1]).astype(float)
+    median = np.median(flat, axis=0)
+    close = float((np.abs(flat - median).max(axis=1) <= 12).mean())
+    aspect = w / float(h)
+    if aspect >= 3.0:
+        return True  # 极宽 + 有字：输入框 / 工具栏 / 按钮条，一律不进素材
+    if aspect >= 1.9 and close >= 0.5:
+        return True
+    inner = patch[3:-3, 3:-3] if h > 10 and w > 10 else patch
+    inner_std = float(np.std(inner.reshape(-1, patch.shape[-1]))) if inner.size else 0.0
+    if inner_std < 8.0:
+        return True  # 内部近乎全平：空输入框
+    span = max((float(item["box"][2]) for item in inside), default=0.0)
+    return span >= 0.5 * w and inner_std < 30.0
+
+
+def _brand_logo_asset(
+    image, canvas: tuple[int, int], macro: dict, texts: list[dict], out_dir: Path
+):
+    """抠顶栏左上角的完整品牌块（**不**先按 OCR 框挖空）。
+
+    v2 先把 OCR 文本框从掩膜里抠掉再找连通域，FluxWeaver 的汽车 Logo 字标被挖走、
+    剩下的弧形过不了面积门槛，整块 Logo 漏出 assets——模型只好拿 CSS 画两条弧，
+    到 Figma 就变成两条平色带。
+
+    这里换成"墨迹裁剪"：在顶栏左上角找有墨的列，遇到第一个 ≥18px 的空白带就截断
+    （品牌锁定组合内部不会有这么宽的缝，菜单分隔才有），再按墨迹行收上下边。
+    图形和字标都在同一张原图里，一起裁下来即可。
+    """
+    import cv2
+    import numpy as np
+
+    width, height = canvas
+    topbar_h = int((macro.get("topbar") or {}).get("height") or 0)
+    area_h = int(min(height, max(topbar_h + 6, 48), 160))
+    area_w = int(min(width, 420))
+    if area_w < 80 or area_h < 24:
+        return None, None
+
+    zone = image[0:area_h, 0:area_w]
+    gray = cv2.cvtColor(zone, cv2.COLOR_RGB2GRAY)
+    lap = cv2.Laplacian(cv2.GaussianBlur(gray, (5, 5), 0), cv2.CV_32F, ksize=3)
+    ink = cv2.blur(np.abs(lap), (9, 9)) > 10.0
+    if not ink.any():
+        return None, None
+
+    # 品牌图形区上限 260px（再宽就不是图标而是整条导航了），先取这块里的墨迹外接框
+    icon_zone = min(area_w, 260)
+    icon_ink = ink[:, :icon_zone]
+    cols = np.where(icon_ink.any(axis=0))[0]
+    rows = np.where(icon_ink.any(axis=1))[0]
+    if cols.size == 0 or rows.size == 0:
+        return None, None
+    x0, x1 = int(cols.min()), int(cols.max()) + 1
+    y0, y1 = int(rows.min()), int(rows.max()) + 1
+
+    # 只并"紧贴图形右侧"的字标（24px 内）；菜单项离得远，不会被拉进来
+    for item in texts:
+        tb = [int(v) for v in item["box"]]
+        if tb[1] + tb[3] > area_h + 4:
+            continue
+        if tb[0] <= x1 + 24 and tb[0] + tb[2] >= x0 - 8 and tb[1] <= y1 + 10:
+            x0 = min(x0, tb[0])
+            y0 = min(y0, tb[1])
+            x1 = max(x1, tb[0] + tb[2])
+            y1 = max(y1, tb[1] + tb[3])
+
+    pad_x, pad_y = 6, 4
+    x0 = max(0, x0 - pad_x)
+    y0 = max(0, y0 - pad_y)
+    x1 = min(width, x1 + pad_x)
+    y1 = min(area_h, y1 + pad_y)
+    w = x1 - x0
+    h = y1 - y0
+    if w < 72 or h < 20 or w * h > width * height * 0.05:
+        return None, None
+
+    assets_dir = out_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    _write_png(assets_dir / "brand_logo.png", image[y0 : y0 + h, x0 : x0 + w])
+    record = {
+        "path": "assets/brand_logo.png",
+        "width": int(w),
+        "height": int(h),
+        "placement": _placement_label([x0, y0, w, h], canvas),
+        "kind": "logo",
+    }
+    return record, [x0, y0, w, h]
+
+
 def _extract_asset_crops(
-    image, text_boxes: list[list[int]], out_dir: Path, canvas: tuple[int, int]
+    image,
+    text_boxes: list[list[int]],
+    out_dir: Path,
+    canvas: tuple[int, int],
+    texts: list[dict] | None = None,
+    skip_boxes: list[list[int]] | None = None,
 ) -> list[dict]:
     """从原图里挑"真实位图素材"并裁出来（Logo / 头像 / 插画）。
 
@@ -161,9 +277,15 @@ def _extract_asset_crops(
         candidates.append((int(area), [int(x), int(y), int(bw), int(bh)]))
     # 大块优先；重叠超过一半的丢掉（同一张插图被切碎的概率很高）。
     candidates.sort(reverse=True)
+    skip_boxes = skip_boxes or []
     kept: list[list[int]] = []
     for area, box in candidates:
         if any(_overlap_ratio(box, other) > 0.5 for other in kept):
+            continue
+        if any(_overlap_ratio(box, other) > 0.5 for other in skip_boxes):
+            continue  # 品牌 Logo 已经单独出图，别重复
+        patch = image[box[1] : box[1] + box[3], box[0] : box[0] + box[2]]
+        if patch.size and _looks_like_input_box(patch, box, texts or []):
             continue
         kept.append(box)
         if len(kept) >= 8:
@@ -290,11 +412,26 @@ def _detect_table(items: list[dict], canvas: tuple[int, int]):
     columns = [str(it["text"]) for it in best[0]["items"]]
     body = [[str(it["text"]) for it in row["items"]] for row in best[1:]]
     consumed = [it for row in best for it in row["items"]]
+    starts = [
+        sorted(float(row["items"][column]["box"][0]) for row in best)[len(best) // 2]
+        for column in range(len(columns))
+    ]
+    ends = [
+        sorted(
+            float(row["items"][column]["box"][0]) + float(row["items"][column]["box"][2])
+            for row in best
+        )[len(best) // 2]
+        for column in range(len(columns))
+    ]
+    widths = [max(24.0, ends[i] - starts[i]) for i in range(len(columns))]
+    total = sum(widths) or 1.0
     table = {
         "columns": columns,
         "rows": body,
         "row_count": len(body),
         "column_count": len(columns),
+        # 列宽占比：给 `table-layout:fixed` 的 colgroup 用，避免右侧撑爆画布
+        "col_pct": [round(width / total * 100.0, 1) for width in widths],
     }
     return table, consumed
 
@@ -441,10 +578,13 @@ def _same_card_group(a: dict, b: dict, canvas: tuple[int, int]) -> bool:
     return True
 
 
-def _group_card_grids(sections: list[dict], canvas: tuple[int, int]) -> tuple[list[dict], int]:
-    """把相邻的同规格卡片合并成 `card-grid`，并给出列数提示（引导模型用 grid）。"""
+def _group_card_grids(
+    sections: list[dict], canvas: tuple[int, int], texts: list[dict] | None = None
+) -> tuple[list[dict], int, list[list[int]]]:
+    """把相邻的同规格卡片合并成 `card-grid`，并附上每张卡自己的悬浮徽章。"""
     merged: list[dict] = []
     columns_hint = 0
+    card_boxes: list[list[int]] = []
     index = 0
     while index < len(sections):
         group = [sections[index]]
@@ -454,19 +594,450 @@ def _group_card_grids(sections: list[dict], canvas: tuple[int, int]) -> tuple[li
             cursor += 1
         if len(group) >= 2:
             columns_hint = max(columns_hint, len(group))
+            cards = []
+            for item in group:
+                box = list(item.get("_box") or [])
+                if box:
+                    card_boxes.append(box)
+                badges = (
+                    detect_card_badges(box, texts, canvas)
+                    if box and texts
+                    else []
+                )
+                fragments = {
+                    fragment
+                    for badge in badges
+                    for fragment in badge.pop("_fragments", [])
+                }
+                items = [
+                    line
+                    for line in (item.get("items") or [])
+                    if line.strip() not in fragments
+                ]
+                cards.append({"items": items, "badges": badges})
             merged.append(
                 {
+                    "_band_y": min(
+                        (float(item.get("_band_y") or item["_sort"]) for item in group),
+                        default=0.0,
+                    ),
                     "section": f"卡片网格（{len(group)} 个同规格卡片并排）",
                     "role": "card-grid",
                     "columns": len(group),
-                    "cards": [list(item.get("items") or []) for item in group],
+                    "cards": cards,
                 }
             )
             index = cursor
             continue
         merged.append(sections[index])
         index += 1
-    return merged, columns_hint
+    return merged, columns_hint, card_boxes
+
+
+# ── v2.5：外置标尺 / 2D 行带 / 块级几何 / 卡片徽章 ────────────────────────
+#
+# v2 把逐条坐标删干净之后，模型失去了"这段字该放在哪一行"的锚点，出现
+# hero 与搜索框拆行、徽章挂到页面根部、按钮拉满整列这类错位。
+# v2.5 的解法是**换成空间结构而不是空间坐标**：
+#   - 外置刻度尺：读数就是原图 CSS 像素，画面本体一个像素都不遮；
+#   - row_bands：水平行带 + 左右分栏拓扑（谁和谁同一行）；
+#   - block_hints：块级尺寸、字号阶梯、紧凑按钮宽度；
+#   - floating_badge：卡片内徽章（含碎片合并），挂在卡片上而不是页面根部。
+# 逐条文字的 [x,y,w,h] 仍然绝不进提示词。
+
+RULER_PAD = 40
+RULER_MAJOR = 200
+RULER_MINOR = 50
+RULER_BG = (242, 242, 242)
+RULER_INK = (20, 20, 20)
+# 徽章：相对卡片的"右上角"区域与面积上限
+BADGE_REGION_X = 0.55
+BADGE_REGION_Y = 0.45
+BADGE_AREA_RATIO_MAX = 0.18
+# 行带：太矮/太大的块不进骨架（页级包装层会把所有行并成一条）
+BAND_SKIP_HEIGHT_RATIO = 0.5
+BAND_SKIP_AREA_RATIO = 0.25
+BAND_MERGE_GAP_RATIO = 0.03
+BAND_MAX = 10
+
+
+def _ruler_font(size: int):
+    from PIL import ImageFont
+
+    for candidate in (
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def build_ruler_image(image, out_path: Path) -> dict:
+    """在图像**外侧**加刻度边栏（顶部 + 左侧各 40px），画面本体零遮挡。
+
+    刻度数字是**原图 CSS 像素**：模型读到 600 就是画布上的 600，不需要按比例换算。
+    这也是"外置标尺"相对"画面内打网格"的唯一优势——既不糊字，又能直接读数。
+    """
+    from PIL import Image, ImageDraw
+
+    height, width = image.shape[:2]
+    pad = RULER_PAD
+    sheet = Image.new("RGB", (width + pad, height + pad), RULER_BG)
+    sheet.paste(Image.fromarray(image), (pad, pad))
+    draw = ImageDraw.Draw(sheet)
+    font = _ruler_font(16)
+
+    for x in range(0, width + 1, RULER_MINOR):
+        major = x % RULER_MAJOR == 0
+        tick = 12 if major else 5
+        draw.line([(pad + x, pad - tick), (pad + x, pad - 1)], fill=RULER_INK, width=1)
+        if major and x < width:
+            draw.text((pad + x + 3, 6), str(x), fill=RULER_INK, font=font)
+    for y in range(0, height + 1, RULER_MINOR):
+        major = y % RULER_MAJOR == 0
+        tick = 12 if major else 5
+        draw.line([(pad - tick, pad + y), (pad - 1, pad + y)], fill=RULER_INK, width=1)
+        if major and y < height:
+            draw.text((2, pad + y + 1), str(y), fill=RULER_INK, font=font)
+
+    # 画布原点与边界：一条 1px 的红线，方便模型把 "0" 对到画面左上角
+    draw.rectangle([pad - 1, pad - 1, pad + width, pad + height], outline=(190, 60, 60), width=1)
+    draw.text((4, 6), "0", fill=(190, 60, 60), font=font)
+    sheet.save(out_path)
+    return {
+        "path": str(out_path),
+        "width": int(sheet.width),
+        "height": int(sheet.height),
+        "pad": pad,
+        "major": RULER_MAJOR,
+        "minor": RULER_MINOR,
+    }
+
+
+def _short(text: str, limit: int = 22) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _band_columns(members: list[dict], canvas: tuple[int, int]) -> list[dict]:
+    """把一条行带里的块按 x 聚成列（列内再按 x 排序）。"""
+    width = float(canvas[0])
+    gap_limit = max(12.0, width * 0.008)
+    columns: list[dict] = []
+    for block in sorted(members, key=lambda item: item["box"][0]):
+        x, _y, w, _h = (float(v) for v in block["box"])
+        if columns and x <= columns[-1]["_right"] + gap_limit:
+            column = columns[-1]
+            column["_members"].append(block)
+            column["_right"] = max(column["_right"], x + w)
+        else:
+            columns.append({"_left": x, "_right": x + w, "_members": [block]})
+    out = []
+    for column in columns:
+        texts: list[str] = []
+        for block in column["_members"]:
+            for text in block.get("texts") or []:
+                if text and text not in texts:
+                    texts.append(text)
+        out.append(
+            {
+                "w_pct": max(5, int(round((column["_right"] - column["_left"]) / width * 20)) * 5),
+                "role": str(column["_members"][0].get("role") or "block"),
+                "texts": [_short(text) for text in texts[:4]],
+                "_left": column["_left"],
+                "_right": column["_right"],
+            }
+        )
+    return out
+
+
+def build_row_bands(
+    containers: list[dict], texts: list[dict], canvas: tuple[int, int]
+) -> list[dict]:
+    """把页面压成 8~10 条"水平行带 + 左右分栏"，解决"这段字属于哪一行"。"""
+    width, height = float(canvas[0]), float(canvas[1])
+    page_area = width * height
+    blocks: list[dict] = []
+    for node in containers:
+        box = [int(v) for v in node["bbox"]]
+        if box[2] * box[3] >= BAND_SKIP_AREA_RATIO * page_area:
+            continue  # 页级包装层：留着会把所有行并成一条
+        if box[3] >= BAND_SKIP_HEIGHT_RATIO * height:
+            continue  # 侧栏/整列容器同理
+        blocks.append({"box": box, "role": str(node.get("role") or "block"), "texts": []})
+
+    for item in texts:
+        cx = float(item["box"][0]) + float(item["box"][2]) / 2.0
+        cy = float(item["box"][1]) + float(item["box"][3]) / 2.0
+        owner = None
+        for block in blocks:
+            x, y, w, h = block["box"]
+            if x <= cx <= x + w and y <= cy <= y + h:
+                if owner is None or w * h < owner[0]:
+                    owner = (w * h, block)
+        if owner is not None:
+            owner[1]["texts"].append(item["text"])
+        else:
+            blocks.append({"box": list(item["box"]), "role": "text", "texts": [item["text"]]})
+
+    blocks.sort(key=lambda block: (block["box"][1], block["box"][0]))
+    merge_gap = max(12.0, height * BAND_MERGE_GAP_RATIO)
+    bands: list[dict] = []
+    for block in blocks:
+        y0 = float(block["box"][1])
+        y1 = y0 + float(block["box"][3])
+        same_row = False
+        bx0, _by0, bw, _bh = (float(v) for v in block["box"])
+        if bands:
+            last = bands[-1]
+            overlap = min(last["_y1"], y1) - max(last["_y0"], y0)
+            # 只有"横向并排"才算同一行；上下堆叠即使 y 重叠很多也不能并
+            x_disjoint = last["_x1"] <= bx0 or (bx0 + bw) <= last["_x0"]
+            same_row = x_disjoint and overlap >= 0.5 * min(
+                last["_y1"] - last["_y0"], y1 - y0
+            )
+        too_tall = bands and (max(bands[-1]["_y1"], y1) - bands[-1]["_y0"]) > height * 0.35
+        if bands and (same_row or (not too_tall and y0 <= bands[-1]["_y1"] + merge_gap)):
+            bands[-1]["_members"].append(block)
+            bands[-1]["_y1"] = max(bands[-1]["_y1"], y1)
+            bands[-1]["_x0"] = min(bands[-1]["_x0"], bx0)
+            bands[-1]["_x1"] = max(bands[-1]["_x1"], bx0 + bw)
+        else:
+            bands.append(
+                {
+                    "_y0": y0,
+                    "_y1": y1,
+                    "_x0": bx0,
+                    "_x1": bx0 + bw,
+                    "_members": [block],
+                }
+            )
+
+    result: list[dict] = []
+    for band in bands:
+        columns = _band_columns(band["_members"], canvas)
+        if not columns:
+            continue
+        starts_at_edge = columns[0]["_left"] <= width * 0.12
+        ends_at_edge = columns[-1]["_right"] >= width * 0.88
+        if len(columns) >= 2:
+            layout = "flex-row space-between" if starts_at_edge and ends_at_edge else "flex-row"
+        else:
+            layout = "flex-column"
+        entry = {
+            "y_range": [int(round(band["_y0"])), int(round(band["_y1"]))],
+            "band_height": int(round(band["_y1"] - band["_y0"])),
+            "layout": layout,
+            "columns": [
+                {"w_pct": column["w_pct"], "role": column["role"], "texts": column["texts"]}
+                for column in columns
+            ],
+        }
+        fields = _band_fields(columns)
+        if fields:
+            entry["fields"] = fields
+        result.append(entry)
+
+    # 行带太多会稀释重点：按"带高 × 列数"取前 BAND_MAX 条，再按 y 还原阅读顺序
+    result.sort(key=lambda item: -item["band_height"] * max(1, len(item["columns"])))
+    keep = result[:BAND_MAX]
+    keep.sort(key=lambda item: item["y_range"][0])
+    return keep
+
+
+def _band_fields(columns: list[dict]) -> list[dict]:
+    """行带里"标签 + 紧邻的宽控件"配对（表单行的跨列与控件宽提示）。"""
+    fields: list[dict] = []
+    for index in range(len(columns) - 1):
+        label_column = columns[index]
+        control_column = columns[index + 1]
+        label = (label_column.get("texts") or [""])[0]
+        if not label or len(label) > 12:
+            continue
+        label_width = label_column["_right"] - label_column["_left"]
+        control_width = control_column["_right"] - control_column["_left"]
+        gap = control_column["_left"] - label_column["_right"]
+        # 标签窄、控件宽、且两者紧邻 → 一条表单行
+        if label_width <= 180 and control_width >= 120 and -8 <= gap <= 80:
+            fields.append({"label": label, "control_width": int(round(control_width))})
+    return fields[:6]
+
+
+def build_block_hints(
+    card_boxes: list[list[int]],
+    texts: list[dict],
+    canvas: tuple[int, int],
+    macro: dict,
+    bands: list[dict] | None = None,
+) -> dict:
+    """块级尺寸与字号阶梯——给"多大"的锚点，不给"在哪"的坐标。"""
+    width, height = (float(canvas[0]), float(canvas[1]))
+    hints: dict[str, Any] = {}
+    if macro.get("grid_columns"):
+        hints["grid_columns"] = int(macro["grid_columns"])
+    if card_boxes:
+        widths = sorted(box[2] for box in card_boxes)
+        heights = sorted(box[3] for box in card_boxes)
+        hints["card_width"] = int(round(widths[len(widths) // 2]))
+        hints["card_height"] = int(round(heights[len(heights) // 2]))
+        # 同一行两张卡之间的水平间隙
+        gaps = []
+        for left in card_boxes:
+            for right in card_boxes:
+                if left is right:
+                    continue
+                if abs(left[1] - right[1]) <= height * 0.02 and right[0] > left[0]:
+                    gaps.append(right[0] - (left[0] + left[2]))
+        if gaps:
+            hints["card_gap"] = int(round(sorted(gaps)[len(gaps) // 2]))
+
+    heights = sorted(float(item["box"][3]) for item in texts if item["box"][3] > 0)
+    if heights:
+        def pick(ratio: float) -> int:
+            index = min(len(heights) - 1, max(0, int(round(ratio * (len(heights) - 1)))))
+            return int(round(heights[index]))
+
+        hints["type_scale"] = {
+            "caption": pick(0.15),
+            "body": pick(0.50),
+            "h2": pick(0.85),
+            "h1": pick(0.97),
+        }
+
+    # 紧凑控件/标签：宽度明显小于容器的小盒子，给近似宽度而不是 flex:1 拉满。
+    # 表单标签（fields.label）要排除——它们的宽度由列宽决定，不是控件宽度。
+    labels = {
+        field["label"]
+        for band in bands or []
+        for field in band.get("fields") or []
+    }
+    compact = []
+    for item in texts:
+        text = str(item["text"]).strip()
+        w, h = int(item["box"][2]), int(item["box"][3])
+        if not (2 <= len(text) <= 10 and 32 <= w <= 190 and h <= 48):
+            continue
+        if text in labels:
+            continue
+        compact.append({"text": _short(text, 10), "width": w})
+    compact.sort(key=lambda item: item["width"])
+    if compact:
+        hints["compact_controls"] = compact[:6]
+    return hints
+
+
+def _merge_badge_texts(fragments: list[dict]) -> str:
+    """把同一枚印章里的碎片拼回一句：`5.8` + `折` → `5.8折`。"""
+    parts = [str(item["text"]).strip() for item in fragments if str(item["text"]).strip()]
+    if not parts:
+        return ""
+    merged = parts[0]
+    for part in parts[1:]:
+        if len(part) <= 2 or part in {"折", "%", "off", "OFF"}:
+            merged += part
+        else:
+            merged += " " + part
+    return merged
+
+
+def _union_box(boxes: list[list[int]]) -> list[int]:
+    x0 = min(box[0] for box in boxes)
+    y0 = min(box[1] for box in boxes)
+    x1 = max(box[0] + box[2] for box in boxes)
+    y1 = max(box[1] + box[3] for box in boxes)
+    return [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
+
+
+def detect_card_badges(card_box: list[int], texts: list[dict], canvas: tuple[int, int]) -> list[dict]:
+    """卡片右上角的悬浮徽章/折扣章（含碎片合并），作为卡片自己的子字段。
+
+    "挂到卡片上"这件事只能靠结构说：v2 里有 8.8 章跑到画布右上角被裁、5.8 章消失，
+    根因就是模型不知道它是卡片的一部分。
+    """
+    cx, cy, cw, ch = (float(v) for v in card_box)
+    area = cw * ch
+    if area <= 0:
+        return []
+    inside = []
+    for item in texts:
+        x, y, w, h = (float(v) for v in item["box"])
+        mx, my = x + w / 2.0, y + h / 2.0
+        if not (cx <= mx <= cx + cw and cy <= my <= cy + ch):
+            continue
+        if mx < cx + cw * BADGE_REGION_X or my > cy + ch * BADGE_REGION_Y:
+            continue
+        inside.append(item)
+    if not inside:
+        return []
+
+    # 按"x 区间重叠 + y 相邻"聚簇：同一枚印章的 `5.8` 与 `折` 会落在同一簇
+    clusters: list[list[dict]] = []
+    for item in sorted(inside, key=lambda it: (it["box"][1], it["box"][0])):
+        placed = False
+        for cluster in clusters:
+            box = _union_box([entry["box"] for entry in cluster])
+            if (
+                item["box"][0] < box[0] + box[2] + 12
+                and item["box"][0] + item["box"][2] > box[0] - 12
+                and item["box"][1] <= box[1] + box[3] + 24
+            ):
+                cluster.append(item)
+                placed = True
+                break
+        if not placed:
+            clusters.append([item])
+
+    badges = []
+    for cluster in clusters:
+        box = _union_box([entry["box"] for entry in cluster])
+        if box[2] * box[3] > area * BADGE_AREA_RATIO_MAX:
+            continue
+        # 碎片纵向堆叠且整体接近方形 → 典型的倾斜方章
+        text = _merge_badge_texts(cluster)
+        stacked = len(cluster) >= 2 and (
+            max(entry["box"][1] for entry in cluster) > min(entry["box"][1] for entry in cluster)
+        )
+        aspect = box[2] / float(box[3] or 1)
+        rotated = bool(stacked and 0.5 <= aspect <= 2.0)
+        # 徽章得像个徽章：要么是倾斜方章，要么文字够短且带数字/折扣字样。
+        # 否则会把"输出·峰时"这种列头当成徽章（marketplace 实测踩过）。
+        looks_like_badge = rotated or (
+            len(text) <= 8 and any(ch.isdigit() for ch in text)
+        ) or ("折" in text or "%" in text)
+        if not looks_like_badge:
+            continue
+        badges.append(
+            {
+                "text": text,
+                "anchor": "top-right",
+                "approx_size": [int(box[2]), int(box[3])],
+                "rotated": rotated,
+                "_fragments": [str(entry["text"]).strip() for entry in cluster],
+            }
+        )
+    badges.sort(key=lambda badge: -badge["approx_size"][0])
+    return badges[:2]
+
+
+def _link_sections_to_bands(outline: list[dict], bands: list[dict]) -> None:
+    """给每个区块标上它所属的行带序号（双向），让"同一行"这件事有两个来源互相印证。"""
+    for index, band in enumerate(bands):
+        band["sections"] = []
+    for section in outline:
+        y0 = section.get("_band_y")
+        if y0 is None:
+            continue
+        for index, band in enumerate(bands):
+            top, bottom = band["y_range"]
+            if top - 8 <= y0 <= bottom + 8:
+                section["row"] = index
+                band["sections"].append(section.get("section"))
+                break
 
 
 def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any]:
@@ -504,7 +1075,20 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
     containers.sort(key=lambda n: (-(n["bbox"][2] * n["bbox"][3]), n["bbox"][1], n["bbox"][0]))
 
     macro = _macro_layout(containers, canvas, image)
-    assets = _extract_asset_crops(image, [it["box"] for it in texts], out_dir, canvas)
+    # 品牌块先出图（它要按**未掩膜**的原图裁），再跑通用素材，避免重复与误裁
+    logo_record, logo_box = _brand_logo_asset(image, canvas, macro, texts, out_dir)
+    assets = _extract_asset_crops(
+        image,
+        [it["box"] for it in texts],
+        out_dir,
+        canvas,
+        texts=texts,
+        skip_boxes=[logo_box] if logo_box else None,
+    )
+    if logo_record:
+        assets = [logo_record] + assets
+    # 外置刻度尺参考图（送模型的就是这张，画面本体零遮挡）
+    ruler = build_ruler_image(image, out_dir / "reference_ruler.png")
 
     used: set[int] = set()
     sections: list[dict] = []
@@ -534,11 +1118,11 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
             # 退回页级桶：这些字会跟同一视觉行上的标签重新拼成一行。
             used.difference_update(id(it) for it in inside)
             continue
+        band_y = min((float(it["box"][1]) for it in inside), default=float(box[1]))
         sections.append(
             {
-                "_sort": min(
-                    (float(it["box"][1]) for it in inside), default=float(box[1])
-                ),
+                "_sort": band_y,
+                "_band_y": band_y,
                 "_box": box,
                 "section": _section_label(role, order),
                 "role": role,
@@ -548,9 +1132,11 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
 
     leftover = [it for it in texts if id(it) not in used]
     if leftover:
+        leftover_y = min(float(it["box"][1]) for it in leftover)
         sections.append(
             {
-                "_sort": min(float(it["box"][1]) for it in leftover),
+                "_sort": leftover_y,
+                "_band_y": leftover_y,
                 "section": "散落文字",
                 "role": "floating",
                 "items": _line_texts(leftover),
@@ -558,12 +1144,20 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         )
 
     sections.sort(key=lambda entry: entry["_sort"])
-    outline, columns_hint = _group_card_grids(sections, canvas)
+    outline, columns_hint, card_boxes = _group_card_grids(sections, canvas, texts)
     if columns_hint:
         macro["grid_columns"] = columns_hint
     for entry in outline:
         entry.pop("_sort", None)
         entry.pop("_box", None)
+
+    # v2.5：2D 行带 + 块级几何（有空间关系，没有逐字坐标）
+    row_bands = build_row_bands(containers, texts, canvas)
+    block_hints = build_block_hints(card_boxes, texts, canvas, macro, row_bands)
+    # 把"哪个区块属于哪一行"显式写出来：否则模型按文档顺序排，右边那栏会掉到下一段
+    _link_sections_to_bands(outline, row_bands)
+    for entry in outline:
+        entry.pop("_band_y", None)
 
     pack = {
         "schema_version": SCHEMA_VERSION,
@@ -575,10 +1169,22 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
             "background": _dominant_colour(image, [0, 0, width, height]),
             # 附图是缩略图：**画布级**的一个比例，不是逐条坐标。
             # 不给这个数，模型会把预览图的像素当成 CSS 像素，整页按比例缩小一号。
-            "preview_width": int(min(int(width), PROMPT_IMAGE_MAX_EDGE)),
-            "preview_scale": round(int(width) / float(min(int(width), PROMPT_IMAGE_MAX_EDGE)), 3),
+            "preview_width": int(ruler["width"]),
+            "preview_scale": round(
+                int(width) / float(max(1, ruler["width"] - ruler["pad"])), 3
+            ),
+            # 外置刻度尺的规格：读数就是原图 CSS 像素
+            "ruler": {
+                "pad": ruler["pad"],
+                "major": ruler["major"],
+                "minor": ruler["minor"],
+                "sheet_width": ruler["width"],
+                "sheet_height": ruler["height"],
+            },
         },
         "macro_layout": macro,
+        "row_bands": row_bands,
+        "block_hints": block_hints,
         "content_outline": outline,
         "assets": assets,
         "meta": {
@@ -590,7 +1196,15 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
             "text_count": len(texts),
             "section_count": len(outline),
             "table_count": sum(1 for entry in outline if entry.get("table")),
+            "band_count": len(row_bands),
+            "badge_count": sum(
+                len(card.get("badges") or [])
+                for entry in outline
+                for card in entry.get("cards") or []
+            ),
+            "block_hints": sorted(block_hints),
             "asset_count": len(assets),
+            "brand_logo": bool(logo_record),
             # 这句是给验收的人看的：v2 的提示词里没有逐条像素坐标。
             "coordinates_in_prompt": False,
         },
@@ -624,6 +1238,8 @@ def _pack_digest(pack: dict) -> str:
         {
             "canvas": pack["canvas"],
             "macro_layout": pack["macro_layout"],
+            "row_bands": pack.get("row_bands"),
+            "block_hints": pack.get("block_hints"),
             "content_outline": pack["content_outline"],
             "assets": pack["assets"],
         },
@@ -643,50 +1259,63 @@ SYSTEM_PROMPT = (
 # 区块文案与真实素材，布局方式（flex/grid/table）由提示词硬约束死。
 ROUND1_RULES = """硬性约束（违反任意一条都算失败）：
 
-【画布】
+【画布与标尺】
 1. 只输出一个完整 HTML 文档：`<!DOCTYPE html>` + `<html>` + `<head><style>` + `<body>`，
    CSS 全部内联在 `<style>` 里。**禁止**任何外网资源（CDN、字体链接、图标库、远程图片）。
 2. 画布严格 __W__px × __H__px，底色 __BG__：
    `html,body{margin:0;padding:0;width:__W__px;height:__H__px;overflow:hidden;background:__BG__}`。
-__SCALE_RULE__
+__RULER_RULE__
 
 【布局：必须用 flex / grid / table 真排版】
-3. 页面骨架：
+4. 页面骨架：
 __SIDEBAR_RULE__
 __TOPBAR_RULE__
 __COLUMNS_RULE__
-   表单行用 `display:grid;grid-template-columns:160px 1fr`；数据表必须用原生 `<table>`
-   （`border-collapse:collapse`，列宽用 `colgroup` 或 `th{width:…}`）。
-4. **严禁**对下列元素使用 `position:absolute` / `position:fixed`：页面主体、侧栏、顶栏、
+5. **严禁**对下列元素使用 `position:absolute` / `position:fixed`：页面主体、侧栏、顶栏、
    卡片容器、卡片、表单行、表单项、表格、表格单元格、按钮。
    绝对定位只允许出现在三类元素上：悬浮角标、倾斜折扣章、输入框内的小图标，
    且全页绝对定位元素不得超过可见元素的 15%。
-5. 不要用负 margin 或 `transform:translate` 去"凑像素"；间距用 margin / padding / gap。
-   主内容区从 y≈__CONTENT_TOP__ 到 y≈__CONTENT_BOTTOM__（高约 __CONTENT_H__px），
-   卡片/表单/表格要按图占满这段高度，**整页不许出现超过画布高度 15% 的连续空白**。
+6. `row_bands` 是**同一水平行**的清单（区块上的 `row` 字段与 band 的 `sections`
+   字段互为印证：同一个 row 里的区块必须并排成一行，**不要**按文档顺序把它们竖着排）：一条 band 里的 `columns` 必须并排落在同一行
+   （`display:flex` + `justify-content:space-between`，或按 `w_pct` 分配列宽），
+   **不许**让右栏掉到下一段——截图里"大标题 + 右侧搜索框"就是同一行。
+   `y_range` 只用来判断上下顺序与段间距，**不是**给你写绝对定位的坐标。
+7. `block_hints` 给的是块级尺寸：卡片网格用 `repeat(__COLS__,minmax(0,1fr))`，
+   单卡高度约 `card_height`；字号按 `type_scale`（caption / body / h2 / h1）；
+   `compact_controls` 里的小控件按它给的宽度渲染，**不要 `flex:1` 拉满整列**。
+8. 表单行用 `display:grid;grid-template-columns:160px 1fr`；band 里的
+   `fields[].control_width` 是该输入框的近似宽度。
+9. 数据表必须原生 `<table>` 且 `width:100%;table-layout:fixed`，列宽用
+   `<colgroup><col style="width:28%"><col style="width:14%">…</colgroup>` 按表格自带的
+   `col_pct` 分配（每个 col 的宽度 = 该列 col_pct），
+   单元格 `overflow:hidden`。**严禁**表格比画布宽（会右溢被裁）。
+10. 全页每个区块**只画一次**：不许把卡片区、表格、按钮行在页面底部再画一遍
+   （重复块会把内容撑到画布外，底部被裁掉）。
+
+【徽章】
+11. `content_outline` 里每张 card 的 `badges` 必须挂在**该卡片内部**：卡片
+    `position:relative`，徽章 `position:absolute` 贴 `top/right`（`anchor`）。
+    **禁止**挂到页面根部——那会跑到画布角落被裁掉。倾斜章用
+    `transform:rotate(-12deg)`，不要贴图。
 
 【语义标签（下游要出原生交互控件）】
-6. 搜索框 `<input type="search">`；表单输入 `<input>` / `<textarea>`；按钮 `<button>`；
-   数据表 `<table><thead><tr><th>…</th></tr></thead><tbody><tr><td>…</td></tr></tbody></table>`。
-   **禁止**用 `<div>` 冒充按钮 / 输入框 / 表格单元格。
-7. `content_outline` 里 role = "table" 的区块，必须落成一张原生 `<table>`：表头用给定的
-   `columns`，数据行逐行照抄，**一行不漏、一列不差**；单元格里的 JSON 原文照抄，引号不要改写。
+12. 搜索框 `<input type="search">`；表单输入 `<input>` / `<textarea>`；按钮 `<button>`；
+    数据表 `<table><thead><tr><th>…</th></tr></thead><tbody><tr><td>…</td></tr></tbody></table>`。
+    **禁止**用 `<div>` 冒充按钮 / 输入框 / 表格单元格。
 
 【文案与素材】
-8. 文案逐字取自 `content_outline`，不得改写、不得编造；同一段文案**只出现一次**
-   （不要为了"填充背景"把整块内容复制一遍）。
-9. `assets` 里的真实素材必须用 `<img src="assets/…">`（路径原样），按 `placement` 摆到对应
-   方位（如左上角 Logo），宽高按 `width`/`height` 等比缩放；**禁止**用色块或假 SVG 替代，
-   更**禁止**把素材拉伸成整页背景。
-10. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
+13. 文案逐字取自 `content_outline`，不得改写、不得编造；同一段文案**只出现一次**。
+14. `assets` 里的真实素材必须用 `<img src="assets/…">`（路径原样）：`kind:"logo"` 的
+    放左上角、按 `width/height` 原尺寸，别拉伸；其余按 `placement` 摆位。
+    **禁止**用色块或假 SVG 替代，更**禁止**把素材拉伸成整页背景。
+15. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
     `'Noto Sans SC','Open Sans','Microsoft YaHei',sans-serif`。
 
 【提交前自检】
 - 卡片、表单、表格里有没有 `position:absolute`？有 → 改成 flex/grid/table。
 - 页面里有没有 `<button>` / `<input>` / `<table>`？原图有控件就必须有。
-- 有没有同一段文字写了两遍？有 → 删掉重复的那一份。
-- 同一个视觉元素有没有做两遍（例如折扣章既画了旋转边框、又把数字单独写一遍）？
-  有 → 只保留一份。拼贴式的重复（截图里只出现一次的区块被画了两次）同样算失败。
+- 有没有同一段文字、同一块卡片区写了两遍？有 → 删掉重复的。
+- 表格有没有比画布宽？有 → `table-layout:fixed` + `col_pct`。
 """
 
 
@@ -704,14 +1333,28 @@ def _rules_for(canvas: dict, macro: dict) -> str:
     content_top = int(content.get("top") or 0)
     content_bottom = int(content.get("bottom") or height)
 
-    if scale > 1.02:
-        scale_rule = (
-            f"   附图宽 {preview}px 是**缩略图**，实际画布宽 {width}px（放大 {scale:g} 倍）。\n"
-            f"   你在这张图上量到的每一个长度（字号、行高、间距、圆角、图标与按钮尺寸）\n"
-            f"   都要 **× {scale:g}** 之后写进 CSS——正文不是 14px 而是 {round(14 * scale)}px 这个量级。"
+    ruler = canvas.get("ruler") or {}
+    if ruler:
+        pad = int(ruler.get("pad") or 0)
+        major = int(ruler.get("major") or 200)
+        minor = int(ruler.get("minor") or 50)
+        ruler_rule = (
+            f"3. 附图**顶部与左侧各有 {pad}px 刻度尺**：那是尺寸参考，**不属于画布**，\n"
+            f"   严禁把刻度尺、刻度数字、边框画进 HTML。尺上的数字就是原图 CSS 像素\n"
+            f"   （每 {major} 一个大刻度、每 {minor} 一个小刻度），读到的就是\"离左/上边多少 px、多宽多高\"，\n"
+            f"   直接照抄，不要按附图比例再换算。"
         )
     else:
-        scale_rule = "   附图与画布 1:1，图上量到多少就写多少。"
+        ruler_rule = "3. 附图与画布 1:1，图上量到多少就写多少。"
+
+    if scale > 1.02:
+        scale_note = (
+            f"\n   附图宽 {preview}px 是缩放后的参考图（含刻度尺），画布宽 {width}px；\n"
+            f"   刻度数字已经是原图 CSS 像素，按数字读数即可，不要自己再乘 {scale:g}。"
+        )
+    else:
+        scale_note = ""
+    ruler_rule += scale_note
 
     if sidebar:
         sidebar_rule = (
@@ -741,7 +1384,9 @@ def _rules_for(canvas: dict, macro: dict) -> str:
         ("__W__", str(width)),
         ("__H__", str(height)),
         ("__BG__", background),
-        ("__SCALE_RULE__", scale_rule),
+        ("__RULER_RULE__", ruler_rule),
+        ("__COLS__", str(columns) if columns >= 2 else "N"),
+        ("__COLS__", str(columns) if columns >= 2 else "N"),
         ("__CONTENT_TOP__", str(content_top)),
         ("__CONTENT_BOTTOM__", str(content_bottom)),
         ("__CONTENT_H__", str(max(0, content_bottom - content_top))),
@@ -758,6 +1403,8 @@ def prompt_payload(pack: dict) -> dict:
     return {
         "canvas": pack["canvas"],
         "macro_layout": pack["macro_layout"],
+        "row_bands": pack.get("row_bands") or [],
+        "block_hints": pack.get("block_hints") or {},
         "content_outline": pack["content_outline"],
         "assets": pack["assets"],
     }
@@ -801,6 +1448,247 @@ def _user_round2(pack: dict, images: list[str], metrics: dict, notes: list[str])
             ],
         },
     ]
+
+
+# ── 模型调用：流式 / 高 max_tokens / 思考预算 / 探测 ──────────────────────
+#
+# 为什么不直接改 `llm_service.call_vlm`：那条路是 omni-cv 的生产入口，本轮只碰
+# 原型脚本。这里自己发请求，好处是能按需注入 `stream` / `thinking_budget` /
+# `reasoning_effort`，并把 usage 逐次记账（prompt / completion / reasoning）。
+
+LLM_OPTIONS: dict[str, Any] = {
+    "max_tokens": 0,          # 0 = 用 cfg.vision_max_tokens
+    "stream": True,
+    "thinking_budget": 0,     # 0 = 不注入
+    "reasoning_effort": "",   # "" = 不注入
+}
+
+
+def _usage_dict(usage: Any) -> dict:
+    if usage is None:
+        return {}
+    if isinstance(usage, dict):
+        details = usage.get("completion_tokens_details") or {}
+        return {
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "reasoning_tokens": (details or {}).get("reasoning_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+        }
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning = getattr(details, "reasoning_tokens", None) if details else None
+    return {
+        "prompt_tokens": getattr(usage, "prompt_tokens", None),
+        "completion_tokens": getattr(usage, "completion_tokens", None),
+        "reasoning_tokens": reasoning,
+        "total_tokens": getattr(usage, "total_tokens", None),
+    }
+
+
+def _param_variants(thinking_budget: int, reasoning_effort: str) -> list[dict]:
+    """参数注入的降级顺序：全量 → 只走 extra_body → 全不注入。
+
+    不同网关对 `reasoning_effort` / `thinking_budget` 的接受位置不一致，有的直接
+    400 拒收未知字段。按"能给就给、给不了就退"的顺序试，别让一个可选参数把整轮跑挂。
+    """
+    variants: list[dict] = []
+    if thinking_budget > 0 or reasoning_effort:
+        head: dict = {"extra_body": {}}
+        if thinking_budget > 0:
+            head["extra_body"]["thinking_budget"] = int(thinking_budget)
+        if reasoning_effort:
+            head["reasoning_effort"] = reasoning_effort
+        variants.append(head)
+        soft: dict = {"extra_body": {}}
+        if thinking_budget > 0:
+            soft["extra_body"]["thinking_budget"] = int(thinking_budget)
+        if reasoning_effort:
+            soft["extra_body"]["reasoning_effort"] = reasoning_effort
+        variants.append(soft)
+    variants.append({})
+    return variants
+
+
+def _stream_call(client, payload: dict) -> tuple[str, Any, str]:
+    chunks: list[str] = []
+    usage = None
+    finish = ""
+    stream = client.chat.completions.create(**payload)
+    for event in stream:
+        used = getattr(event, "usage", None)
+        if used is not None:
+            usage = used
+        for choice in getattr(event, "choices", None) or []:
+            if getattr(choice, "finish_reason", None):
+                finish = str(choice.finish_reason)
+            delta = getattr(choice, "delta", None)
+            piece = getattr(delta, "content", None) if delta is not None else None
+            if piece:
+                chunks.append(piece)
+    return "".join(chunks), usage, finish
+
+
+def call_vision(
+    messages: list[dict],
+    cfg,
+    *,
+    max_tokens: int | None = None,
+    stream: bool | None = None,
+    thinking_budget: int | None = None,
+    reasoning_effort: str | None = None,
+) -> tuple[str, dict, dict]:
+    """调一次视觉模型，返回 `(text, usage, call_info)`。"""
+    import openai
+
+    if not getattr(cfg, "vision_api_key", None):
+        raise ValueError("VISION_API_KEY 未配置，无法调用多模态模型")
+
+    tokens = int(max_tokens or LLM_OPTIONS["max_tokens"] or cfg.vision_max_tokens)
+    use_stream = LLM_OPTIONS["stream"] if stream is None else bool(stream)
+    budget = int(thinking_budget if thinking_budget is not None else LLM_OPTIONS["thinking_budget"])
+    effort = str(
+        reasoning_effort if reasoning_effort is not None else LLM_OPTIONS["reasoning_effort"]
+    ).strip()
+
+    client = openai.OpenAI(
+        base_url=cfg.vision_base_url,
+        api_key=cfg.vision_api_key,
+        timeout=cfg.vision_timeout,
+    )
+    core = {
+        "model": cfg.vision_model,
+        "messages": messages,
+        "temperature": float(getattr(cfg, "vision_temperature", 0.1)),
+        "max_tokens": tokens,
+    }
+
+    errors: list[str] = []
+    # 注：本环境 openai==1.3.5 不认 `stream_options` 这个 kwarg，但服务端流式响应
+    # 自带 usage（实测 p/c/total 都在），所以不需要额外注入。
+    for variant in _param_variants(budget, effort):
+        for mode in (("stream",) if use_stream else ()) + ("plain",):
+            payload = {**core, **variant}
+            if mode == "stream":
+                payload["stream"] = True
+            try:
+                if payload.get("stream"):
+                    text, usage, finish = _stream_call(client, payload)
+                else:
+                    response = client.chat.completions.create(**payload)
+                    text = response.choices[0].message.content or ""
+                    usage = response.usage
+                    finish = str(response.choices[0].finish_reason or "")
+                return text, _usage_dict(usage), {
+                    "max_tokens": tokens,
+                    "stream": bool(payload.get("stream")),
+                    "thinking_budget": budget or None,
+                    "reasoning_effort": effort or None,
+                    "mode": mode,
+                    "params": sorted(k for k in payload if k not in {"messages"}),
+                    "finish_reason": finish,
+                }
+            except Exception as exc:  # noqa: BLE001 - 逐个组合降级重试
+                errors.append(f"{mode}/{','.join(sorted(variant)) or 'none'}: {type(exc).__name__}: {exc}")
+                continue
+    raise RuntimeError("视觉模型调用失败（已尝试全部参数组合）：\n" + "\n".join(errors[-4:]))
+
+
+def probe_model(
+    cfg,
+    *,
+    ladder: tuple[int, ...] = (256, 1024, 4096, 8192, 16384, 32768, 65536),
+) -> int:
+    """轻量探测：不跑管线、不传大图，用极短文本 ping 出这个端点到底支持什么。"""
+    import openai
+
+    ping = [{"role": "user", "content": "ping，只回复 ok"}]
+    print(
+        "[probe] model=%s base_url=%s key=%s"
+        % (cfg.vision_model, cfg.vision_base_url, "set" if cfg.vision_api_key else "missing")
+    )
+    if not getattr(cfg, "vision_api_key", None):
+        print("[probe] 缺 Key，无法探测")
+        return 1
+
+    client = openai.OpenAI(
+        base_url=cfg.vision_base_url, api_key=cfg.vision_api_key, timeout=cfg.vision_timeout
+    )
+
+    def attempt(label: str, **kwargs) -> tuple[bool, str]:
+        try:
+            payload = {
+                "model": cfg.vision_model,
+                "messages": ping,
+                "temperature": 0,
+                **kwargs,
+            }
+            if payload.get("stream"):
+                text, usage, finish = _stream_call(client, payload)
+                extra = f"chars={len(text)}"
+            else:
+                response = client.chat.completions.create(**payload)
+                text = response.choices[0].message.content or ""
+                usage = _usage_dict(response.usage)
+                finish = response.choices[0].finish_reason
+                extra = ""
+            usage = usage if isinstance(usage, dict) else _usage_dict(usage)
+            detail = "finish=%s tokens p=%s c=%s r=%s %s" % (
+                finish,
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                usage.get("reasoning_tokens"),
+                extra,
+            )
+            print("  %-22s ok      %s" % (label, detail))
+            return True, detail
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).replace("\n", " ")[:160]
+            print("  %-22s reject  %s: %s" % (label, type(exc).__name__, message))
+            return False, message
+
+    supported: list[str] = []
+    rejected: list[str] = []
+
+    ok_text, _ = attempt("text ping", max_tokens=64)
+    if ok_text:
+        supported.append("text")
+
+    ok_stream, _ = attempt("stream", max_tokens=64, stream=True)
+    if ok_stream:
+        supported.append("stream")
+
+    ok_usage, _ = attempt(
+        "stream+usage", max_tokens=64, stream=True,
+        extra_body={"stream_options": {"include_usage": True}},
+    )
+    if ok_usage:
+        supported.append("stream+extra_body.usage")
+
+    max_ok = 0
+    for value in ladder:
+        ok, _ = attempt(f"max_tokens {value}", max_tokens=value)
+        if ok:
+            max_ok = max(max_ok, value)
+        else:
+            break
+    if max_ok:
+        supported.append(f"max_tokens<={max_ok}")
+
+    ok_budget, _ = attempt(
+        "thinking_budget 64", max_tokens=64, extra_body={"thinking_budget": 64}
+    )
+    (supported if ok_budget else rejected).append("thinking_budget")
+
+    ok_effort, _ = attempt("reasoning_effort low", max_tokens=64, reasoning_effort="low")
+    if not ok_effort:
+        ok_effort, _ = attempt(
+            "reasoning_effort→body", max_tokens=64, extra_body={"reasoning_effort": "low"}
+        )
+    (supported if ok_effort else rejected).append("reasoning_effort")
+
+    print("[probe] 支持: %s" % (", ".join(supported) or "无"))
+    print("[probe] 不支持/未接受: %s" % (", ".join(rejected) or "无"))
+    return 0
 
 
 def extract_html(raw: str) -> str:
@@ -1057,18 +1945,22 @@ def _outline_texts(pack: dict) -> list[str]:
         for item in section.get("items") or []:
             raw.extend(part.strip() for part in str(item).split("｜"))
         for card in section.get("cards") or []:
-            for item in card:
+            items = card.get("items") if isinstance(card, dict) else card
+            for item in items or []:
                 raw.extend(part.strip() for part in str(item).split("｜"))
     return [text for text in raw if len(text.strip()) >= 2]
 
 
 def _generate_and_score(messages, out_dir: Path, index: int, width: int, height: int, cfg, *, label: str, background: str = "") -> dict:
     """一次 VLM 生成 + 渲染 + 打分 + 结构门禁（Round 1/2 共用）。"""
-    from src.app.services.llm.llm_service import call_vlm
-
     started = time.time()
-    raw = call_vlm(messages, cfg)
+    raw, usage, call_info = call_vision(messages, cfg)
     vlm_seconds = time.time() - started
+    if call_info.get("finish_reason") == "length":
+        print(
+            "[warn] finish_reason=length：输出被 max_tokens=%s 截断，本轮 HTML 可能不完整"
+            % call_info.get("max_tokens")
+        )
     html, unit_fixes = repair_css_units(extract_html(raw))
     html = normalise_html(html, width, height, background)
     html_path = out_dir / f"{label}.html"
@@ -1087,6 +1979,9 @@ def _generate_and_score(messages, out_dir: Path, index: int, width: int, height:
         "vlm_seconds": round(vlm_seconds, 2),
         "total_seconds": round(time.time() - started, 2),
         "html_chars": len(html),
+        "tokens": usage,
+        "finish_reason": call_info.get("finish_reason"),
+        "call": call_info,
         "console_errors": info["console_errors"],
         "metrics": metrics,
         "text_coverage": coverage,
@@ -1214,7 +2109,7 @@ def compose_html(pack: dict, ref_path: Path, out_dir: Path, *, rounds: int, cfg)
         rounds_report.append(entry)
         print(
             "[vlm ] r1a%d  chars=%d  vlm=%.1fs  w30=%.2f w15=%.2f mean=%.3f  "
-            "abs=%.0f%% widgets=%d cov=%.2f  gate=%s"
+            "abs=%.0f%% widgets=%d cov=%.2f  gate=%s  tokens=%s finish=%s"
             % (
                 attempt,
                 entry["html_chars"],
@@ -1226,6 +2121,8 @@ def compose_html(pack: dict, ref_path: Path, out_dir: Path, *, rounds: int, cfg)
                 entry["gate"]["semantic_widgets"]["total"],
                 entry["text_coverage"],
                 "ok" if entry["gate"]["ok"] else "/".join(entry["gate"]["reasons"]),
+                entry.get("tokens") or {},
+                entry.get("finish_reason"),
             )
         )
 
@@ -1518,6 +2415,15 @@ def _emit_phase(
             _side_by_side(ref_render, Path(export["export_png"]), out_dir / "figma_pair.png")
     if "axure" in emit:
         result["emit"]["axure"] = emit_axure(final_html, out_dir, viewport=viewport)
+    rounds = composition.get("rounds") or []
+    result["tokens"] = {
+        key: sum(int((entry.get("tokens") or {}).get(key) or 0) for entry in rounds)
+        for key in ("prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens")
+    }
+    result["finish_reasons"] = [
+        {"label": Path(entry.get("html") or "").stem, "finish_reason": entry.get("finish_reason")}
+        for entry in rounds
+    ]
     result["total_seconds"] = round(time.time() - started, 2)
     (out_dir / "hybrid_report.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -1548,9 +2454,79 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--api-key-env",
         default="",
-        help="从这个环境变量读 Key（默认 VISION_API_KEY）；只记录变量名，不记录值",
+        help="Key 来源：变量名（VISION_API_KEY）或 `.env 文件路径 变量名`；只记录来源，不记录值",
+    )
+    # 输出与思考预算：不传就不注入请求体，兼容非推理接口
+    parser.add_argument(
+        "--max-tokens", type=int, default=0, help="覆盖总输出上限（默认用配置里的值）"
+    )
+    parser.add_argument(
+        "--thinking-budget",
+        type=int,
+        default=0,
+        help="思考 token 硬上限（透传 thinking_budget / extra_body；不传不注入）",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        default="",
+        choices=["", "low", "medium", "high"],
+        help="思考深度档位（OpenAI 协议推理模型；不传不注入）",
+    )
+    parser.add_argument(
+        "--stream",
+        dest="stream",
+        action="store_true",
+        default=True,
+        help="流式接收（默认开；高 max_tokens 长输出必须开，防网关超时）",
+    )
+    parser.add_argument("--no-stream", dest="stream", action="store_false", help="关闭流式")
+    parser.add_argument(
+        "--probe-model",
+        action="store_true",
+        help="只探测模型/端点支持哪些参数（极短 ping，不跑管线），然后退出",
     )
     return parser
+
+
+def _read_env_file_value(path: Path, name: str) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() == name:
+            return value.strip().strip('"').strip("'")
+    return ""
+
+
+def resolve_api_key(spec: str) -> tuple[str, str, str]:
+    """解析 `--api-key-env`。返回 (key, 来源标签, 变量名)。
+
+    支持两种写法：`VISION_API_KEY`（进程环境变量）与
+    `C:////path////.env   VISION_API_KEY`（从 .env 文件读同名变量）。值只进内存。
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        return "", "", "VISION_API_KEY"
+    tokens = [token.strip().strip('"').strip("'") for token in raw.split() if token.strip()]
+    if not tokens:
+        return "", "", "VISION_API_KEY"
+    candidate = tokens[0]
+    name = tokens[1] if len(tokens) > 1 else "VISION_API_KEY"
+    looks_like_file = (
+        candidate.lower().endswith(".env") or "/" in candidate or "\\" in candidate
+    )
+    if looks_like_file:
+        path = Path(candidate)
+        if path.is_file():
+            return _read_env_file_value(path, name), f"file:{path.name}#{name}", name
+        return "", f"file-missing:{path.name}#{name}", name
+    value = os.environ.get(candidate, "")
+    return value, (f"env:{candidate}" if value else ""), candidate
 
 
 def apply_llm_overrides(cfg, *, model: str = "", base_url: str = "", api_key_env: str = ""):
@@ -1563,8 +2539,7 @@ def apply_llm_overrides(cfg, *, model: str = "", base_url: str = "", api_key_env
 
     model = str(model or "").strip()
     base_url = str(base_url or "").strip()
-    api_key_env = str(api_key_env or "").strip() or "VISION_API_KEY"
-    key = os.environ.get(api_key_env) or ""
+    key, key_source, api_key_env = resolve_api_key(api_key_env)
 
     updates: dict[str, Any] = {}
     if model:
@@ -1585,8 +2560,8 @@ def apply_llm_overrides(cfg, *, model: str = "", base_url: str = "", api_key_env
         "base_url": str(getattr(cfg, "vision_base_url", "")),
         "api_key_env": api_key_env,
         "api_key_present": bool(getattr(cfg, "vision_api_key", None)),
-        # Key 的来源只说"从环境变量取到 / 用配置里的"，值一律不落盘。
-        "key_source": "env" if key else "config",
+        # Key 的来源只说"从哪拿到"，值一律不落盘。
+        "key_source": key_source or "config",
         # 只列**配置项**覆盖，Key 不算（它是凭据，不是选型参数）。
         "overrides": sorted(name for name in updates if name != "vision_api_key"),
     }
@@ -1605,13 +2580,30 @@ def main(argv: list[str] | None = None) -> int:
         base_url=getattr(args, "base_url", ""),
         api_key_env=getattr(args, "api_key_env", ""),
     )
+    LLM_OPTIONS["max_tokens"] = int(getattr(args, "max_tokens", 0) or 0)
+    LLM_OPTIONS["stream"] = bool(getattr(args, "stream", True))
+    LLM_OPTIONS["thinking_budget"] = int(getattr(args, "thinking_budget", 0) or 0)
+    LLM_OPTIONS["reasoning_effort"] = str(getattr(args, "reasoning_effort", "") or "")
+    llm_info.update(
+        {
+            "max_tokens_effective": LLM_OPTIONS["max_tokens"] or int(cfg.vision_max_tokens),
+            "stream": LLM_OPTIONS["stream"],
+            "thinking_budget": LLM_OPTIONS["thinking_budget"] or None,
+            "reasoning_effort": LLM_OPTIONS["reasoning_effort"] or None,
+        }
+    )
+    if getattr(args, "probe_model", False):
+        return probe_model(cfg)
     print(
-        "[llm ] model=%s base_url=%s key_env=%s key_present=%s"
+        "[llm ] model=%s base_url=%s key=%s max_tokens=%d stream=%s budget=%s effort=%s"
         % (
             llm_info["model"],
             llm_info["base_url"],
-            llm_info["api_key_env"],
-            llm_info["api_key_present"],
+            llm_info["key_source"],
+            llm_info["max_tokens_effective"],
+            llm_info["stream"],
+            llm_info["thinking_budget"] or "-",
+            llm_info["reasoning_effort"] or "-",
         )
     )
     emit = {item.strip() for item in str(args.emit).split(",") if item.strip() and item != "none"}

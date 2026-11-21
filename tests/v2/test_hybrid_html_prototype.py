@@ -12,9 +12,20 @@ if str(PROJECT_ROOT / "scripts") not in sys.path:
 
 from hybrid_html_prototype import (  # noqa: E402
     ABSOLUTE_RATIO_MAX,
+    RULER_PAD,
     TEXT_COVERAGE_MIN,
+    _band_fields,
     _detect_table,
+    _looks_like_input_box,
+    _merge_badge_texts,
+    _param_variants,
+    _stream_call,
+    build_block_hints,
+    build_row_bands,
+    build_ruler_image,
     clip_body,
+    detect_card_badges,
+    prompt_payload,
     _outline_texts,
     _overlap_ratio,
     _placement_label,
@@ -258,7 +269,14 @@ def test_prompt_payload_carries_no_per_item_coordinates():
     }
     payload = prompt_payload(pack)
     serialized = json.dumps(payload, ensure_ascii=False)
-    assert set(payload) == {"canvas", "macro_layout", "content_outline", "assets"}
+    assert set(payload) == {
+        "canvas",
+        "macro_layout",
+        "row_bands",
+        "block_hints",
+        "content_outline",
+        "assets",
+    }
     # 四元数字数组是逐条坐标的指纹
     assert not re.search(
         r"\[\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\]",
@@ -331,7 +349,7 @@ def test_apply_llm_overrides_reads_key_from_named_env(monkeypatch):
     assert cfg.vision_api_key == "sk-secret-value"
     assert info["api_key_env"] == "HYBRID_TEST_KEY"
     assert info["api_key_present"] is True
-    assert info["key_source"] == "env"
+    assert info["key_source"] == "env:HYBRID_TEST_KEY"
     # 明文 Key 绝不能进可落盘的描述
     assert "sk-secret-value" not in json.dumps(info)
 
@@ -353,3 +371,221 @@ def test_overlap_ratio_is_containment_not_iou():
     assert _overlap_ratio([0, 0, 10, 10], [20, 20, 5, 5]) == 0.0
     # 小块被大块完全包含：按较小题集算，得到 1.0（这正是"素材被吞"的判据）
     assert _overlap_ratio([0, 0, 100, 100], [10, 10, 10, 10]) == 1.0
+
+
+# ── v2.5：外置标尺 / 行带 / 块级几何 / 徽章 / 素材过滤 / 流式 ─────────────
+
+
+def test_ruler_sheet_has_pad_bands_and_real_pixel_labels(tmp_path):
+    import numpy as np
+
+    image = np.full((300, 500, 3), 30, dtype=np.uint8)
+    out = tmp_path / "ruler.png"
+    info = build_ruler_image(image, out)
+    assert out.is_file()
+    assert info["pad"] == RULER_PAD
+    assert info["width"] == 500 + RULER_PAD and info["height"] == 300 + RULER_PAD
+
+    import cv2
+
+    sheet = cv2.imread(str(out))
+    # 顶部与左侧是浅色刻度带；画面本体保持原色（30,30,30 附近）
+    assert sheet[5, 200].mean() > 200
+    assert sheet[200, 5].mean() > 200
+    assert abs(float(sheet[RULER_PAD + 10, RULER_PAD + 10].mean()) - 30.0) < 6
+    # 刻度带里必须有深色刻度线
+    assert (sheet[0:RULER_PAD, :].min() < 80)
+
+
+def _row(text, box):
+    return {"text": text, "box": box}
+
+
+def test_row_bands_keeps_title_and_search_box_on_the_same_row():
+    canvas = (1000, 600)
+    containers = [
+        {"bbox": [0, 0, 1000, 60], "role": "header"},
+        {"bbox": [0, 300, 200, 80], "role": "card"},
+        {"bbox": [800, 300, 200, 80], "role": "card"},
+    ]
+    texts = [
+        _row("标题", [20, 100, 300, 40]),
+        _row("副标题", [20, 160, 400, 24]),
+        _row("搜索框", [700, 110, 260, 40]),
+        _row("顶栏", [20, 20, 100, 24]),
+    ]
+    bands = build_row_bands(containers, texts, canvas)
+    hero = next(band for band in bands if 100 <= band["y_range"][0] <= 120)
+    assert len(hero["columns"]) == 2
+    assert hero["layout"].startswith("flex-row")
+    assert "标题" in hero["columns"][0]["texts"]
+    assert "搜索框" in hero["columns"][1]["texts"]
+    # 两张同规格卡片并排 → 同一条行带里两列 50%
+    cards = next(band for band in bands if band["y_range"][0] == 300)
+    assert [column["w_pct"] for column in cards["columns"]] == [20, 20]
+
+
+def test_row_bands_does_not_chain_into_one_giant_band():
+    canvas = (1000, 1000)
+    containers = [{"bbox": [0, y, 200, 90], "role": "card"} for y in range(0, 900, 100)]
+    texts = [_row(f"t{y}", [10, y + 10, 100, 20]) for y in range(0, 900, 100)]
+    bands = build_row_bands(containers, texts, canvas)
+    # 关键红线：不许把整页并成"一条巨带"；单带高度不超过画布 35%
+    assert len(bands) >= 3
+    assert all(band["band_height"] <= 1000 * 0.35 for band in bands)
+    assert len(bands) < len(containers)
+
+
+def test_band_fields_pairs_label_with_wide_control():
+    columns = [
+        {"w_pct": 10, "role": "text", "texts": ["名称"], "_left": 0, "_right": 60},
+        {"w_pct": 30, "role": "card", "texts": [], "_left": 80, "_right": 320},
+        {"w_pct": 10, "role": "text", "texts": ["状态"], "_left": 400, "_right": 460},
+        {"w_pct": 30, "role": "card", "texts": [], "_left": 480, "_right": 720},
+    ]
+    fields = _band_fields(columns)
+    assert fields == [
+        {"label": "名称", "control_width": 240},
+        {"label": "状态", "control_width": 240},
+    ]
+
+
+def test_block_hints_carry_scale_and_card_size_and_skip_labels():
+    canvas = (1000, 800)
+    cards = [[0, 100, 400, 300], [420, 100, 400, 300]]
+    texts = [
+        _row("正文", [10, 10, 100, 24]),
+        _row("标题", [10, 50, 200, 48]),
+        _row("说明", [10, 90, 100, 16]),
+        _row("名称", [10, 130, 40, 20]),
+        _row("复制", [10, 170, 60, 24]),
+    ]
+    bands = [{"fields": [{"label": "名称", "control_width": 200}]}]
+    hints = build_block_hints(cards, texts, canvas, {"grid_columns": 2}, bands)
+    assert hints["grid_columns"] == 2
+    assert hints["card_width"] == 400 and hints["card_height"] == 300
+    assert hints["card_gap"] == 20
+    assert set(hints["type_scale"]) == {"caption", "body", "h2", "h1"}
+    assert all(item["text"] != "名称" for item in hints["compact_controls"])
+
+
+def test_badge_merges_fragments_and_marks_rotated():
+    canvas = (1000, 800)
+    card = [100, 100, 400, 300]
+    texts = [
+        _row("5.8", [420, 120, 50, 40]),
+        _row("折", [430, 155, 24, 24]),
+        _row("标题", [120, 140, 200, 30]),
+    ]
+    badges = detect_card_badges(card, texts, canvas)
+    assert len(badges) == 1
+    badge = badges[0]
+    assert badge["text"] == "5.8折"
+    assert badge["anchor"] == "top-right"
+    assert badge["rotated"] is True
+    assert badge["approx_size"][0] >= 50 and badge["approx_size"][1] >= 55
+
+
+def test_badge_rejects_plural_text_that_is_not_a_badge():
+    canvas = (1000, 800)
+    card = [100, 100, 400, 300]
+    texts = [_row("输出·峰时", [400, 130, 120, 26])]
+    assert detect_card_badges(card, texts, canvas) == []
+
+
+def test_merge_badge_texts_glues_short_suffixes():
+    assert _merge_badge_texts([{"text": "8.8"}, {"text": "折"}]) == "8.8折"
+    assert _merge_badge_texts([{"text": "SALE"}, {"text": "50%"}, {"text": "OFF"}]) == "SALE 50%OFF"
+
+
+def test_input_box_filter_rejects_wide_rect_with_text():
+    import numpy as np
+
+    patch = np.full((40, 280, 3), 240, dtype=np.uint8)
+    patch[18:26, 20:200] = 20  # 一段深色文字
+    texts = [_row("2026-11-02 3:30:00", [20, 18, 180, 8])]
+    assert _looks_like_input_box(patch, [0, 0, 280, 40], texts) is True
+    # 图标：接近正方、框内没有文字
+    icon = np.zeros((34, 34, 3), dtype=np.uint8)
+    icon[5:30, 5:30] = 200
+    assert _looks_like_input_box(icon, [0, 0, 34, 34], []) is False
+
+
+def test_stream_call_concatenates_deltas_and_keeps_usage():
+    class _Delta:
+        def __init__(self, content):
+            self.content = content
+
+    class _Choice:
+        def __init__(self, content=None, finish=None):
+            self.delta = _Delta(content)
+            self.finish_reason = finish
+
+    class _Event:
+        def __init__(self, choice=None, usage=None):
+            self.choices = [choice] if choice else []
+            self.usage = usage
+
+    class _Client:
+        class chat:  # noqa: N801 - 模拟 openai 结构
+            class completions:  # noqa: N801
+                @staticmethod
+                def create(**kwargs):
+                    assert kwargs["stream"] is True
+                    return iter(
+                        [
+                            _Event(_Choice("<!DOCTYPE html>")),
+                            _Event(_Choice("<html>")),
+                            _Event(_Choice(None, "stop")),
+                            _Event(usage=type("U", (), {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10})()),
+                        ]
+                    )
+
+    text, usage, finish = _stream_call(_Client(), {"stream": True})
+    assert text == "<!DOCTYPE html><html>"
+    assert finish == "stop"
+    assert usage.prompt_tokens == 7
+
+
+def test_param_variants_prefers_body_then_extra_body_then_none():
+    variants = _param_variants(256, "low")
+    assert variants[0]["reasoning_effort"] == "low"
+    assert variants[0]["extra_body"]["thinking_budget"] == 256
+    assert variants[1]["extra_body"]["reasoning_effort"] == "low"
+    assert variants[-1] == {}
+    # 都没传时只留空变体，绝不往请求里塞字段
+    assert _param_variants(0, "") == [{}]
+
+
+def test_prompt_payload_includes_row_bands_and_hints():
+    pack = {
+        "canvas": {"width": 800, "height": 600},
+        "macro_layout": {},
+        "row_bands": [{"y_range": [0, 60], "columns": []}],
+        "block_hints": {"grid_columns": 2},
+        "content_outline": [],
+        "assets": [],
+    }
+    payload = prompt_payload(pack)
+    assert payload["row_bands"] and payload["block_hints"]
+    assert not re.search(
+        r"\[\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\]",
+        json.dumps(payload, ensure_ascii=False),
+    )
+
+
+def test_outline_texts_understands_card_objects():
+    pack = {
+        "content_outline": [
+            {
+                "section": "卡片网格",
+                "role": "card-grid",
+                "cards": [
+                    {"items": ["标题甲 ｜ 价格"], "badges": [{"text": "5.8折"}]},
+                    {"items": ["标题乙"], "badges": []},
+                ],
+            }
+        ]
+    }
+    texts = _outline_texts(pack)
+    assert {"标题甲", "价格", "标题乙"} <= set(texts)
