@@ -207,7 +207,7 @@ python scripts/dom_readback_calibrate.py --run output/run_x --apply
 | 页面 | 口径 | within30 | within15 | mean |
 |---|---|---|---|---|
 | marketplace | SVG 光栅 | 98.23 | 97.63 | 1.215 |
-| marketplace | **Figma 真机** | **97.06** | **96.47** | **2.448** |
+| marketplace | **Figma 真机** | **97.04** | **96.44** | **2.456** |
 | erp | SVG 光栅 | 99.28 | 97.31 | 1.443 |
 | erp | **Figma 真机** | **97.59** | **96.86** | **2.529** |
 
@@ -231,7 +231,7 @@ python scripts/dom_readback_calibrate.py --run output/run_x --apply
 | cal1 | 名字先到先得 | 18 | **88.55**（−8.5） | 负收益：控件被配到自己的文字节点，dx=padding、dw=−2×padding |
 | cal2 | 名字 + 类型 | 18 | 88.55 | 仍负：文本元素与 Figma 字形盒本来就是两个口径 |
 | cal3 | 文本只判折行 | 4 | 88.53 | 仍负：发丝线（1px 分隔线）被配到同名容器，1px 线被拉成 69px 面板 |
-| cal4 | 以**设计稿**为漂移基准 + 发丝线护栏 | **0** | **97.06**（= 不校准） | 无操作 |
+| cal4 | 以**设计稿**为漂移基准 + 发丝线护栏 | **0** | **97.04**（= 不校准） | 无操作 |
 
 结论与决策：
 1. **DOM→Figma 的发射端是忠实的**：回读与设计稿逐节点一致（design≈readback），
@@ -250,21 +250,26 @@ python scripts/dom_readback_calibrate.py --run output/run_x --apply
 | 逃生舱 PNG 没有 alpha | 倾斜印章在 Figma 里是一块黑方框 | `html/body` 背景要显式 `transparent`（body 背景会**传播到画布**，visibility 拦不住），再叠 CDP `setDefaultBackgroundColorOverride`；同时 clip 外扩 4px 收 `outline`，否则折扣章只剩中间的字 |
 | 单行文本被派发 `lines` | 胶囊 "Figma" 在 Figma 里断成 "Figm/a" | 插件里 `lines` 分支会覆盖 `singleLine`（强制 NONE + 固定宽）。单行文本不再下发 `lines`，交给 `WIDTH_AND_HEIGHT` |
 
-## D. 未闭环：`text-decoration: line-through` 未上真机（插件版本问题）
+## D. `text-decoration: line-through` 已上真机（闭环）
 
-真机导出里 "¥ 499" **没有删除线**。定位结果：当前运行的插件不是本 worktree 的 bundle——
+第一次真机导出里 "¥ 499" **没有删除线**，原因是加载的插件不是本 worktree 的 bundle：
 
-- 本 worktree `figma_bridge/code.js`（14:44）含 `applyTextDecoration` 与
+- 本 worktree `figma_bridge/code.js` 含 `applyTextDecoration` 与
   `summary.textDecoration/textAutoResize`；
-- 插件回报的 `get_node_tree` **没有**这两个字段 → 跑的是旧 bundle；
-- 机器上已导入的插件大概率指向 `D:/LLM-Data/Figma_auto_agent/figma_bridge/manifest.json`
-  （`code.js` 时间戳 11-17，`grep applyTextDecoration` = 0）。
+- 插件回报的 `get_node_tree` **没有**这两个字段 → 跑的是 `D:/LLM-Data/.../figma_bridge/code.js`
+  （11-17 那份，`grep applyTextDecoration` = 0）；
+- 根因：**Figma 的 dev 插件按 manifest `id` 注册，同 id 重新 Import 不会替换已登记路径**。
 
-处理：需要在 Figma 里重新 **Import plugin from manifest…**，指向
-`C:/Users/lzq/WorkBuddy/Worktrees/Figma_auto_agent/feature-precise-agent-router-496e1371/figma_bridge/manifest.json`，
-然后重跑 marketplace（约 1 分钟）即可确认这 2 个节点的删除线。代码侧已就绪：
-`setRangeTextDecoration` 是唯一真正生效的 API（`textDecoration` 属性是只读的，
-设了不报错也不生效——已用红蓝渐变文本导出逐像素验证）。
+处理与验证：
+1. 本 worktree manifest 换 id → `ui-reconstruct-bridge-wb`（名字 "UI Reconstruct Bridge (wb)"），
+   与旧条目并存；
+2. `get_node_tree` 响应加 `bridgeBuild` 标记，判断"加载了哪份 bundle"不再靠猜；
+3. 重新 Import + Run 后：`bridgeBuild = 2026-11-21-dom-calibration`，
+   探针节点回读 `textDecoration = STRIKETHROUGH`、`textAutoResize = WIDTH_AND_HEIGHT`；
+4. 真机导出放大核对："¥ 499" 已有删除线，页脚/导航的 `underline` 同时生效。
+
+指标几乎不动（2 个小节点，±0.02）——但这说明**整条装饰线链路在 Figma 端是通的**，
+不再是"只有 SVG 能画"。
 
 ## E. QA 巡检与 Axure 双页
 

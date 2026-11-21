@@ -2865,12 +2865,17 @@ function readNodeTree(node, depth) {
 
 // 回读真实节点树：Smoke B 用它验证写入后的属性，而不是只看导出 PNG。
 // 参数：{ nodeId?, depth? }；省略 nodeId 时回读当前页。
+// 构建标记：验证插件加载的是哪一份 bundle（调试期用，回读里原样带出）
+const BRIDGE_BUILD = "2026-11-21-dom-calibration";
+
 function getNodeTree(params) {
   const nodeId = params && params.nodeId;
   const node = nodeId ? figma.getNodeById(nodeId) : figma.currentPage;
   if (!node) throw new Error(`找不到节点: ${nodeId}`);
   const depth = params && Number.isFinite(params.depth) ? params.depth : 4;
-  return readNodeTree(node, depth);
+  const tree = readNodeTree(node, depth);
+  if (tree && typeof tree === "object") tree.bridgeBuild = BRIDGE_BUILD;
+  return tree;
 }
 
 // 诊断：报告本页文本节点实际用的字体，以及 DesignSpec 字体栈里
