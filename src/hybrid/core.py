@@ -2825,6 +2825,33 @@ STRUCTURE_JS = """(cfg) => {
       });
     }
   }
+  // `assets/media_*` 的实际落位：闭环/门禁拿它与真值框逐张核对（重贴/重叠/漂移/出界）
+  const mediaImages = [];
+  for (const el of document.querySelectorAll('img[src*="assets/media_"]')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const raw = el.getAttribute('src') || '';
+    const at = raw.indexOf('assets/');
+    const key = at >= 0 ? raw.slice(at, at + raw.indexOf('.png', at) + 4 - at) : raw;
+    mediaImages.push({
+      src: key,
+      box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+    });
+  }
+  // 可见文本块（给 media-overlap 判"压住正文"用）
+  const mediaTexts = [];
+  for (const el of document.querySelectorAll('body *')) {
+    const own = Array.from(el.childNodes).filter((n) => n.nodeType === 3 && (n.textContent || '').trim());
+    if (!own.length) continue;
+    if (Array.from(el.children).some((c) => (c.textContent || '').trim())) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 6) continue;
+    const txt = own.map((n) => n.textContent).join('').replace(/\\s+/g, ' ').trim();
+    if (!txt) continue;
+    mediaTexts.push({t: txt.slice(0, 24), box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]});
+    if (mediaTexts.length >= 400) break;
+  }
+
   assetReuse.sort((a, b) => b.count - a.count);
 
   // 假图标雷达：模型画不出图标时留下两类确定性痕迹——
@@ -2879,7 +2906,6 @@ STRUCTURE_JS = """(cfg) => {
     if (rect.width < 12 || rect.height < 12) continue;   // 极小圆点（状态点、分隔点）
     if (rect.width > 48 || rect.height > 48) continue;   // 大容器、面板、图片位
     if (rect.right <= 0 || rect.bottom <= 0) continue;
-    if (pHidden(el)) continue;
     const style = window.getComputedStyle(el);
     const box = [Math.round(rect.x), Math.round(rect.y),
                  Math.round(rect.width), Math.round(rect.height)];
@@ -2961,7 +2987,6 @@ STRUCTURE_JS = """(cfg) => {
     return out.trim();
   };
   for (const el of document.querySelectorAll('body *')) {
-    if (pHidden(el)) continue;
     if (el.closest('svg')) continue;   // svg 内部的 <text> 是图形，不是文案流
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
@@ -3062,35 +3087,6 @@ STRUCTURE_JS = """(cfg) => {
     sidebar_text_count: sidebarTexts,
     bottom_clipped: bottomClipped,
     bottom_clipped_samples: bottomSamples,
-  // `assets/media_*` 的实际落位：闭环/门禁拿它与真值框逐张核对（重贴/重叠/漂移/出界）
-  const mediaImages = [];
-  for (const el of document.querySelectorAll('img[src*="assets/media_"]')) {
-    if (pHidden(el)) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) continue;
-    const raw = el.getAttribute('src') || '';
-    const at = raw.indexOf('assets/');
-    const key = at >= 0 ? raw.slice(at, at + raw.indexOf('.png', at) + 4 - at) : raw;
-    mediaImages.push({
-      src: key,
-      box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
-    });
-  }
-  // 可见文本块（给 media-overlap 判"压住正文"用）
-  const mediaTexts = [];
-  for (const el of document.querySelectorAll('body *')) {
-    if (pHidden(el)) continue;
-    const own = Array.from(el.childNodes).filter((n) => n.nodeType === 3 && (n.textContent || '').trim());
-    if (!own.length) continue;
-    if (Array.from(el.children).some((c) => (c.textContent || '').trim())) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 8 || r.height < 6) continue;
-    const txt = own.map((n) => n.textContent).join('').replace(/\\s+/g, ' ').trim();
-    if (!txt) continue;
-    mediaTexts.push({t: txt.slice(0, 24), box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]});
-    if (mediaTexts.length >= 400) break;
-  }
-
     // 同一素材被贴了多次的清单（count > 1）：闭环据此切图并让模型换成 inline svg
     asset_reuse: assetReuse.slice(0, 8),
     media_images: mediaImages.slice(0, 40),
