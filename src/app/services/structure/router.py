@@ -23,9 +23,11 @@ _GROUNDING_UNAVAILABLE_TYPES = {
 
 #: 对外唯一官方路由名：截图 → 纯 CV 物理感知（RapidOCR + OmniParser + 容器）。
 ROUTE_OMNI_CV = "omni-cv"
-#: `--route` 的公开可选值。`--help` 里出现的就是这三个；`cv` / `grounding` 是
+#: 双引擎的另一半：截图 → 真值包 → VLM 出 HTML → 复用 dom 发射。
+ROUTE_HYBRID = "hybrid"
+#: `--route` 的公开可选值。`--help` 里出现的就是这几个；`cv` / `grounding` 是
 #: 内部实现策略名，不再作为对外入口。
-PUBLIC_ROUTES = ("auto", "dom", ROUTE_OMNI_CV)
+PUBLIC_ROUTES = ("auto", "dom", ROUTE_OMNI_CV, ROUTE_HYBRID)
 #: 兼容别名 → 规范名。只做映射，不进 `choices`，`--help` 里看不到。
 ROUTE_ALIASES = {"physical": ROUTE_OMNI_CV}
 

@@ -15,6 +15,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from src.app.agents import ReconstructAgent
 from src.app.services.structure.router import (
     PUBLIC_ROUTES,
+    ROUTE_HYBRID,
     ROUTE_OMNI_CV,
     normalize_route,
 )
@@ -37,7 +38,9 @@ def _build_parser() -> argparse.ArgumentParser:
                              "auto=按输入自动选（截图走 cv 并带兜底）；"
                              "dom=网页 DOM 直出；"
                              "omni-cv=截图 → 纯 CV 物理感知（RapidOCR + OmniParser + 容器），"
-                             "失败即报错、不回退（封版路线）")
+                             "失败即报错、不回退（封版路线）；"
+                             "hybrid=截图 → 真值包 → VLM 出 HTML → 复用 dom 发射"
+                             "（先看图再排版，出可编辑 HTML；双档预设见 --hybrid-preset）")
     parser.add_argument("--omni-cv", action="store_true",
                         help=f"等价于 --route {ROUTE_OMNI_CV}；与冲突的 --route 同时出现会报错")
     parser.add_argument("--fast", action="store_true",
@@ -72,6 +75,48 @@ def _build_parser() -> argparse.ArgumentParser:
         "--strict-ir",
         action="store_true",
         help="设计稿违反 design-ir/2.0 契约时非零退出、阻断发射（默认只记账）",
+    )
+    # ── hybrid 路线（截图 → 真值包 → VLM 出 HTML → 复用 dom 发射）────────────
+    parser.add_argument(
+        "--hybrid-preset",
+        default="fast",
+        choices=["fast", "quality"],
+        help="hybrid 双档：fast=关思考+max_tokens 10000+3 次择优（~1.5-2min/页）；"
+             "quality=low 思考+32768+2 次（~7-9min/页）",
+    )
+    parser.add_argument(
+        "--hybrid-attempts", type=int, default=0, help="覆盖预设的尝试次数（0=用预设）"
+    )
+    parser.add_argument(
+        "--hybrid-max-tokens", type=int, default=0, help="覆盖预设的输出上限（0=用预设）"
+    )
+    parser.add_argument(
+        "--hybrid-reasoning-effort",
+        default="",
+        choices=["", "none", "minimal", "low", "medium", "high", "max"],
+        help="覆盖预设的思考档位（空=用预设）",
+    )
+    parser.add_argument(
+        "--hybrid-no-thinking",
+        action="store_true",
+        help="hybrid 强制关思考（等价 fast 档的思考策略）",
+    )
+    parser.add_argument("--hybrid-model", default="", help="覆盖视觉模型名（hybrid）")
+    parser.add_argument("--hybrid-base-url", default="", help="覆盖视觉模型 base_url（hybrid）")
+    parser.add_argument(
+        "--hybrid-api-key-env",
+        default="",
+        help="Key 只从环境变量/`.env 文件 + 变量名` 读取，绝不落盘明文（hybrid）",
+    )
+    parser.add_argument(
+        "--generate-twice",
+        action="store_true",
+        help="Axure 生成两次并逐字节比对（仅 --tool axure 生效）",
+    )
+    parser.add_argument(
+        "--hybrid-reuse",
+        action="store_true",
+        help="hybrid 复用输出目录里已有的 pack/final.html，只补发射（换 --tool 重发时用，不再调模型）",
     )
     parser.add_argument("--debug", action="store_true", help="打印更多日志")
     return parser
@@ -159,6 +204,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("必须提供 --url 或 --image")
 
     try:
+        # hybrid 是独立管线（截图专用），不经过 PreciseAgent 的 dom/omni-cv 分支
+        if args.route == ROUTE_HYBRID:
+            if urls:
+                parser.error("--route hybrid 只接受 --image（截图）；--url 请用 --route dom")
+            from src.hybrid import run_hybrid_from_main
+
+            return run_hybrid_from_main(args, config, tool=tool, images=images)
+
         # 多输入（N 个 URL / N 张截图）也走 PreciseAgent：它按 §3.1 组装多页。
         if urls or args.route or len(urls) + len(images) > 1:
             from src.app.agents.precise_agent import PreciseAgent

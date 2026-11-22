@@ -543,9 +543,10 @@ def test_stream_call_concatenates_deltas_and_keeps_usage():
                         ]
                     )
 
-    text, thinking, usage, finish = _stream_call(_Client(), {"stream": True})
+    text, thinking, usage, finish, aborted = _stream_call(_Client(), {"stream": True})
     assert text == "<!DOCTYPE html><html>"
     assert thinking == ""
+    assert aborted is False
     assert finish == "stop"
     assert usage.prompt_tokens == 7
 
@@ -582,7 +583,8 @@ def test_stream_call_keeps_reasoning_out_of_content():
                         ]
                     )
 
-    text, thinking, usage, finish = _stream_call(_Client(), {"stream": True})
+    text, thinking, usage, finish, aborted = _stream_call(_Client(), {"stream": True})
+    assert aborted is False
     assert text == "<div>x</div>"
     assert thinking == "先看顶栏……再排卡片。"
     assert finish == "stop"
@@ -804,6 +806,139 @@ def test_prompt_mentions_double_ring_badge():
 
     assert "box-shadow: inset 0 0 0 3px" in ROUND1_RULES
     assert "双框" in ROUND1_RULES
+
+
+def test_stream_call_aborts_runaway_output():
+    """正文超过 RUNAWAY_CHARS 立刻掐流并标记 aborted_runaway。"""
+    from src.hybrid import core
+
+    class _Delta:
+        def __init__(self, content):
+            self.content = content
+            self.reasoning_content = None
+
+    class _Choice:
+        def __init__(self, content):
+            self.delta = _Delta(content)
+            self.finish_reason = None
+
+    class _Event:
+        def __init__(self, content):
+            self.choices = [_Choice(content)]
+            self.usage = None
+
+    class _Client:
+        class chat:  # noqa: N801
+            class completions:  # noqa: N801
+                @staticmethod
+                def create(**kwargs):
+                    chunk = "x" * 5000
+                    # 12 个 chunk = 60000 字符，必中超限
+                    return iter([_Event(chunk) for _ in range(12)])
+
+    text, _thinking, _usage, finish, aborted = core._stream_call(_Client(), {"stream": True})
+    assert aborted is True
+    assert finish == "aborted_runaway"
+    assert len(text) > core.RUNAWAY_CHARS
+    assert len(text) <= core.RUNAWAY_CHARS + 5000
+
+
+def test_generate_and_score_skips_render_when_truncated(monkeypatch, tmp_path):
+    """finish_reason=length / aborted_runaway 的 attempt 不该进 Playwright。"""
+    from src.hybrid import core
+
+    def _fake_call(messages, cfg, **kwargs):
+        return "x" * 100, {}, {
+            "finish_reason": "length",
+            "max_tokens": 10000,
+            "aborted_runaway": False,
+        }
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("截断的 attempt 不应该调用 render_html")
+
+    monkeypatch.setattr(core, "call_vision", _fake_call)
+    monkeypatch.setattr(core, "render_html", _boom)
+    entry = core._generate_and_score(
+        [], tmp_path, 1, 800, 600, object(), label="r1a1"
+    )
+    assert entry["skipped_render"] is True
+    assert entry["html"] is None
+    assert entry["gate"]["ok"] is False
+    assert entry["gate"]["reasons"] == ["output-truncated"]
+    assert entry["usable"] is False
+
+
+def test_sidebar_rows_pixel_counts_menu_bands():
+    """像素兜底：4 条等距菜单带 → 4 行；不相等的提示语不算。"""
+    import numpy as np
+
+    from src.hybrid.core import sidebar_rows_pixel
+
+    image = np.full((400, 300, 3), 240, np.uint8)
+    image[:, :100] = 40  # 深色侧栏
+    for y in (120, 170, 220, 270):  # 4 条等距"菜单"
+        image[y : y + 20, 20:80] = 220
+    macro = {"sidebar": {"width": 100}, "topbar": {"height": 60}}
+    assert sidebar_rows_pixel(image, (300, 400), macro) == 4
+
+    # 没有侧栏时返回 0
+    assert sidebar_rows_pixel(image, (300, 400), {"sidebar": {"width": 0}}) == 0
+
+
+def test_structure_gate_flags_bottom_clipped_rows():
+    structure = {
+        "absolute_ratio": 0.0,
+        "widgets": {"table": 1},
+        "content_width": 1000,
+        "content_height": 800,  # scrollHeight 看不出被 overflow:hidden 吞掉的行
+        "bottom_clipped": 3,
+        "bottom_clipped_samples": [{"kind": "tr", "text": "5", "bottom": 860}],
+        "label_overlaps": [],
+    }
+    gate = structure_gate(structure, 0.95, {"width": 1000, "height": 800})
+    assert gate["ok"] is False
+    assert "canvas-overflow" in gate["reasons"]
+    assert gate["canvas_overflow"]["bottom_clipped"] == 3
+
+
+def test_hybrid_presets_fast_and_quality():
+    from src.hybrid.cli import PRESETS, resolve_options
+
+    fast = resolve_options("fast")
+    assert fast["disable_thinking"] is True
+    assert fast["max_tokens"] == 10000
+    assert fast["attempts"] == 3
+
+    quality = resolve_options("quality")
+    assert quality["disable_thinking"] is False
+    assert quality["reasoning_effort"] == "low"
+    assert quality["max_tokens"] == 32768
+    assert quality["attempts"] == 2
+
+    # 显式参数覆盖预设
+    override = resolve_options("fast", max_tokens=4096, attempts=1)
+    assert override["max_tokens"] == 4096 and override["attempts"] == 1
+    # 没给预设、也没给参数时保持历史默认（不关思考、2 次）
+    assert resolve_options("")["attempts"] == 2
+    assert PRESETS["fast"]["label"]
+
+
+def test_main_parser_accepts_hybrid_route_and_flags():
+    from src.main import _build_parser
+
+    args = _build_parser().parse_args(
+        [
+            "--image", "samples/base/marketplace.png",
+            "--route", "hybrid",
+            "--tool", "figma",
+            "--hybrid-preset", "fast",
+            "--generate-twice",
+        ]
+    )
+    assert args.route == "hybrid"
+    assert args.hybrid_preset == "fast"
+    assert args.generate_twice is True
 
 
 def test_reasoning_effort_accepts_none_and_max():

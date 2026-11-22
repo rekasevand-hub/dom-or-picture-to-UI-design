@@ -1,4 +1,4 @@
-"""One public name for the screenshot route: ``omni-cv``.
+"""Screenshot routes: ``omni-cv`` (sealed CV pixel chain) and ``hybrid`` (VLM).
 
 `physical` was the stage-three spelling and stays as a hidden alias so frozen
 regression commands keep running — but it must announce itself and never show up
@@ -25,7 +25,7 @@ from src import main as cli  # noqa: E402
 
 def test_the_canonical_name_is_the_only_public_route() -> None:
     assert router.ROUTE_OMNI_CV == "omni-cv"
-    assert router.PUBLIC_ROUTES == ("auto", "dom", "omni-cv")
+    assert router.PUBLIC_ROUTES == ("auto", "dom", "omni-cv", "hybrid")
 
 
 def test_the_alias_maps_and_says_so(capsys: pytest.CaptureFixture[str]) -> None:
@@ -46,7 +46,7 @@ def test_the_alias_stays_out_of_help() -> None:
     text = cli._build_parser().format_help()
     assert "omni-cv" in text
     # 历史名仍可解析，但不该出现在任何公开的帮助文本里（连弃用说明都不占位）。
-    assert "{auto,dom,omni-cv}" in text
+    assert "{auto,dom,omni-cv,hybrid}" in text
     assert "physical" not in text
     assert "grounding" not in text
 
