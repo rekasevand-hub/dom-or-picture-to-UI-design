@@ -217,9 +217,17 @@ def loop_rounds_from_args(args) -> int | None:
     且不写 `--loop-rounds` 时得到 `0`，而 `resolve_options` 把 0 当"显式覆盖"，
     `--hybrid-preset refine` 自带的 4 轮会被静默吃掉（冷启动盲测实测：只有 R1、
     `loop_trace` 为空）。显式 `--loop-rounds 0` 仍然表示"关掉闭环"。
+
+    `--hybrid-reuse` 且没写轮数时返回 `0`：复用就是"只补发射"，不该顺带把
+    `refine` 的 4 轮再跑一遍；要续跑请显式 `--loop-rounds N`。
     """
     value = getattr(args, "loop_rounds", None)
     if value is None:
+        # `--hybrid-reuse` 是"纯复用重发"：不写明轮数就**不跑闭环**。
+        # 否则 `--hybrid-preset refine` 自带的 4 轮会跟着复用一起重烧一遍 LLM
+        # （v1.7 实测：补发 Axure 多花了 8 分钟）。要接着跑就显式给 `--loop-rounds N`。
+        if getattr(args, "hybrid_reuse", False):
+            return 0
         return None
     return max(0, int(value))
 

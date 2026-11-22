@@ -428,6 +428,56 @@ def _cluster_boxes(boxes: list[list[int]], pad: int = PLACEHOLDER_CLUSTER_PAD) -
     return clusters
 
 
+#: 媒体贴错（重贴/叠字/漂移/出界）的 ROI 优先级：仅次于 asset-reuse(1000)。
+MEDIA_ROI_SCORE = 980
+
+
+def media_rois(issues: list[dict], canvas: tuple[int, int]) -> list[dict]:
+    """把 `media-*` 异常变成 1:1 焦点块（同一 src 的多次出现并成一块）。"""
+    width, height = int(canvas[0]), int(canvas[1])
+    grouped: dict[str, list[dict]] = {}
+    for item in issues or []:
+        if not isinstance(item, dict):
+            continue
+        box = item.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        key = "%s|%s" % (item.get("kind"), item.get("src"))
+        grouped.setdefault(key, []).append(item)
+
+    rows: list[dict] = []
+    for key, items in grouped.items():
+        boxes = [[int(v) for v in item["box"]] for item in items]
+        union = [
+            min(b[0] for b in boxes),
+            min(b[1] for b in boxes),
+            max(b[0] + b[2] for b in boxes) - min(b[0] for b in boxes),
+            max(b[1] + b[3] for b in boxes) - min(b[1] for b in boxes),
+        ]
+        pad = 10
+        box = [
+            max(0, union[0] - pad),
+            max(0, union[1] - pad),
+            min(width, union[0] + union[2] + pad) - max(0, union[0] - pad),
+            min(height, union[1] + union[3] + pad) - max(0, union[1] - pad),
+        ]
+        if box[2] <= 8 or box[3] <= 8:
+            continue
+        first = items[0]
+        rows.append(
+            {
+                "reason": str(first.get("kind") or "media-issue").replace("media-", "media-"),
+                "box": box,
+                "score": MEDIA_ROI_SCORE,
+                "src": first.get("src"),
+                "target": first.get("target"),
+                "count": len(items),
+            }
+        )
+    rows.sort(key=lambda item: -int(item.get("count") or 0))
+    return rows
+
+
 def placeholder_rois(items: list[dict], canvas: tuple[int, int]) -> list[dict]:
     """确认后的假图标 → 高优先级故障区（950，仅次于 asset-reuse 的 1000）。"""
     boxes: list[list[int]] = []
@@ -732,7 +782,9 @@ def build_focus_pack(
     fixed_all = [
         {**item, "score": float(item.get("score") or 0)}
         for item in (
-            gate_rois(gate, canvas) + placeholder_rois(placeholder["items"], canvas)
+            gate_rois(gate, canvas)
+            + placeholder_rois(placeholder["items"], canvas)
+            + media_rois((gate.get("media_issues") or {}).get("items") or [], canvas)
         )
     ]
     # 按分数定序：asset-reuse(1000) → placeholder-icon(950) → label-overlap(900) → ...
@@ -828,6 +880,7 @@ def build_focus_pack(
         "rois": rois,
         "cooled": cooled,
         "placeholder": placeholder,
+        "media": gate.get("media_issues") or {"count": 0, "kinds": {}, "items": []},
         "overview": str(overview) if overview else None,
         "seconds": round(time.time() - started, 2),
     }
@@ -1096,6 +1149,8 @@ _LOOP_RULES = """\
   贴合的 inline `<svg>`。但**真正的复选框一个都不许动**——邮件列表勾选列在原图里
   本来就是空框，把空框换成 svg 对勾会让"已读/未读"语义整个反掉。
 - 同一个 `assets/…` 图片路径全页只许用一次。
+- `media_issues` 里的每一张 `media_*.png` 都要回到"原图目标框"的位置与尺寸，
+  **每张全页只许出现一次**，也不许压住任何文字；宁可缩小几个像素，也不要贴第二份。
 - `kind:"media"` 的素材（图表曲线 / 二维码 / 手机样机 / 照片）是**只能 1:1 嵌原图**的切片：
   已经在 `<img src="assets/media_…">` 里就不要再动它，**严禁**把它换成手绘 SVG/色块；
   反过来，图表的卡片边框、标题、坐标轴文字必须留在 HTML 里，不要为了"更像"把整块换成图。
@@ -1208,6 +1263,23 @@ def build_loop_messages(
                 int(placeholder.get("ignored") or 0),
             )
         )
+
+    # 媒体贴错：给出"原图目标框 vs 当前错位框"，让模型按坐标归位、每张只贴一次
+    media = focus.get("media") or {}
+    md_items = [item for item in (media.get("items") or []) if isinstance(item, dict)]
+    if md_items:
+        gate_lines.append("media_issues=%d" % int(media.get("count") or len(md_items)))
+        for item in md_items[:4]:
+            target = item.get("target")
+            gate_lines.append(
+                "  %s %s：当前 %s%s"
+                % (
+                    item.get("kind"),
+                    item.get("src"),
+                    item.get("box"),
+                    ("，原图目标 %s" % target) if target else "",
+                )
+            )
 
     history_lines: list[str] = []
     for item in history[-2:]:
@@ -1515,6 +1587,7 @@ def decide(
     roi_gains: dict | None = None,
     text_info: dict | None = None,
     placeholder_info: dict | None = None,
+    media_info: dict | None = None,
     structure_info: dict | None = None,
 ) -> dict:
     """单调准入判定。返回 `{accept, reason, detail, deltas}`。
@@ -1727,6 +1800,20 @@ def decide(
                 "deltas": deltas,
             }
 
+    # 2b-3) `media-*` 几何异常"单调减少"：与 asset-reuse/假图标同构。
+    #        重贴/叠字/漂移只要在减少就是真实进展；文案护栏排在它前面，先拦后放。
+    if media_info:
+        md_before = max(0, int(media_info.get("before") or 0))
+        md_after = max(0, int(media_info.get("after") or 0))
+        if md_before > md_after and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+            return {
+                "accept": True,
+                "reason": "accept",
+                "detail": "媒体贴错 %d→%d（within30 %+.2f）"
+                % (md_before, md_after, deltas["within30"]),
+                "deltas": deltas,
+            }
+
     # 2c) 局部 ROI 收益：大画布微修的专用通道
     #     「全局涨 0.05」对一枚 24px 图标是天文数字（占画布 0.02%），按全局判永远是
     #     空转回滚。这里改成看被展示的那几块：只要有一块明显变好、全局不倒退，就算数。
@@ -1887,6 +1974,7 @@ def run_loop(
 
         # 假图标基线：焦点包里的确认数就是"当前最佳稿"的数目（同一张渲染图复核出来的）
         ph_before = int((focus.get("placeholder") or {}).get("confirmed") or 0)
+        md_before = int((focus.get("media") or {}).get("count") or 0)
         messages = build_loop_messages(
             round_index=index, pack=pack, focus=focus, best=best, history=history
         )
@@ -2041,6 +2129,10 @@ def run_loop(
             roi_gains=roi_gains,
             text_info=text_info,
             placeholder_info={"before": ph_before, "after": ph_after},
+            media_info={
+                "before": md_before,
+                "after": int(((candidate.get("gate") or {}).get("media_issues") or {}).get("count") or 0),
+            },
             structure_info=structure_info,
         )
 

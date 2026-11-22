@@ -72,6 +72,8 @@ SOFT_REASONS = {"canvas-overflow", "nav-missing"}
 #: `within15` 落后同批最佳多少分算"整页失真"（只罚分，不否决）。
 W15_COLLAPSE_DROP = 15.0
 W15_COLLAPSE_PENALTY = 3.0
+#: 每处 `media-*` 几何问题的扣分（重贴/压字/漂移/出界）。
+MEDIA_ISSUE_PENALTY = 1.5
 SOFT_REASON_PENALTY = 0.75
 # 关思考档的两个止损阀：默认输出上限收口到 14000，正文超过 36000 字符直接掐流。
 # 依据：`none` 档实测出现过 58,749 字符的失控生成，白烧 229s 还被 max_tokens 截断。
@@ -443,6 +445,10 @@ def _extract_media_assets(
         text_ratio = _text_cover_ratio(box, text_boxes or [])
         if text_ratio > MEDIA_TEXT_MAX_RATIO:
             continue
+        # 大字号常规文本为主的块（吸底文字横幅、大标题卡片）不切：这些字必须由
+        # HTML 原生画。判据只看"框内最大的那段 OCR 文本有多高"，与文案无关。
+        if text_ratio >= 0.06 and _max_text_height(box, text_boxes or []) >= max(26, int(bh * 0.06)):
+            continue
         if _looks_like_rule_grid(crop_edges) and text_ratio > 0.10:
             continue  # 表格：横线为主 + 有文字 → 保持可编辑
         candidates.append(box)
@@ -475,6 +481,25 @@ def _extract_media_assets(
             }
         )
     return records, picked
+
+
+def _max_text_height(box: list[int], text_boxes: list[list[int]]) -> int:
+    """框内（重叠 ≥50%）最大那段 OCR 文本框的高度。"""
+    tallest = 0
+    for other in text_boxes:
+        try:
+            ox, oy, ow, oh = (int(v) for v in other)
+        except (TypeError, ValueError):
+            continue
+        left, top = max(box[0], ox), max(box[1], oy)
+        right = min(box[0] + box[2], ox + ow)
+        bottom = min(box[1] + box[3], oy + oh)
+        if right <= left or bottom <= top:
+            continue
+        if (right - left) * (bottom - top) < 0.5 * max(1, ow * oh):
+            continue
+        tallest = max(tallest, int(oh))
+    return tallest
 
 
 def _text_cover_ratio(box: list[int], text_boxes: list[list[int]]) -> float:
@@ -1772,6 +1797,11 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
             "block_hints": sorted(block_hints),
             "asset_count": len(assets),
             "media_asset_count": len(media_assets),
+            # 真值框：闭环/门禁拿它核对"贴到哪、多大"
+            "media_assets": [
+                {"path": record["path"], "box": [int(v) for v in box]}
+                for record, box in zip(media_assets, media_boxes)
+            ],
             "brand_logo": bool(logo_record),
             "sidebar_rows_pixel": int(pixel_sidebar_rows),
             # 这句是给验收的人看的：v2 的提示词里没有逐条像素坐标。
@@ -3032,8 +3062,39 @@ STRUCTURE_JS = """(cfg) => {
     sidebar_text_count: sidebarTexts,
     bottom_clipped: bottomClipped,
     bottom_clipped_samples: bottomSamples,
+  // `assets/media_*` 的实际落位：闭环/门禁拿它与真值框逐张核对（重贴/重叠/漂移/出界）
+  const mediaImages = [];
+  for (const el of document.querySelectorAll('img[src*="assets/media_"]')) {
+    if (pHidden(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const raw = el.getAttribute('src') || '';
+    const at = raw.indexOf('assets/');
+    const key = at >= 0 ? raw.slice(at, at + raw.indexOf('.png', at) + 4 - at) : raw;
+    mediaImages.push({
+      src: key,
+      box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+    });
+  }
+  // 可见文本块（给 media-overlap 判"压住正文"用）
+  const mediaTexts = [];
+  for (const el of document.querySelectorAll('body *')) {
+    if (pHidden(el)) continue;
+    const own = Array.from(el.childNodes).filter((n) => n.nodeType === 3 && (n.textContent || '').trim());
+    if (!own.length) continue;
+    if (Array.from(el.children).some((c) => (c.textContent || '').trim())) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 6) continue;
+    const txt = own.map((n) => n.textContent).join('').replace(/\\s+/g, ' ').trim();
+    if (!txt) continue;
+    mediaTexts.push({t: txt.slice(0, 24), box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]});
+    if (mediaTexts.length >= 400) break;
+  }
+
     // 同一素材被贴了多次的清单（count > 1）：闭环据此切图并让模型换成 inline svg
     asset_reuse: assetReuse.slice(0, 8),
+    media_images: mediaImages.slice(0, 40),
+    media_texts: mediaTexts.slice(0, 400),
     // 假图标候选（空壳小方框 / 纯色占位块 / 占位字形）：闭环拿原图逐块复核后再动手
     placeholder_icons: {count: placeholderItems.length, items: placeholderItems.slice(0, 60)},
     // 文本截断总量（px）：闭环用它守"文字不许被挤掉"
@@ -3289,11 +3350,128 @@ def nav_expectations(pack: dict, texts: list[dict]) -> dict:
     }
 
 
+#: `media_*` 的几何判据（全部按"框重叠比例 / 中心偏移 / 缩放比"定义，与页面无关）
+MEDIA_REUSE_MAX = 1
+MEDIA_OVERLAP_PAIR = 0.15      # 两张 media 互叠：占较小框面积
+MEDIA_OVERLAP_TEXT = 0.20      # media 压文字：占 media 面积
+MEDIA_DRIFT_CENTRE = 120       # 中心偏移 px
+MEDIA_SCALE_MIN = 0.55
+MEDIA_SCALE_MAX = 1.8
+
+
+def _box_overlap_area(a: list[int], b: list[int]) -> float:
+    left, top = max(a[0], b[0]), max(a[1], b[1])
+    right = min(a[0] + a[2], b[0] + b[2])
+    bottom = min(a[1] + a[3], b[1] + b[3])
+    if right <= left or bottom <= top:
+        return 0.0
+    return float(right - left) * float(bottom - top)
+
+
+def media_placement_issues(
+    structure: dict,
+    canvas: dict | None,
+    media_targets: list[dict] | None,
+) -> dict:
+    """`assets/media_*` 的落位体检：重贴 / 互叠 / 压字 / 漂移 / 出界。
+
+    全部拿"渲染框 vs 原图真值框"做确定性比较，不看页面语义：
+    - `media-reuse`：同一张 `media_*.png` 可见 DOM 里出现 >1 次；
+    - `media-overlap`：两张 media 互叠 >15%（较小框），或压住可见文本 >20%（media 面积）；
+    - `media-drift`：中心偏移 >120px，或宽/高缩放比跑出 [0.55, 1.8]；
+    - `media-overflow`：框越出画布。
+    """
+    images = [item for item in (structure.get("media_images") or []) if isinstance(item, dict)]
+    texts = [item for item in (structure.get("media_texts") or []) if isinstance(item, dict)]
+    targets = {
+        str(item.get("path")): [int(v) for v in item.get("box") or []]
+        for item in (media_targets or [])
+        if isinstance(item, dict) and isinstance(item.get("box"), list)
+    }
+    width = int((canvas or {}).get("width") or 0)
+    height = int((canvas or {}).get("height") or 0)
+
+    issues: list[dict] = []
+    seen: dict[str, int] = {}
+    for item in images:
+        box = item.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        src = str(item.get("src") or "")
+        seen[src] = seen.get(src, 0) + 1
+        if width > 0 and height > 0:
+            if box[0] < -2 or box[1] < -2 or box[0] + box[2] > width + 2 or box[1] + box[3] > height + 2:
+                issues.append({"kind": "media-overflow", "src": src, "box": box[:4]})
+        target = targets.get(src)
+        if target and len(target) == 4:
+            cx, cy = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
+            tx, ty = target[0] + target[2] / 2.0, target[1] + target[3] / 2.0
+            sx = box[2] / float(max(1, target[2]))
+            sy = box[3] / float(max(1, target[3]))
+            if (
+                abs(cx - tx) > MEDIA_DRIFT_CENTRE
+                or abs(cy - ty) > MEDIA_DRIFT_CENTRE
+                or not (MEDIA_SCALE_MIN <= sx <= MEDIA_SCALE_MAX)
+                or not (MEDIA_SCALE_MIN <= sy <= MEDIA_SCALE_MAX)
+            ):
+                issues.append(
+                    {
+                        "kind": "media-drift",
+                        "src": src,
+                        "box": box[:4],
+                        "target": target[:4],
+                    }
+                )
+        for text in texts:
+            tbox = text.get("box")
+            if not (isinstance(tbox, list) and len(tbox) == 4):
+                continue
+            area = max(1.0, float(box[2] * box[3]))
+            if _box_overlap_area(box, tbox) / area > MEDIA_OVERLAP_TEXT:
+                issues.append(
+                    {
+                        "kind": "media-overlap",
+                        "src": src,
+                        "box": box[:4],
+                        "text": str(text.get("t") or "")[:16],
+                        "text_box": tbox[:4],
+                    }
+                )
+                break
+    for src, count in seen.items():
+        if count > MEDIA_REUSE_MAX:
+            issues.append({"kind": "media-reuse", "src": src, "count": count})
+    for index, first in enumerate(images):
+        a = first.get("box")
+        if not (isinstance(a, list) and len(a) == 4):
+            continue
+        for second in images[index + 1 :]:
+            b = second.get("box")
+            if not (isinstance(b, list) and len(b) == 4):
+                continue
+            smaller = max(1.0, float(min(a[2] * a[3], b[2] * b[3])))
+            if _box_overlap_area(a, b) / smaller > MEDIA_OVERLAP_PAIR:
+                issues.append(
+                    {
+                        "kind": "media-overlap",
+                        "src": str(first.get("src") or ""),
+                        "other": str(second.get("src") or ""),
+                        "box": a[:4],
+                    }
+                )
+
+    kinds: dict[str, int] = {}
+    for issue in issues:
+        kinds[issue["kind"]] = kinds.get(issue["kind"], 0) + 1
+    return {"count": len(issues), "kinds": kinds, "items": issues[:12]}
+
+
 def structure_gate(
     structure: dict,
     coverage: float,
     canvas: dict | None = None,
     nav_expected: list[str] | None = None,
+    media_targets: list[dict] | None = None,
 ) -> dict:
     """结构门禁：覆盖率 + 绝对定位 + 导航完整性 + 文本/控件碰撞。
 
@@ -3458,6 +3636,10 @@ def structure_gate(
             }
         )
 
+    media = media_placement_issues(structure, canvas, media_targets)
+    if media["count"] and "media-placement" not in warnings:
+        warnings.append("media-placement")
+
     hard_reasons = [reason for reason in reasons if reason in HARD_REASONS]
     soft_reasons = [reason for reason in reasons if reason in SOFT_REASONS]
     return {
@@ -3466,6 +3648,7 @@ def structure_gate(
         "hard_reasons": hard_reasons,
         "soft_reasons": soft_reasons,
         "warnings": warnings,
+        "media_issues": media,
         "absolute_ratio": round(ratio, 3),
         "absolute_elements": int(structure.get("absolute_elements") or 0),
         "visible_elements": int(structure.get("visible_elements") or 0),
@@ -3612,6 +3795,7 @@ def _generate_and_score(messages, out_dir: Path, index: int, width: int, height:
         coverage,
         canvas={"width": width, "height": height},
         nav_expected=nav_expectations(pack, _ocr_texts_for(out_dir)),
+        media_targets=(pack.get("meta") or {}).get("media_assets") or [],
     )
     return {
         "round": index,
@@ -3763,7 +3947,9 @@ def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
         score = 0.6 * w30 + 0.4 * within15(entry)
         if best15 - within15(entry) > W15_COLLAPSE_DROP:
             score -= W15_COLLAPSE_PENALTY
-        return score
+        # 媒体贴错（重贴/叠字/漂移）是"看得见的假"，一票扣分但不否决
+        issues = int(((entry.get("gate") or {}).get("media_issues") or {}).get("count") or 0)
+        return score - MEDIA_ISSUE_PENALTY * issues
 
     winner = max(
         pool,
