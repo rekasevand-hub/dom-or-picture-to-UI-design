@@ -190,3 +190,32 @@
 | `output/_prod_ds_fast_marketplace` / `_prod_ds_fast_fluxweaver` | 全量产物（pack / 3 次 attempt / figma / ax1,ax2 / `hybrid_report.json`） |
 | `output/_prod_fast_marketplace` / `_prod_fast_fluxweaver` | 默认模型（qwen）对照产物 |
 | `output/_prod_q_fluxweaver` | quality 档对照 |
+
+---
+
+## 8. 验收中发现并修掉的一个缺陷：导出会误删上一页画板
+
+**现象**：先发 marketplace、再发 FluxWeaver，Figma 里 marketplace 的画板消失。
+
+**根因**（不是 hybrid，也不在 `--route dom`）：
+`scripts/figma_replay.py` 在画之前会按**名字前缀**清旧画板（"一次只留一块，避免叠图"）：
+
+```python
+adapter._send("remove_nodes_by_name", {"name": args.screen_name, "prefix": True})
+# 插件侧：figma.currentPage.children.filter(n => n.name.indexOf(name) === 0).forEach(n => n.remove())
+```
+
+hybrid 的 `export_figma()` 没传 `--screen-name`，两页都用了默认前缀 `Screen`，
+于是导出 FluxWeaver 时把 marketplace 那块 `Screen 2544×1336 …` 一起清了。
+
+**修复**：`_screen_name(image_path) -> "Hybrid <图名>"`，`export_figma(..., screen_name=...)`
+只对这一页的前缀做清理。稳定命名（不带时间戳）：同页重跑替换自己，不同页共存。
+
+**验证**（当前 Figma 页面实际节点）：
+
+```
+433:2993 | FRAME | Hybrid marketplace | 2544 x 1336
+434:3454 | FRAME | Hybrid fluxweaver | 1920 x 826
+```
+
+两页同时存在；遗留的 `433:2532/2855/3131` 三块 `Screen …` 是修复前的旧板，可手工删掉。

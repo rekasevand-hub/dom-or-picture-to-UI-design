@@ -941,6 +941,20 @@ def test_main_parser_accepts_hybrid_route_and_flags():
     assert args.generate_twice is True
 
 
+def test_screen_name_is_per_page_and_stable():
+    """画板名前缀必须按页区分：否则 replay 的"按前缀清旧画板"会误删别的页面。"""
+    from pathlib import Path
+
+    from src.hybrid.core import _screen_name
+
+    assert _screen_name(Path("samples/base/marketplace.png")) == "Hybrid marketplace"
+    assert _screen_name(Path("samples/base/fluxweaver.png")) == "Hybrid fluxweaver"
+    # 稳定（不带时间戳）：同一页重跑替换自己那块，不同页互不影响
+    assert _screen_name(Path("a/b/marketplace.png")) == _screen_name(
+        Path("c/d/marketplace.png")
+    )
+
+
 def test_reasoning_effort_accepts_none_and_max():
     from hybrid_html_prototype import _parser
 

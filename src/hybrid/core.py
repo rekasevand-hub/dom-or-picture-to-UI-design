@@ -2906,8 +2906,22 @@ def emit_dom(
     }
 
 
-def export_figma(run_dir: Path, *, timeout: int = 300) -> dict:
-    """把已发射的设计稿导出成 PNG 并同口径打分（复用 figma_replay.py）。"""
+def _screen_name(image_path: Path) -> str:
+    """每页一个稳定的画板名前缀：`Hybrid marketplace`。
+
+    稳定（不是时间戳）是刻意的：同一页重跑会替换自己那块画板，不同页互不影响。
+    """
+    stem = Path(image_path).stem or "page"
+    return f"Hybrid {stem}"
+
+
+def export_figma(run_dir: Path, *, timeout: int = 300, screen_name: str = "") -> dict:
+    """把已发射的设计稿导出成 PNG 并同口径打分（复用 `figma_replay.py`）。
+
+    `screen_name` 必须**按页给**：replay 画之前会按名字前缀清旧画板（一次只留一块，
+    避免叠图），默认名是 `Screen`。两页都用默认名时，导出 FluxWeaver 会把
+    marketplace 的画板一起删掉。这里用 `Hybrid <图名>` 作前缀，各页互不干扰。
+    """
     cmd = [
         sys.executable,
         str(PROJECT_ROOT / "scripts" / "figma_replay.py"),
@@ -2922,6 +2936,8 @@ def export_figma(run_dir: Path, *, timeout: int = 300) -> dict:
         "--no-font-report",
         "--no-roundtrip",
     ]
+    if screen_name:
+        cmd.extend(["--screen-name", screen_name])
     started = time.time()
     result = _run(cmd, cwd=PROJECT_ROOT, timeout=timeout + 300)
     export_png = run_dir / "figma_render.png"
@@ -3077,8 +3093,9 @@ def _emit_phase(
         result["emit"]["dom_figma"] = emit_dom(
             final_html, run_dir, tool="figma", viewport=viewport
         )
-        export = export_figma(run_dir)
+        export = export_figma(run_dir, screen_name=_screen_name(image_path))
         result["emit"]["figma_export"] = export
+        result["emit"]["figma_screen_name"] = _screen_name(image_path)
         # 胜出稿的渲染图必须从记录里取：Round 1 有重试时文件名是 r1a1/r1a2，
         # 按 "round{n}_browser.png" 拼路径会取不到（resume 时踩过一次）。
         accepted = [e for e in composition.get("rounds") or [] if e.get("accepted")]
