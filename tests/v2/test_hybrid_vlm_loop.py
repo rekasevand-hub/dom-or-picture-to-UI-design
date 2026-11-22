@@ -465,11 +465,11 @@ def test_structure_gate_flags_asset_reuse_as_soft_warning() -> None:
 # ── 6. CLI 接线 ────────────────────────────────────────────────────────────
 
 
-def test_refine_preset_turns_on_three_loop_rounds() -> None:
+def test_refine_preset_turns_on_four_loop_rounds() -> None:
     from src.hybrid.cli import resolve_options
 
     options = resolve_options("refine")
-    assert options["loop_rounds"] == 3
+    assert options["loop_rounds"] == 4
     assert options["attempts"] == 3  # R1 仍用 fast 的便宜档
     assert options["disable_thinking"] is True
     # 显式 0 能关掉预设带来的闭环
@@ -561,3 +561,145 @@ def test_parse_patches_tolerates_trailing_commas() -> None:
     ops, error = loop.parse_patches('{"patches": [{"op": "append_css", "css": ".a{color:red}"},]}')
     assert error == ""
     assert ops[0]["op"] == "append_css"
+
+
+# ── 7. v2：思考开关 / 局部 ROI 准入 / 失败 ROI 降权 / 背景图复用 ────────────
+
+
+def test_thinking_enabled_restores_the_global_switch() -> None:
+    """闭环不能被 R1 的 fast 档连坐：临时关掉 disable_thinking，用完必须还原。"""
+    previous = core.LLM_OPTIONS.get("disable_thinking")
+    core.LLM_OPTIONS["disable_thinking"] = True
+    try:
+        with loop.thinking_enabled(True):
+            assert core.LLM_OPTIONS["disable_thinking"] is False
+        assert core.LLM_OPTIONS["disable_thinking"] is True
+        # effort=none 时不碰开关
+        with loop.thinking_enabled(False):
+            assert core.LLM_OPTIONS["disable_thinking"] is True
+    finally:
+        core.LLM_OPTIONS["disable_thinking"] = previous
+
+
+def test_measure_roi_gains_detects_local_improvement(tmp_path: Path) -> None:
+    ref = _write(tmp_path / "ref.png", _with_block())
+    before = _write(tmp_path / "before.png", _blank())  # 黑块完全缺失
+    after = _write(
+        tmp_path / "after.png", _with_block(box=(100, 120, 60, 40), colour=(20, 20, 20))
+    )  # 补回来一大半
+    box = [100, 120, 60, 40]
+    rois = [
+        {
+            "index": 1,
+            "box": box,
+            "reason": "pixel-diff",
+            # 生产里这个值是打补丁前那张渲染图上量的，这里按真实口径取
+            "mean_diff": loop._roi_mean_diff(ref, before, box),
+        }
+    ]
+    gains = loop.measure_roi_gains(ref, after, rois)
+    assert gains["improved"] == 1
+    assert gains["best_gain"] >= loop.ROI_ACCEPT_DIFF_GAIN
+
+    # 拿 before 当"新渲染"时不应该有任何改善
+    flat = loop.measure_roi_gains(ref, before, rois)
+    assert flat["improved"] == 0
+    assert flat["best_gain"] <= 0
+
+
+def test_decide_accepts_pure_local_gain_on_a_huge_canvas() -> None:
+    """大画布微修：全局 +0.00，但 ROI 里明确变好 → 采纳。"""
+    best = _entry(85.03, 78.74)
+    cand = _entry(85.03, 78.74)  # 全局一模一样
+    gains = {
+        "rois": [{"index": 1, "reason": "pixel-diff", "before": 40.0, "after": 33.0, "gain": 7.0}],
+        "improved": 1,
+        "best_gain": 7.0,
+    }
+    decision = loop.decide(best, cand, roi_gains=gains)
+    assert decision["accept"] is True
+    assert "局部 ROI 改善" in decision["detail"]
+
+
+def test_decide_local_gain_still_respects_global_floor() -> None:
+    best = _entry(85.03, 78.74)
+    cand = _entry(84.5, 78.2)  # 全局倒退 0.53 > 0.05 底线
+    gains = {"improved": 2, "best_gain": 9.0, "rois": []}
+    assert loop.decide(best, cand, roi_gains=gains)["accept"] is False
+
+
+def test_decide_local_gain_still_obeys_hard_gates() -> None:
+    best = _entry(85.03, 78.74)
+    cand = _entry(85.03, 78.74, ok=False, reasons=["absolute-ratio"], absolute_ratio=0.4)
+    gains = {"improved": 3, "best_gain": 12.0, "rois": []}
+    assert loop.decide(best, cand, roi_gains=gains)["accept"] is False
+
+
+def test_build_focus_pack_lets_failed_gate_roi_step_aside(tmp_path: Path) -> None:
+    """canvв-overflow 连续撞墙 → 下一轮让位给像素热点区。"""
+    ref = _write(tmp_path / "ref.png", _with_block())
+    cur = _write(tmp_path / "cur.png", _blank())
+    gate = {
+        "canvas_overflow": {"bottom_clipped": 4},
+        "asset_reuse": [
+            {"src": "assets/crop_1.png", "count": 9, "boxes": [[10, 10, 24, 24]]}
+        ],
+    }
+    normal = loop.build_focus_pack(ref, cur, (320, 240), gate, tmp_path, round_index=1)
+    cooled = loop.build_focus_pack(
+        ref, cur, (320, 240), gate, tmp_path, round_index=2, deprioritise={"canvas-overflow"}
+    )
+    assert any("canvas-overflow" in (r["reason"] or "") for r in normal["rois"])
+    assert not any("canvas-overflow" in (r["reason"] or "") for r in cooled["rois"])
+    # 被让位的区域要留痕，提示词里会用到
+    assert any("canvas-overflow" in (c["reason"] or "") for c in cooled["cooled"])
+    # 让位之后仍然要有 ROI（asset-reuse 还在）
+    assert cooled["count"] >= 1
+
+
+def test_build_focus_pack_falls_back_when_everything_is_cooled(tmp_path: Path) -> None:
+    ref = _write(tmp_path / "ref.png", _with_block())
+    cur = _write(tmp_path / "cur.png", _with_block())  # 像素完全一致
+    gate = {"canvas_overflow": {"bottom_clipped": 4}}
+    focus = loop.build_focus_pack(
+        ref, cur, (320, 240), gate, tmp_path, round_index=1, deprioritise={"canvas-overflow"}
+    )
+    # 全被让位时必须回退，不能空手去问模型
+    assert focus["count"] >= 1
+    assert focus["rois"][0]["reason"].startswith("canvas-overflow")
+
+
+def test_structure_js_counts_background_image_reuse(tmp_path: Path) -> None:
+    pytest.importorskip("playwright")
+    from playwright.sync_api import sync_playwright
+
+    from src.hybrid.core import STRUCTURE_JS
+
+    html = """<!doctype html><body style="margin:0">
+      <div style="width:24px;height:24px;background-image:url('assets/bg_1.png')"></div>
+      <div style="width:24px;height:24px;background-image:url('assets/bg_1.png')"></div>
+      <img src="assets/bg_1.png" style="width:24px;height:24px">
+      <div style="width:24px;height:24px;background-image:url('assets/bg_2.png')"></div>
+    </body>"""
+    path = tmp_path / "bg.html"
+    path.write_text(html, encoding="utf-8")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 400, "height": 200})
+            page.goto(path.resolve().as_uri(), wait_until="domcontentloaded")
+            structure = page.evaluate(STRUCTURE_JS, {"canvas_height": 200})
+        finally:
+            browser.close()
+
+    reuse = {row["src"]: row for row in structure["asset_reuse"]}
+    # 2 个背景图 + 1 个 img = 同一素材 3 次
+    assert reuse["assets/bg_1.png"]["count"] == 3
+    assert "assets/bg_2.png" not in reuse
+
+
+def test_decide_accepts_gain_exactly_at_the_threshold() -> None:
+    """+0.05 就是净提升的边界，不能被 `>` 判成噪声（ERP 实测踩过）。"""
+    best = _entry(90.17, 87.87)
+    cand = _entry(90.22, 87.92)
+    assert loop.decide(best, cand)["accept"] is True

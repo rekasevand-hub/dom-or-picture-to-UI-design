@@ -2473,6 +2473,32 @@ STRUCTURE_JS = """(cfg) => {
     }
     assetMap.set(src, row);
   }
+  // 背景图里的素材复用：`background-image:url(assets/x.png)` 同样会被一排贴满，
+  // 但它不是 `<img>`，上面那圈扫描看不见。url 里切出 `assets/…` 做同口径 key。
+  for (const el of document.querySelectorAll('body *')) {
+    const bg = window.getComputedStyle(el).backgroundImage || '';
+    if (bg.indexOf('assets/') < 0) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    const counted = new Set();
+    const re = /url\\((['"]?)([^'")]+)\\1\\)/g;
+    let match;
+    while ((match = re.exec(bg)) !== null) {
+      const raw = match[2] || '';
+      const at = raw.indexOf('assets/');
+      if (at < 0) continue;
+      const src = raw.slice(at);
+      if (counted.has(src)) continue;
+      counted.add(src);
+      const row = assetMap.get(src) || {src: src, count: 0, boxes: []};
+      row.count += 1;
+      if (row.boxes.length < 24) {
+        row.boxes.push([Math.round(rect.x), Math.round(rect.y),
+                        Math.round(rect.width), Math.round(rect.height)]);
+      }
+      assetMap.set(src, row);
+    }
+  }
   const assetReuse = Array.from(assetMap.values()).filter((row) => row.count > 1);
   assetReuse.sort((a, b) => b.count - a.count);
 

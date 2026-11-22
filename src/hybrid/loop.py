@@ -25,6 +25,7 @@ v1.2 的 Round 2 是"整篇重写"，三轮实测稳定负收益（93.80 / 86.34
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import re
@@ -34,8 +35,9 @@ from typing import Any
 
 from . import core
 
-#: 每轮最多 6 条手术指令（再多就不是"手术"了）。
-LOOP_MAX_PATCHES = 6
+#: 每轮最多 12 条手术指令。v1 用的是 6：18 次重复贴图要 3 轮才清完，把"修红块 /
+#: 叠字 / 空方框"的轮次全占了。放到 12 之后同样的活 2 轮做完。
+LOOP_MAX_PATCHES = 12
 #: 焦点包最多 4 块 ROI；门禁故障区优先，像素热点补位。
 ROI_TOP_K = 4
 #: 上下文外扩：太小模型看不出"这块在页面哪"，太大又会让切图糊成整页。
@@ -53,12 +55,19 @@ ROI_MIN_AREA = 240
 
 COMPOSITE_W30 = 0.6
 COMPOSITE_W15 = 0.4
-#: 综合分至少要涨这么多才算"净提升"（噪声量级 ~0.05）。
+#: 综合分至少要涨这么多才算"净提升"（噪声量级 ~0.05）。**含等号**：
+#: ERP 实测 +0.05 被 `>` 判成"无净提升"回滚，等于把真实微修按噪声掐掉。
 ACCEPT_GAIN = 0.05
 #: "消掉告警"时允许的分数回退（不能为了清一个软告警把页面改差）。
 SOFT_ACCEPT_W30_DROP = 0.3
 #: 早停阈值：这个分数以上且零告警，再改就是拿 1px 噪声赌回滚。
 EARLY_STOP_W30 = 96.5
+
+#: 「局部 ROI 收益」准入：大画布上修一枚 24px 图标，全局 within30 只动 0.00x，
+#: 按全局阈值判就是"空转回滚"——但模型明明改对了。所以补一条按 ROI 判的路子。
+#: 判据：至少一块被展示的 ROI 平均差下降 ≥2.5，且全局 within30 不倒退超过 0.05。
+ROI_ACCEPT_DIFF_GAIN = 2.5
+ROI_ACCEPT_W30_FLOOR = -0.05
 #: 连续多少轮没有有效采纳就停。
 EARLY_STOP_PATIENCE = 2
 
@@ -70,6 +79,27 @@ SEMANTIC_WIDGET_KEYS = ("button", "input", "textarea", "select", "table")
 
 
 # ── 通用小工具 ──────────────────────────────────────────────────────────────
+
+
+@contextlib.contextmanager
+def thinking_enabled(enabled: bool = True):
+    """临时把 `core.LLM_OPTIONS["disable_thinking"]` 关掉。
+
+    为什么要这么绕：`--hybrid-preset fast` 会把全局 `disable_thinking` 置 True（R1
+    用关思考省时间），而 `call_vision` 读的是这个**全局**开关——于是闭环传
+    `reasoning_effort=low` 也会被 `thinking={"type":"disabled"}` 压掉，11 次调用
+    `reasoning_chars` 全 0（v1 实测）。闭环要的是"看图推理"，必须显式恢复思考。
+    调用是串行的（一页一轮一次），临时改全局再还原是安全的。
+    """
+    if not enabled:
+        yield
+        return
+    previous = core.LLM_OPTIONS.get("disable_thinking")
+    core.LLM_OPTIONS["disable_thinking"] = False
+    try:
+        yield
+    finally:
+        core.LLM_OPTIONS["disable_thinking"] = previous
 
 
 def composite_score(metrics: dict) -> float:
@@ -419,6 +449,11 @@ def write_overview(render_path: Path, boxes: list[list[int]], out_path: Path, *,
     return out_path
 
 
+def roi_category(reason: str) -> str:
+    """把 ROI 的 reason 归一成类别（`asset-reuse x18` → `asset-reuse`）。"""
+    return str(reason or "").split()[0] if str(reason or "").strip() else "unknown"
+
+
 def build_focus_pack(
     ref_path: Path,
     render_path: Path,
@@ -427,15 +462,29 @@ def build_focus_pack(
     out_dir: Path,
     *,
     round_index: int,
+    deprioritise: set[str] | None = None,
 ) -> dict:
-    """每轮渲染完就生成一次"视觉焦点包"：ROI + 对照切图 + 定位缩略图。"""
+    """每轮渲染完就生成一次"视觉焦点包"：ROI + 对照切图 + 定位缩略图。
+
+    `deprioritise` 是**上一轮把分拉低的那几类门禁区**（如 `canvas-overflow`）。
+    它们这轮直接让位：ERP 实测连续两轮都只盯着底部溢出墙，表头错字与侧栏空方框
+    一次都没被看过——让位一轮，槽位就给到高像素差异区。
+    """
     started = time.time()
     folder = Path(out_dir) / ("loop_r%d" % round_index)
     folder.mkdir(parents=True, exist_ok=True)
 
-    fixed = [
+    cooldown = {str(v) for v in (deprioritise or set()) if str(v)}
+    fixed_all = [
         {**item, "score": float(item.get("score") or 0)}
         for item in gate_rois(gate, canvas)
+    ]
+    # 只让位**门禁类**：像素热点区不受影响（那是"看起来差"的地方，永远值得看）
+    fixed = [item for item in fixed_all if roi_category(item.get("reason")) not in cooldown]
+    cooled = [
+        {"reason": item["reason"], "box": item["box"]}
+        for item in fixed_all
+        if roi_category(item.get("reason")) in cooldown
     ]
     dynamic = diff_rois(ref_path, render_path, canvas, limit=ROI_TOP_K)
     merged: list[dict] = []
@@ -465,6 +514,7 @@ def build_focus_pack(
     rois: list[dict] = []
     for number, item in enumerate(merged, start=1):
         box = item["box"]
+        mean_diff = _roi_mean_diff(ref_path, render_path, box)
         pair = write_pair_image(
             ref_path,
             render_path,
@@ -472,7 +522,7 @@ def build_focus_pack(
             folder / ("roi_%d.png" % number),
             index=number,
             reason=str(item.get("reason") or ""),
-            mean_diff=_roi_mean_diff(ref_path, render_path, box),
+            mean_diff=mean_diff,
         )
         rois.append(
             {
@@ -480,14 +530,45 @@ def build_focus_pack(
                 "box": [int(v) for v in box],
                 "reason": str(item.get("reason") or ""),
                 "score": round(float(item.get("score") or 0), 3),
+                "mean_diff": mean_diff,
                 "pair": str(pair) if pair else None,
             }
         )
+    if not rois:
+        # 让位之后一块都不剩（整页只有门禁故障区）：宁可看冷却区，也不能不出图
+        rois_fallback = [
+            {
+                "index": number,
+                "box": [int(v) for v in item["box"]],
+                "reason": str(item.get("reason") or ""),
+                "score": round(float(item.get("score") or 0), 3),
+                "mean_diff": _roi_mean_diff(ref_path, render_path, item["box"]),
+                "pair": None,
+            }
+            for number, item in enumerate(fixed_all[:ROI_TOP_K], start=1)
+        ]
+        for roi in rois_fallback:
+            roi["pair"] = str(
+                write_pair_image(
+                    ref_path,
+                    render_path,
+                    roi["box"],
+                    folder / ("roi_%d.png" % roi["index"]),
+                    index=roi["index"],
+                    reason=roi["reason"],
+                    mean_diff=roi["mean_diff"],
+                )
+                or ""
+            )
+        rois = rois_fallback
+        cooled = []
+
     overview = write_overview(render_path, [r["box"] for r in rois], folder / "overview.png")
     return {
         "round": round_index,
         "count": len(rois),
         "rois": rois,
+        "cooled": cooled,
         "overview": str(overview) if overview else None,
         "seconds": round(time.time() - started, 2),
     }
@@ -508,6 +589,46 @@ def _roi_mean_diff(ref_path: Path, render_path: Path, box: list[int]) -> float:
     if left.size == 0 or right.size == 0:
         return 0.0
     return round(float(abs(left - right).max(axis=2).mean()), 2)
+
+
+def measure_roi_gains(
+    ref_path: Path,
+    render_path: Path,
+    rois: list[dict],
+) -> dict:
+    """量"这一轮补丁在被展示的 ROI 里到底改好了多少"。
+
+    ROI 的 `mean_diff` 是**打补丁之前**那张渲染图上量的；这里在新渲染图上重量一次，
+    差值就是局部收益。大画布上修一枚 24px 图标，全局 within30 只动 0.00x，
+    只有按 ROI 看才知道模型真的改对了。
+    """
+    items: list[dict] = []
+    best_gain = 0.0
+    improved = 0
+    for roi in rois or []:
+        box = roi.get("box")
+        if not isinstance(box, list) or len(box) != 4:
+            continue
+        before = float(roi.get("mean_diff") or 0.0)
+        after = _roi_mean_diff(ref_path, render_path, box)
+        gain = round(before - after, 2)
+        if gain >= ROI_ACCEPT_DIFF_GAIN:
+            improved += 1
+        best_gain = max(best_gain, gain)
+        items.append(
+            {
+                "index": int(roi.get("index") or 0),
+                "reason": str(roi.get("reason") or ""),
+                "before": round(before, 2),
+                "after": round(after, 2),
+                "gain": gain,
+            }
+        )
+    return {
+        "rois": items,
+        "improved": improved,
+        "best_gain": round(best_gain, 2),
+    }
 
 
 # ── 组件 2：手术式 Patch 协议 ───────────────────────────────────────────────
@@ -870,7 +991,7 @@ def widget_regression(before: dict, after: dict) -> list[str]:
     return losses
 
 
-def decide(best: dict, candidate: dict) -> dict:
+def decide(best: dict, candidate: dict, *, roi_gains: dict | None = None) -> dict:
     """单调准入判定。返回 `{accept, reason, detail, deltas}`。
 
     接受只有两条路：
@@ -983,8 +1104,25 @@ def decide(best: dict, candidate: dict) -> dict:
             "deltas": deltas,
         }
 
-    # 3) 净提升
-    if deltas["composite"] > ACCEPT_GAIN:
+    # 2c) 局部 ROI 收益：大画布微修的专用通道
+    #     「全局涨 0.05」对一枚 24px 图标是天文数字（占画布 0.02%），按全局判永远是
+    #     空转回滚。这里改成看被展示的那几块：只要有一块明显变好、全局不倒退，就算数。
+    if roi_gains and int(roi_gains.get("improved") or 0) >= 1:
+        if deltas["within30"] >= ROI_ACCEPT_W30_FLOOR:
+            return {
+                "accept": True,
+                "reason": "accept",
+                "detail": "局部 ROI 改善 %d 块（最佳 %+.2f，within30 %+.2f）"
+                % (
+                    int(roi_gains.get("improved") or 0),
+                    float(roi_gains.get("best_gain") or 0),
+                    deltas["within30"],
+                ),
+                "deltas": deltas,
+            }
+
+    # 3) 净提升（含等号：+0.05 也是净提升，别按噪声掐掉）
+    if deltas["composite"] >= ACCEPT_GAIN:
         return {
             "accept": True,
             "reason": "accept",
@@ -1099,6 +1237,8 @@ def run_loop(
     patience = 0
     stop_reason = "rounds-exhausted"
     history: list[dict] = []
+    # 上一轮把分拉低的门禁类别：下一轮让位（只让一轮，之后自动恢复）
+    cooldown: set[str] = set()
 
     for index in range(1, max(0, int(rounds)) + 1):
         round_started = time.time()
@@ -1109,6 +1249,7 @@ def run_loop(
             best.get("gate") or {},
             out_dir,
             round_index=index,
+            deprioritise=cooldown,
         )
         if not focus.get("count"):
             stop_reason = "no-roi"
@@ -1126,13 +1267,16 @@ def run_loop(
         )
         vlm_started = time.time()
         try:
-            raw, usage, call_info = core.call_vision(
-                messages,
-                cfg,
-                max_tokens=max_tokens,
-                reasoning_effort=effort,
-                stream=stream,
-            )
+            # 闭环必须真思考：R1 的 fast 档把全局 disable_thinking 置了 True，
+            # 不临时恢复的话 `reasoning_effort` 会被 thinking=disabled 压掉。
+            with thinking_enabled(str(effort or "").strip().lower() != "none"):
+                raw, usage, call_info = core.call_vision(
+                    messages,
+                    cfg,
+                    max_tokens=max_tokens,
+                    reasoning_effort=effort,
+                    stream=stream,
+                )
         except Exception as exc:  # noqa: BLE001 - 单轮失败不该让整页报废
             trace.append(
                 {
@@ -1211,7 +1355,10 @@ def run_loop(
         candidate["patch"] = entry["patch"]
         candidate["rois"] = entry["rois"]
 
-        decision = decide(best, candidate)
+        roi_gains = measure_roi_gains(
+            ref_path, Path(str(candidate["browser_png"])), focus.get("rois") or []
+        )
+        decision = decide(best, candidate, roi_gains=roi_gains)
         entry["metrics"] = candidate["metrics"]
         entry["composite"] = composite_score(candidate["metrics"])
         entry["gate"] = {
@@ -1228,7 +1375,14 @@ def run_loop(
             "before": int(best.get("inline_svg") or 0),
             "after": int(candidate.get("inline_svg") or 0),
         }
+        entry["roi_gains"] = roi_gains
         entry["decision"] = decision
+        entry["thinking"] = {
+            "chars": int(call_info.get("reasoning_chars") or 0),
+            "inline_chars": int(call_info.get("inline_think_chars") or 0),
+            "reasoning_tokens": int((usage or {}).get("reasoning_tokens") or 0),
+        }
+        entry["cooled_in"] = [item.get("reason") for item in (focus.get("cooled") or [])]
         entry["seconds"] = round(time.time() - round_started, 2)
         trace.append(entry)
 
@@ -1236,13 +1390,28 @@ def run_loop(
             accepted_rounds += 1
             patience = 0
             best = candidate
+            cooldown = set()
             history.append(
                 {"round": index, "decision": "采纳", "detail": decision["detail"]}
             )
         else:
             patience += 1
+            # 这一轮看过的门禁类别下一轮让位（像素热点不参与，否则会无 ROI 可用）
+            cooldown = {
+                roi_category(roi.get("reason"))
+                for roi in (focus.get("rois") or [])
+            } - {"pixel-diff", "unknown"}
             history.append(
-                {"round": index, "decision": "回滚", "detail": decision["detail"]}
+                {
+                    "round": index,
+                    "decision": "回滚",
+                    "detail": decision["detail"]
+                    + (
+                        "；这几类区域下轮先让位：" + ",".join(sorted(cooldown))
+                        if cooldown
+                        else ""
+                    ),
+                }
             )
 
         print(

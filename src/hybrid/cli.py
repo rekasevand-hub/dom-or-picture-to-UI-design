@@ -19,7 +19,8 @@ from typing import Any
 from . import core
 
 #: 三档预设。`attempts` 是"最多试几次"，`_pick_best` 会按门禁 → 告警 → 分数择优。
-#: `refine` = fast 的 Round 1 + 3 轮自主闭环（`loop_rounds` 由 run_once 消费）。
+#: `refine` = fast 的 Round 1 + 4 轮自主闭环（`loop_rounds` 由 run_once 消费）。
+#: 4 轮是因为单轮上限提到 12 条：18 次重复贴图 2 轮清完，剩下 2 轮留给红块/叠字/空方框。
 PRESETS: dict[str, dict[str, Any]] = {
     "fast": {
         "disable_thinking": True,
@@ -44,8 +45,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "reasoning_effort": "",
         "max_tokens": core.NO_THINKING_MAX_TOKENS,
         "attempts": 3,
-        "loop_rounds": 3,
-        "label": "R1 fast + 3 轮自主闭环",
+        "loop_rounds": 4,
+        "label": "R1 fast + 4 轮自主闭环",
     },
 }
 
@@ -309,7 +310,7 @@ def _parser() -> argparse.ArgumentParser:
         default="",
         choices=["", "fast", "quality", "refine"],
         help="三档预设：fast=关思考+10000+3次；quality=low+32768+2次；"
-        "refine=R1 fast + 3 轮自主闭环（默认按显式参数）",
+        "refine=R1 fast + 4 轮自主闭环（默认按显式参数）",
     )
     # Round 2 是"整篇重写"，三轮实测稳定负收益（93.80 / 86.34 / 76.50）且耗时翻倍，
     # 所以默认关。留着开关是为了下一轮改成"局部重画"后能直接接管。
