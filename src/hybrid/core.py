@@ -69,6 +69,9 @@ HARD_REASONS = {
     "label-overlap",
 }
 SOFT_REASONS = {"canvas-overflow", "nav-missing"}
+#: `within15` 落后同批最佳多少分算"整页失真"（只罚分，不否决）。
+W15_COLLAPSE_DROP = 15.0
+W15_COLLAPSE_PENALTY = 3.0
 SOFT_REASON_PENALTY = 0.75
 # 关思考档的两个止损阀：默认输出上限收口到 14000，正文超过 36000 字符直接掐流。
 # 依据：`none` 档实测出现过 58,749 字符的失控生成，白烧 229s 还被 max_tokens 截断。
@@ -312,6 +315,8 @@ def _extract_asset_crops(
             continue
         if patch.size and _sparse_glyph(patch, box):
             continue  # 按钮里的 `→`、单个字形的碎片，不是可复用素材
+        if _contains_readable_text(box, texts or []):
+            continue  # 纯色红底 `充值` / `议价` 这类含字按钮：贴进侧栏当图标就废了
         kept.append(box)
         if len(kept) >= 8:
             break
@@ -333,6 +338,250 @@ def _extract_asset_crops(
             }
         )
     return records
+
+
+#: 中大型富媒体区（图表/二维码/样机/艺术字 Logo）的切片口径。与小图标素材分开：
+#: 这类区域**画不出来**（曲线、二维码、照片），必须 1:1 嵌原图；但纯文本表格、
+#: 纯色卡片必须继续走原生 HTML，否则整页就退化成一张图。
+MEDIA_MIN_AREA_RATIO = 0.008
+MEDIA_MAX_AREA_RATIO = 0.35
+MEDIA_MAX_COUNT = 6
+MEDIA_EDGE_MIN = 0.025
+MEDIA_TEXT_MAX_RATIO = 0.35
+MEDIA_MIN_SIDE = 56
+
+
+def _extract_media_assets(
+    image,
+    text_boxes: list[list[int]],
+    out_dir: Path,
+    canvas: tuple[int, int],
+    *,
+    skip_boxes: list[list[int]] | None = None,
+) -> tuple[list[dict], list[list[int]]]:
+    """切出"必须嵌原图才不失真"的中大型视觉区（零 Token、纯确定性）。
+
+    为什么不用整图连通域：渐变顶栏、分隔线、阴影会把整页连成一条条横带，
+    真正要切的图表反而被并进顶栏。这里改成**网格热度图**：16px 一格的边缘
+    密度 + OCR 文字覆盖率，先判"这一格是不是复杂图形"，再在格子级别上合并成块。
+
+    判据（全部通用，不看页面）：
+    - 面积占画布 0.8%~35%，短边 ≥56px，高 ≥90px，长宽比 ≤8（顶栏/分隔线被挡掉）；
+    - 去掉 OCR 文字后仍有 ≥5% 边缘密度（曲线/网格/照片满足，纯色卡片不满足）；
+    - OCR 覆盖率 ≤28%（纯文字表格被这条挡掉）；
+    - 横向长线 ≥8 条且非横向边缘占比 <45% 的，判为表格，不切；
+    - 与已切 Logo/徽章重叠 >50% 的不重复切。
+
+    返回 `(records, boxes)`；`kind` 固定为 `media`，另带 `media_type`。
+    """
+    import cv2
+    import numpy as np
+
+    height, width = int(canvas[0]), int(canvas[1])
+    if image is None or getattr(image, "size", 0) == 0:
+        return [], []
+    h, w = image.shape[:2]
+    canvas_area = float(max(1, width * height))
+
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+    edges = cv2.Canny(gray, 60, 150)
+    cell = 16
+    cols, rows = max(1, w // cell), max(1, h // cell)
+
+    # 长横线先摘掉再做热度图：表格的分隔线、卡片的上边线都是横的，留着它们会把
+    # 图表和右边的表格连成一整块（实测：一块 840×300 的"图表"里一半是表格）。
+    # 图表自己也有网格线，但曲线/柱体/竖轴是竖的与斜的，摘掉横线后仍然有热度。
+    horizontal_rules = cv2.morphologyEx(edges, cv2.MORPH_OPEN, np.ones((1, 25), np.uint8))
+    heat_edges = cv2.subtract(edges, horizontal_rules)
+    ink = (heat_edges > 0).astype(np.float32)
+    # 按格子累加边缘像素
+    ink_sum = cv2.resize(ink, (cols, rows), interpolation=cv2.INTER_AREA)
+    text_mask = np.zeros((h, w), np.float32)
+    for box in text_boxes or []:
+        try:
+            bx, by, bw, bh = (int(v) for v in box)
+        except (TypeError, ValueError):
+            continue
+        cv2.rectangle(text_mask, (max(0, bx - 2), max(0, by - 2)),
+                      (min(w - 1, bx + bw + 2), min(h - 1, by + bh + 2)), 1.0, -1)
+    text_cell = cv2.resize(text_mask, (cols, rows), interpolation=cv2.INTER_AREA)
+    std_map = cv2.resize(
+        cv2.blur(gray.astype(np.float32), (9, 9)), (cols, rows), interpolation=cv2.INTER_AREA
+    )
+
+    hot = (
+        (ink_sum >= 0.02)
+        & (text_cell <= 0.6)
+    )
+    grid = (hot.astype(np.uint8)) * 255
+    grid = cv2.morphologyEx(grid, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(grid, 8)
+
+    skip = list(skip_boxes or [])
+    candidates: list[list[int]] = []
+    for index in range(1, count):
+        gx, gy, gw, gh, _area = (int(v) for v in stats[index])
+        x, y = gx * cell, gy * cell
+        bw, bh = min(w - x, gw * cell), min(h - y, gh * cell)
+        if bw < MEDIA_MIN_SIDE or bh < max(MEDIA_MIN_SIDE, 90):
+            continue
+        ratio = (bw * bh) / canvas_area
+        if ratio < MEDIA_MIN_AREA_RATIO or ratio > MEDIA_MAX_AREA_RATIO:
+            continue
+        if bw / float(bh) > 8.0 or bh / float(bw) > 6.0:
+            continue
+        if bw > w * 0.92 and bh > h * 0.92:
+            continue
+        box = [x, y, bw, bh]
+        if any(_overlap_ratio(box, other) > 0.5 for other in skip):
+            continue
+        crop_edges = edges[y : y + bh, x : x + bw]
+        if crop_edges.size == 0:
+            continue
+        if float((crop_edges > 0).mean()) < MEDIA_EDGE_MIN:
+            continue
+        text_ratio = _text_cover_ratio(box, text_boxes or [])
+        if text_ratio > MEDIA_TEXT_MAX_RATIO:
+            continue
+        if _looks_like_rule_grid(crop_edges) and text_ratio > 0.10:
+            continue  # 表格：横线为主 + 有文字 → 保持可编辑
+        candidates.append(box)
+
+    candidates.sort(key=lambda b: b[2] * b[3], reverse=True)
+    picked: list[list[int]] = []
+    for box in candidates:
+        if any(_overlap_ratio(box, other) > 0.5 for other in picked):
+            continue
+        picked.append(box)
+        if len(picked) >= MEDIA_MAX_COUNT:
+            break
+
+    assets_dir = out_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict] = []
+    for order, box in enumerate(sorted(picked, key=lambda b: (b[1], b[0]))):
+        x, y, bw, bh = box
+        crop = image[y : y + bh, x : x + bw]
+        name = f"media_{order}.png"
+        _write_png(assets_dir / name, crop)
+        records.append(
+            {
+                "path": f"assets/{name}",
+                "width": int(bw),
+                "height": int(bh),
+                "placement": _placement_label(box, canvas),
+                "kind": "media",
+                "media_type": _media_type(crop),
+            }
+        )
+    return records, picked
+
+
+def _text_cover_ratio(box: list[int], text_boxes: list[list[int]]) -> float:
+    """OCR 文本框覆盖了这块区域的多少（0~1）。"""
+    area = float(max(1, box[2] * box[3]))
+    covered = 0.0
+    for other in text_boxes:
+        try:
+            ox, oy, ow, oh = (int(v) for v in other)
+        except (TypeError, ValueError):
+            continue
+        left = max(box[0], ox)
+        top = max(box[1], oy)
+        right = min(box[0] + box[2], ox + ow)
+        bottom = min(box[1] + box[3], oy + oh)
+        if right > left and bottom > top:
+            covered += float(right - left) * float(bottom - top)
+    return min(1.0, covered / area)
+
+
+def _looks_like_rule_grid(crop_edges) -> bool:
+    """裁剪区是不是"横线为主"的表格（横线 ≥8 条且非横向边缘 <45%）。"""
+    import cv2
+    import numpy as np
+
+    if crop_edges is None or crop_edges.size == 0:
+        return False
+    h, w = crop_edges.shape[:2]
+    total = float((crop_edges > 0).sum())
+    if total <= 0:
+        return False
+    lines = cv2.HoughLinesP(
+        crop_edges,
+        1,
+        np.pi / 180,
+        threshold=40,
+        minLineLength=max(40, int(w * 0.45)),
+        maxLineGap=4,
+    )
+    if lines is None:
+        return False
+    horizontal = sum(1 for x1, y1, x2, y2 in lines[:, 0] if abs(int(y2) - int(y1)) <= 2)
+    if horizontal < 8:
+        return False
+    mask = np.zeros_like(crop_edges)
+    for x1, y1, x2, y2 in lines[:, 0]:
+        cv2.line(mask, (int(x1), int(y1)), (int(x2), int(y2)), 255, 3)
+    covered = float(((crop_edges > 0) & (mask > 0)).sum())
+    return (covered / total) >= 0.55
+
+
+def _media_type(patch) -> str:
+    """给提示词用的粗分类：二维码/网格、照片插画、图表。"""
+    import cv2
+    import numpy as np
+
+    if patch is None or patch.size == 0:
+        return "chart"
+    gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+    edges = cv2.Canny(gray, 60, 150)
+    density = float((edges > 0).mean())
+    saturation = 0.0
+    if patch.ndim == 3:
+        hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+        saturation = float(hsv[..., 1].mean()) / 255.0
+    if density > 0.22 and saturation < 0.18:
+        return "code-grid"          # 二维码 / 高密度黑白图形
+    if saturation > 0.32:
+        return "photo"              # 照片 / 插画 / 彩色样机
+    return "chart"                  # 折线 / K 线 / 柱状 / 仪表盘
+
+
+
+#: 含字小素材的判定窗：短边 ≤ 80、面积 ≤ 26000（按钮/角标/状态胶囊的尺码）。
+TEXT_ICON_MAX_SIDE = 80
+TEXT_ICON_MAX_AREA = 26000
+TEXT_ICON_COVER_MIN = 0.18
+
+
+def _contains_readable_text(box: list[int], texts: list[dict]) -> bool:
+    """这个候选框里是否"本身就是一段字"（含字按钮/角标），而不是图标。
+
+    纯色红底、白字的 `充值` 按钮，和一枚红色图标在像素上几乎一样；区别只有 OCR
+    能不能读出字。读得出来 → 它是控件，必须由 HTML 的 `<button>` + 文字还原，
+    裁成 PNG 贴到侧栏只会得到一枚"错位的红按钮"（t1 实测踩过）。
+    """
+    width, height = int(box[2]), int(box[3])
+    if min(width, height) > TEXT_ICON_MAX_SIDE or width * height > TEXT_ICON_MAX_AREA:
+        return False
+    area = float(max(1, width * height))
+    covered = 0.0
+    for item in texts:
+        text = str((item or {}).get("text") or "").strip()
+        if len(text) < 1:
+            continue
+        try:
+            tx, ty, tw, th = (int(v) for v in item.get("box") or [])
+        except (TypeError, ValueError):
+            continue
+        left = max(box[0], tx)
+        top = max(box[1], ty)
+        right = min(box[0] + width, tx + tw)
+        bottom = min(box[1] + height, ty + th)
+        if right <= left or bottom <= top:
+            continue
+        covered += float(right - left) * float(bottom - top)
+    return covered / area >= TEXT_ICON_COVER_MIN
 
 
 def _sparse_glyph(patch, box: list[int]) -> bool:
@@ -1447,16 +1696,24 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
     # 通用素材放到徽章识别**之后**：已被判成浮动徽章的连通域必须从 assets 里剔掉，
     # 否则模型会把"5.8折"的章面 PNG 当成品牌图标贴到卡片标题左边（实测踩过）。
     skip_boxes = [box for box in ([logo_box] if logo_box else []) + badge_boxes if box]
+    # 中大型富媒体区先切：曲线/二维码/样机画不出来，只能 1:1 嵌原图。
+    # 切过的区域不进小图标池，否则坐标轴刻度会被当成"可复用图标"再贴一次。
+    media_assets, media_boxes = _extract_media_assets(
+        image,
+        [it["box"] for it in texts],
+        out_dir,
+        canvas,
+        skip_boxes=skip_boxes,
+    )
     assets = _extract_asset_crops(
         image,
         [it["box"] for it in texts],
         out_dir,
         canvas,
         texts=texts,
-        skip_boxes=skip_boxes,
+        skip_boxes=skip_boxes + media_boxes,
     )
-    if logo_record:
-        assets = [logo_record] + assets
+    assets = media_assets + ([logo_record] if logo_record else []) + assets
 
     # v2.5：2D 行带 + 块级几何（有空间关系，没有逐字坐标）
     row_bands = build_row_bands(containers, texts, canvas)
@@ -1514,6 +1771,7 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
             ),
             "block_hints": sorted(block_hints),
             "asset_count": len(assets),
+            "media_asset_count": len(media_assets),
             "brand_logo": bool(logo_record),
             "sidebar_rows_pixel": int(pixel_sidebar_rows),
             # 这句是给验收的人看的：v2 的提示词里没有逐条像素坐标。
@@ -1636,8 +1894,21 @@ __COLUMNS_RULE__
     **带数字/文案的彩色胶囊（如 `19 个新会话`、`推广`、`置顶`）必须用文字 + 背景色实现，
     严禁退化成无字实心色块**；抠图没覆盖到的小图标，宁可画 CSS 形状或省略，也不要拿碎图画纯色方块。
     **禁止**用色块或假 SVG 替代真实素材，更**禁止**把素材拉伸成整页背景。
+14b. `kind:"media"` 是**只能 1:1 嵌原图**的中大型视觉区（`media_type`: `chart` 折线/
+    K 线/柱状/仪表盘、`code-grid` 二维码/高密度黑白图形、`photo` 照片/手机样机/插画）：
+    - 用 `<img src="assets/media_0.png" style="width:…;height:…">` 铺回它原来的位置与尺寸；
+    - **严禁**用 CSS/SVG 手绘折线、柱状、四宫格、假二维码去"示意"——曲线和二维码画不出来；
+    - 图表**外层**的卡片边框、标题、KPI 大数字、坐标轴文字标签仍用原生 HTML 写，
+      只把内部绘图区交给这张图；不要把整张卡片塞成一张图（可编辑性优先）。
+    - `media` 图与其它素材一样：全页只用一次，`width/height` 按记录值，不拉伸。
 15. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
     `'Noto Sans SC','Open Sans','Microsoft YaHei',sans-serif`。
+
+【浮层】
+16. 跨屏吸底横幅（Sticky / Overlay Banner）、贴边悬浮挂件（客服/返回顶部/二维码浮窗）：
+    作为**独立顶层块**放置——`position:absolute` 贴到它的真实位置，或 `position:sticky`；
+    **不要**塞进底部普通文档流，否则会把下方正文整体挤上去。
+    `absolute` 只给这类浮层用，其余布局仍用 flex/grid/table。
 
 【提交前自检】
 - 卡片、表单、表格里有没有 `position:absolute`？有 → 改成 flex/grid/table。
@@ -3467,10 +3738,37 @@ def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
 
     clean = [entry for entry in entries if not hard(entry)]
     pool = clean or entries
+
+    def within15(entry: dict) -> float:
+        try:
+            return float((entry.get("metrics") or {}).get("within15") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    best15 = max((within15(entry) for entry in pool), default=0.0)
+
+    def composite(entry: dict) -> float:
+        """与闭环同一把尺子：`0.6*w30 + 0.4*w15`。
+
+        只看 `within30` 时，一稿可以把大片区域涂成近似色把 w30 抬上去、同时把
+        字形/细节全毁掉：`smoke_refine` 里就出现过 `w15 89→37` 仍然胜出的稿子。
+        w15 落后同批最佳超过 `W15_COLLAPSE_DROP` 分的，额外扣 `W15_COLLAPSE_PENALTY`
+        ——不是否决，只是让"整体失真"不再能靠 w30 一点点优势赢下来。
+        """
+        metrics = entry.get("metrics") or {}
+        try:
+            w30 = float(metrics.get("within30") or 0.0)
+        except (TypeError, ValueError):
+            w30 = 0.0
+        score = 0.6 * w30 + 0.4 * within15(entry)
+        if best15 - within15(entry) > W15_COLLAPSE_DROP:
+            score -= W15_COLLAPSE_PENALTY
+        return score
+
     winner = max(
         pool,
         key=lambda entry: (
-            entry["metrics"].get("within30", 0) - SOFT_REASON_PENALTY * soft_count(entry),
+            composite(entry) - SOFT_REASON_PENALTY * soft_count(entry),
             -len((entry.get("gate") or {}).get("warnings") or []),
             entry["metrics"].get("within30", 0),
         ),

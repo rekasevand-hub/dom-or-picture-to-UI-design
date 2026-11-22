@@ -517,6 +517,7 @@ DOM_JS = r"""
         hi = mid - 1;
       }
     }
+    if (lo <= 0) return value;   // 一个正文字都放不下 = 不是真截断，别把标签改成裸 `…`
     return value.slice(0, lo).trimEnd() + '…';
   };
   const styleSnapshotFor = (el, cs) => {
@@ -1133,7 +1134,13 @@ DOM_JS = r"""
       rec.scrollWidth = el.scrollWidth;
       rec.scrollHeight = el.scrollHeight;
     }
+    // 表格盒永远不参与这条改写：Chromium 不对 table-cell / table-row 应用
+    // text-overflow（也不裁它的内容），`scrollWidth > clientWidth` 却照样成立。
+    // t2 表头 `<th>序号</th>` 就是这么被改成裸 `…` 的——浏览器里两个字画得好好的。
+    const tableBox = ['table', 'table-row', 'table-cell', 'table-caption',
+                      'table-row-group', 'table-header-group'].includes(cs.display);
     if (!richRuns && !hasElementChildren
+        && !tableBox
         && overflowX === 'hidden'
         && String(cs.whiteSpace || '').toLowerCase() === 'nowrap'
         && textOverflow === 'ellipsis'

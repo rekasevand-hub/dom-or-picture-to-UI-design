@@ -149,6 +149,31 @@ def _carry_clip(out: dict, item: dict) -> None:
         pass
 
 
+def _nowrap_measured_width(e: dict, width: int) -> int:
+    """单行 nowrap 文本：盒宽按浏览器实测字宽落框，不用被裁过的 `textBox`。
+
+    典型是 `<th>序号</th>`：`textBox` 是内容框 37px，`textEmBox` 是 Range 实测的
+    60px。Chromium 对 table-cell 不裁内容，两个字是完整画出来的；发射端若照 37
+    落框，Figma 里就会被再省略一次（或折成两行）。只认 nowrap + 正文里没有省略号
+    这两个条件同时成立的情况，其它路径逐字节不动。
+    """
+    text = str(e.get("text") or "")
+    if not text or "\u2026" in text:
+        return width
+    style = e.get("style") if isinstance(e.get("style"), dict) else {}
+    white_space = str(e.get("whiteSpace") or style.get("whiteSpace") or "").strip().lower()
+    if white_space != "nowrap":
+        return width
+    box = e.get("textEmBox")
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return width
+    try:
+        measured = int(round(float(box[2])))
+    except (TypeError, ValueError):
+        return width
+    return max(width, measured) if measured > width else width
+
+
 def _apply_clipped_text_lines(
     style: dict,
     *,
@@ -835,9 +860,47 @@ def _covered_by_own_plate(rect, plates) -> bool:
     return any(_covers(p, rect) and _covers(rect, p) for p in plates)
 
 
-def _covered_by_plate(el: dict, rect, plates: list[tuple]) -> bool:
-    """rect 是否被某块浮层底板盖住且底板画在它之后（与像素底同口径）。"""
-    for pr, pz in plates:
+def _dom_ancestor_set(dom_index, dom_nodes, *, limit: int = 256) -> set[int]:
+    """元素自身到根的祖先 `domIndex` 集合（不含自身）。
+
+    用于回答"这块底板是不是我自己所在的壳"。祖先关系只看 `pIdx` 链，与几何无关——
+    父级底板可能只覆盖子元素的一部分（渐变横幅比里面的文字框高），拿坐标反推不可靠。
+    """
+    if not isinstance(dom_index, int) or not isinstance(dom_nodes, list):
+        return set()
+    if not 0 <= dom_index < len(dom_nodes):
+        return set()
+    out: set[int] = set()
+    parent = dom_nodes[dom_index].get("pIdx")
+    while (
+        isinstance(parent, int)
+        and 0 <= parent < len(dom_nodes)
+        and parent not in out
+        and len(out) < limit
+    ):
+        out.add(parent)
+        parent = dom_nodes[parent].get("pIdx")
+    return out
+
+
+def _plate_origin(plate) -> int | None:
+    """底板记录里的来源 `domIndex`（老的两元组记录返回 None）。"""
+    return plate[2] if len(plate) > 2 else None
+
+
+def _covered_by_plate(el: dict, rect, plates: list[tuple], ancestors=frozenset()) -> bool:
+    """rect 是否被某块浮层底板盖住且底板画在它之后（与像素底同口径）。
+
+    自家祖先的底板**不算遮挡**：那层壳就是元素自己所在的容器（典型如带渐变的吸底
+    横幅，文字是它的静态子节点）。把它当遮挡物，整段文字会被判成"看不见"而丢弃——
+    v1.6.0 查死的 t3 吸底横幅白字消失即此。真正的跨树浮层（弹窗、下拉、Toast）仍然
+    照旧覆盖：它们的祖先链里没有这个元素。
+    """
+    for plate in plates:
+        pr, pz = plate[0], plate[1]
+        origin = _plate_origin(plate)
+        if origin is not None and origin in ancestors:
+            continue
         if not _covers(pr, rect):
             continue
         if not el.get("overlay"):
@@ -1262,9 +1325,20 @@ def build_direct_design(
         clamped_clip += 1 if was_clamped else 0
         elements.append(container_el)
         if is_overlay and out_style.get("fillColor") not in (None, "", "transparent"):
-            emitted_plates.append((_rect_of(container_el), int(c.get("zIndex") or 0)))
+            # 第三项记来源 domIndex：子元素据此认出"这是我自己的壳"，不被误判为遮挡
+            source_index = c.get("domIndex")
+            if not isinstance(source_index, int):
+                source_index = container_el.get("domIndex")
+            emitted_plates.append(
+                (
+                    _rect_of(container_el),
+                    int(c.get("zIndex") or 0),
+                    source_index if isinstance(source_index, int) else None,
+                )
+            )
 
     image_backfilled = 0
+    ancestor_cache: dict[int, set[int]] = {}
     for e in som_json.get("elements", []):
         style = e.get("style") or {}
         etype = e.get("type") or "rectangle"
@@ -1290,6 +1364,8 @@ def build_direct_design(
             if isinstance(measured_lines, list) and measured_lines:
                 e["textLines"] = measured_lines
         x, y, w, h = _geometry(e)
+        if etype == "text":
+            w = _nowrap_measured_width(e, w)
         out_style: dict = {}
         fill = style.get("fillColor")
         border = _border_fields(style)
@@ -1483,7 +1559,12 @@ def build_direct_design(
         if clip:
             if etype == "text":
                 vis = _intersect_rect((x, y, w, h), tuple(clip))
-                if vis and _covered_by_plate(element, vis, emitted_plates):
+                ancestors = ancestor_cache.get(dom_index) if isinstance(dom_index, int) else None
+                if ancestors is None:
+                    ancestors = _dom_ancestor_set(dom_index, dom_nodes)
+                    if isinstance(dom_index, int):
+                        ancestor_cache[dom_index] = ancestors
+                if vis and _covered_by_plate(element, vis, emitted_plates, ancestors):
                     skipped_occluded += 1
                     continue
             else:
