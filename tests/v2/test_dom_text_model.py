@@ -590,3 +590,137 @@ def test_partial_rich_text_line_box_is_not_used_as_full_width(
     assert line["y"] == 397
     assert line["width"] == 860
     assert line["measuredLines"] == []
+
+
+def test_inline_chip_with_own_paint_is_not_swallowed() -> None:
+    """父级只是 flex 列（text 只有半句）时，内联色块不能被当成 run 吞掉。
+
+    Gmail 的绿色胶囊「19个新会话」与 `收件箱 50` 的计数都是这条规则的受害者：
+    父级 text 里根本没有这几个字，吞并等于整段消失，色块只剩背景。
+    """
+    nodes = [
+        _node(0, tag="body", w=800, h=200),
+        _node(
+            1,
+            tag="span",
+            pIdx=0,
+            x=40,
+            y=40,
+            w=420,
+            h=140,
+            display="flex",
+            text="推广",
+            textBox=[40, 40, 70, 50],
+            textEmBox=[40, 40, 70, 50],
+            textEmLines=1,
+        ),
+        _node(
+            2,
+            tag="span",
+            pIdx=1,
+            x=40,
+            y=90,
+            w=420,
+            h=44,
+            bg="rgb(30, 142, 62)",
+            color="rgb(255, 255, 255)",
+            borderRadius="20px",
+            text="19个新会话",
+            textEmBox=[56, 92, 390, 40],
+            textEmLines=1,
+        ),
+        _node(
+            3,
+            tag="span",
+            pIdx=1,
+            x=40,
+            y=134,
+            w=420,
+            h=40,
+            text="Figma - Speed up",
+        ),
+    ]
+    model = build_text_model(nodes)
+    assert model["inlineConsumedIndices"] == []
+
+    blocks = {block["sourceIndex"]: block for block in model["blocks"].values()}
+    assert blocks[1]["text"] == "推广"
+    assert blocks[2]["text"] == "19个新会话"
+    assert blocks[3]["text"] == "Figma - Speed up"
+
+
+def test_inline_child_accounted_by_parent_text_is_consumed() -> None:
+    """父级 text 里确实包含子节点那半句（富文本/展平的内联 span）→ 仍然吞并。"""
+    nodes = [
+        _node(0, tag="body", w=800, h=200),
+        _node(
+            1,
+            tag="p",
+            pIdx=0,
+            x=40,
+            y=40,
+            w=600,
+            h=40,
+            text="跳至 页",
+            textEmBox=[40, 40, 120, 40],
+            textEmLines=1,
+        ),
+        _node(2, tag="strong", pIdx=1, x=110, y=40, w=30, h=40, text="页"),
+        _node(3, tag="span", pIdx=1, x=200, y=40, w=30, h=40, text="其他"),
+    ]
+    model = build_text_model(nodes)
+    assert model["inlineConsumedIndices"] == [2]
+    blocks = {block["sourceIndex"]: block for block in model["blocks"].values()}
+    assert blocks[1]["text"] == "跳至 页"
+    # 父级没写到的那个 span 必须独立成块，否则那两个字就消失了
+    assert blocks[3]["text"] == "其他"
+
+
+class DomSvgEscapeTests(unittest.TestCase):
+    def test_inline_svg_becomes_escape_candidate_with_zero_pad(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "svg-icons.html"
+            fixture.write_text(
+                """
+                <!doctype html>
+                <style>
+                  body { margin: 0; background: #fff; }
+                  .icon { width: 20px; height: 20px; color: #0b57d0; }
+                  .icon svg { width: 20px; height: 20px; display: block; }
+                </style>
+                <svg width="0" height="0" style="position:absolute">
+                  <defs>
+                    <symbol id="ball" viewBox="0 0 24 24">
+                      <circle cx="12" cy="12" r="9" fill="none"
+                              stroke="currentColor" stroke-width="2"/>
+                    </symbol>
+                  </defs>
+                </svg>
+                <div class="icon" id="use-icon"><svg><use href="#ball"></use></svg></div>
+                <div class="icon" id="inline-icon">
+                  <svg viewBox="0 0 24 24">
+                    <rect x="4" y="4" width="16" height="16" fill="currentColor"/>
+                  </svg>
+                </div>
+                <div class="icon" id="defs-only"><svg><defs><rect width="8" height="8"/></defs></svg></div>
+                <div class="icon" id="hidden"><svg style="display:none"><rect width="8" height="8"/></svg></div>
+                """,
+                encoding="utf-8",
+            )
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page(viewport={"width": 400, "height": 200})
+                    page.goto(fixture.resolve().as_uri(), wait_until="domcontentloaded")
+                    nodes = page.evaluate(DOM_JS)
+                finally:
+                    browser.close()
+
+        escaped = {node.get("escape") for node in nodes if node.get("escape")}
+        assert "inline-svg" in escaped
+        svg_nodes = [node for node in nodes if node.get("escape") == "inline-svg"]
+        # 两个真图标各算一块；只有 defs 的与 display:none 的不算
+        assert len(svg_nodes) == 2
+        for node in svg_nodes:
+            assert node.get("escapePad") == 0
+            assert node["w"] >= 6 and node["h"] >= 6

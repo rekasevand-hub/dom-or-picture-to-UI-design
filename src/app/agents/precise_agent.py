@@ -1358,7 +1358,7 @@ class PreciseAgent:
 
             escaped = backfill_escape_rasters(design, out)
             if escaped:
-                logger.info("逃生舱位图回填 %d 块（超纲 CSS 原子）", escaped)
+                logger.info("逃生舱位图回填 %d 块（超纲 CSS 原子 / 内联 svg）", escaped)
         if bool(getattr(cfg, "dom_network_asset_recovery", False)) and route == "dom":
             from src.app.services.structure.network_asset_recovery import (
                 recover_network_assets,

@@ -121,3 +121,33 @@ def test_dom_capture_retains_inline_svg_source():
     svg = next(node for node in nodes if node.get("tag") == "svg")
     assert "<svg" in svg["svgSource"]
     assert "viewBox" in svg["svgSource"]
+
+
+def test_escaped_svg_is_not_rasterized_twice(tmp_path):
+    """走了 2× 透明截图的 svg 不再独立栅格化。
+
+    独立栅格化拿不到页内 sprite（`<use href="#…">`）与 currentColor，
+    出来是黑块/空白，还会盖掉截下来的真像素。
+    """
+    source = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 16">'
+        b'<rect width="24" height="16" fill="#112233"/>'
+        b"</svg>"
+    )
+    manifest = materialize_svg_assets(
+        [
+            {
+                "svgSource": source.decode("utf-8"),
+                "w": 24,
+                "h": 16,
+                "escapePng": "escapes/esc_7.png",
+                "escapeReason": "inline-svg",
+            }
+        ],
+        tmp_path,
+        page_url="https://example.test/",
+    )
+    assert manifest["assets"] == []
+    assert not (tmp_path / "assets").exists() or not any(
+        (tmp_path / "assets").iterdir()
+    )

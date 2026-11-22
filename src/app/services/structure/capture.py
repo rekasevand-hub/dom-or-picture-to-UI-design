@@ -243,6 +243,27 @@ DOM_JS = r"""
     if (!el || el.namespaceURI !== SVG_NS) return false;
     return NON_RENDERED_SVG_CONTAINERS.has(el.localName);
   };
+  // 内联 <svg> 里是否有**真正画出来**的图元。只看 tag 不够：一堆图标是
+  // `<svg><defs><path id="…"/></defs><use href="#…"/></svg>`，defs 不参与绘制；
+  // 反过来 `<svg><path/></svg>` 里 path 自己就有几何。用 getBoundingClientRect
+  // 判"有没有面积"，并跳过非渲染容器（defs / clipPath / symbol …）里的图元。
+  const SVG_PAINT_TAGS = new Set([
+    'path', 'circle', 'rect', 'line', 'polygon', 'polyline',
+    'ellipse', 'text', 'image', 'use', 'foreignobject'
+  ]);
+  const svgHasPaint = (el) => {
+    for (const node of el.querySelectorAll('path,circle,rect,line,polygon,polyline,ellipse,text,image,use,foreignObject')) {
+      if (!SVG_PAINT_TAGS.has(String(node.localName || '').toLowerCase())) continue;
+      let blocked = false;
+      for (let p = node.parentNode; p && p !== el; p = p.parentNode) {
+        if (isNonRenderedSvgContainer(p)) { blocked = true; break; }
+      }
+      if (blocked) continue;
+      const box = node.getBoundingClientRect();
+      if (box.width >= 0.5 && box.height >= 0.5) return true;
+    }
+    return false;
+  };
   // 元素 → 它在 out 里的下标。querySelectorAll('*') 是文档序，祖先必先于后代入表，
   // 所以查表即得"最近的已采集祖先"，据此重建容器→子元素的树（Auto Layout 推断的
   // 输入，见 src/app/services/rendering/layout_infer.py）。
@@ -1207,6 +1228,24 @@ DOM_JS = r"""
         }
       }
     }
+    if (!escapeReason) {
+      //   inline-svg  ：可见、非退化的内联 <svg> 图标/小图形。
+      // <use href="#…"> 引页内 sprite、或 fill:currentColor 时，把 outerHTML 单独
+      // 栅格化会变黑或空白（sprite 定义不在那段 XML 里），只有截真像素才保真。
+      // 判据：display/visibility/opacity 可见 + 有面积 + 至少一个真图元。
+      // tagName 在 SVG 命名空间里是**小写**（<svg> → 'svg'），必须大小写归一化。
+      if (String(el.tagName || '').toLowerCase() === 'svg') {
+        const svgVisible = cs.display !== 'none'
+          && cs.visibility === 'visible'
+          && !(parseFloat(cs.opacity || '1') <= 0.05);
+        if (svgVisible
+            && r.width >= 6 && r.height >= 6
+            && r.width * r.height <= 1200 * 1200
+            && svgHasPaint(el)) {
+          escapeReason = 'inline-svg';
+        }
+      }
+    }
     if (escapeReason) {
       // 只留最外层候选：祖先已经要整块位图，子节点再截一次只是多一份重复像素。
       let ancestorEscaped = false;
@@ -1225,6 +1264,9 @@ DOM_JS = r"""
       const smallAtom = r.width * r.height <= 120 * 120;
       if (!ancestorEscaped && !tooBig && !interactiveTag && (!hasText || smallAtom)) {
         rec.escape = escapeReason;
+        // 图标不需要 outline/投影那圈外扩：外扩 4px 会把 24px 图标整体缩小 1/4。
+        // 只有 css-transform / css-effect 才吃 ESCAPE_PAD。
+        if (escapeReason === 'inline-svg') rec.escapePad = 0;
         // 给 python 侧一个稳定的选择器（文档序 = out 下标，与 dom_index 一致）
         el.setAttribute('data-wb-esc', String(out.length));
       }
@@ -2079,7 +2121,12 @@ def capture_escape_rasters(
             # 外扩 PAD：`outline` / `box-shadow` 画在 border-box **之外**，
             # getBoundingClientRect 不含它们。不扩，折扣章的双层描边圈会被裁掉
             # （实测只剩中间的字）。图元盒子同步外扩，贴回去才对得齐。
-            pad = ESCAPE_PAD
+            # inline-svg 例外（escapePad=0）：图标没有外溢描边，外扩等于把整枚图标缩小。
+            try:
+                pad = float(node.get("escapePad", ESCAPE_PAD))
+            except (TypeError, ValueError):
+                pad = ESCAPE_PAD
+            pad = max(0.0, pad)
             box = [
                 float(node.get("x") or 0) - pad,
                 float(node.get("y") or 0) - pad,

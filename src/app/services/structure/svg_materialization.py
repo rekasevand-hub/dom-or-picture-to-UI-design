@@ -236,6 +236,11 @@ def materialize_svg_assets(
     for index, node in enumerate(dom_nodes):
         if not isinstance(node, Mapping):
             continue
+        # 已经走逃生舱（2× 透明截图）的 svg 不再单独栅格化：独立栅格化拿不到页内
+        # sprite（`<use href="#…">`）与 currentColor，画出来是黑块/空白，还会盖掉
+        # 真像素。逃生舱的 PNG 是那段 DOM 的**最终像素**，优先级更高。
+        if str(node.get("escapePng") or "").strip():
+            continue
         payload = _svg_bytes(node)
         if payload is None:
             continue

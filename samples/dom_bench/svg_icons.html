@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SVG 图标与胶囊文字基准</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 1280px; height: 720px; }
+  body {
+    font-family: "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    background: #f7f8fa; color: #1f2328;
+  }
+  .app { display: flex; flex-direction: column; height: 720px; }
+  header {
+    height: 64px; flex: 0 0 64px; display: flex; align-items: center;
+    gap: 16px; padding: 0 24px; background: #ffffff;
+    border-bottom: 1px solid #e6e8eb;
+  }
+  .brand { font-size: 18px; font-weight: 700; letter-spacing: .5px; }
+  .grow { flex: 1 1 auto; }
+  .tool {
+    width: 36px; height: 36px; display: flex; align-items: center;
+    justify-content: center; border-radius: 8px; background: #f1f3f5;
+  }
+  .tool svg { width: 20px; height: 20px; display: block; }
+  /* 用 currentColor 上色：单独栅格化 outerHTML 时会退化成黑色 */
+  .tool.primary { color: #0b57d0; background: #e8f0fe; }
+  .tool.warn { color: #c5221f; background: #fce8e6; }
+  .avatar {
+    width: 36px; height: 36px; border-radius: 50%; background: #cfe0f5;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 700; color: #174ea6;
+  }
+  h1 { margin: 28px 24px 6px; font-size: 26px; font-weight: 700; }
+  .sub { margin: 0 24px 18px; font-size: 14px; color: #5f6368; }
+
+  .card {
+    margin: 0 24px; background: #ffffff; border: 1px solid #e6e8eb;
+    border-radius: 12px; padding: 20px 22px;
+  }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .row + .row { margin-top: 18px; padding-top: 18px; border-top: 1px solid #eef0f2; }
+  .name { font-size: 16px; font-weight: 600; }
+  /* 小胶囊：父级 flex 列里的独立色块，父级 text 不含它的字 */
+  .col { display: flex; flex-direction: column; justify-content: center; }
+  .tag {
+    display: inline-block; margin-top: 6px; padding: 3px 10px;
+    border-radius: 999px; background: #1e8e3e; color: #ffffff;
+    font-size: 12px; font-weight: 700; letter-spacing: .3px;
+  }
+  .badge {
+    display: inline-block; width: 20px; height: 20px; line-height: 20px;
+    text-align: center; border-radius: 4px; background: #fce8e6;
+    color: #c5221f; font-size: 11px; font-weight: 700;
+  }
+  .meta { font-size: 13px; color: #5f6368; }
+  .spacer { flex: 1 1 auto; }
+  .ghost {
+    width: 32px; height: 32px; border: 1px solid #dadce0; border-radius: 6px;
+    display: flex; align-items: center; justify-content: center; color: #3c4043;
+  }
+  .ghost svg { width: 16px; height: 16px; display: block; }
+  footer {
+    margin-top: auto; height: 44px; display: flex; align-items: center;
+    padding: 0 24px; font-size: 12px; color: #80868b;
+    border-top: 1px solid #e6e8eb; background: #ffffff;
+  }
+</style>
+</head>
+<body>
+<!-- 页内 sprite：<use href="#…"> 只有在这个文档里才有意义。
+     把图标 outerHTML 单独拿去栅格化，引用会全部落空 → 空白图标。
+     这正是 inline <svg> 必须走"截真像素"而不是"重画矢量"的原因。 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/>
+      <line x1="15.5" y1="15.5" x2="21" y2="21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24">
+      <path d="M12 3a5 5 0 0 0-5 5v4l-2 3h14l-2-3V8a5 5 0 0 0-5-5z" fill="none" stroke="currentColor" stroke-width="2"/>
+      <path d="M10 18a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="2"/>
+    </symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/>
+      <path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M18.8 5.2l-1.9 1.9M7.1 16.9l-1.9 1.9"
+            fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+  </defs>
+</svg>
+
+<div class="app">
+  <header>
+    <div class="brand">工作台</div>
+    <div class="grow"></div>
+    <!-- 三个图标都用 <use> 引 sprite + currentColor -->
+    <div class="tool primary"><svg><use href="#i-search"></use></svg></div>
+    <div class="tool warn"><svg><use href="#i-bell"></use></svg></div>
+    <div class="tool"><svg><use href="#i-gear"></use></svg></div>
+    <div class="avatar">王</div>
+  </header>
+
+  <h1>本周待办</h1>
+  <p class="sub">共 12 项，其中 3 项已逾期</p>
+
+  <div class="card">
+    <div class="row">
+      <div class="col">
+        <div class="name">季度复盘材料</div>
+        <span class="tag">3 项待补充</span>
+      </div>
+      <div class="spacer"></div>
+      <span class="badge">新</span>
+      <div class="ghost"><svg><use href="#i-bell"></use></svg></div>
+    </div>
+    <div class="row">
+      <div class="col">
+        <div class="name">客户访谈纪要</div>
+        <span class="tag">已归档</span>
+      </div>
+      <div class="spacer"></div>
+      <div class="meta">今天 10:24</div>
+      <div class="ghost"><svg><use href="#i-search"></use></svg></div>
+    </div>
+    <div class="row">
+      <div class="col">
+        <div class="name">灰度发布检查表</div>
+        <span class="tag">2 项未通过</span>
+      </div>
+      <div class="spacer"></div>
+      <span class="badge">热</span>
+      <div class="ghost"><svg><use href="#i-gear"></use></svg></div>
+    </div>
+  </div>
+
+  <footer>数据更新于 5 分钟前 · 仅内部可见</footer>
+</div>
+</body>
+</html>

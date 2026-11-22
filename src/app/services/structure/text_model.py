@@ -148,6 +148,62 @@ def _is_inline_node(node: Mapping[str, Any]) -> bool:
     return display in {"inline", "inline-block", "inline-flex"} or tag in _INLINE_TAGS
 
 
+def _flat_text(node: Mapping[str, Any]) -> str:
+    return "".join(str(node.get("text") or "").split())
+
+
+def _runs_text(node: Mapping[str, Any]) -> str:
+    runs = node.get("richRuns")
+    if not isinstance(runs, list):
+        return ""
+    return "".join(
+        "".join(str(run.get("text") or "").split())
+        for run in runs
+        if isinstance(run, Mapping)
+    )
+
+
+def _paints_own_box(node: Mapping[str, Any]) -> bool:
+    """内联子元素自己画了底色/描边（小胶囊、彩色角标）→ 不能当纯文本吃掉。
+
+    这类"chip"在视觉上是一块带字的色块，父级文本里往往**根本没有**它的字
+    （`<span class="col">推广 <span class="pill">19个新会话</span></span>`）。
+    一旦按"内联子节点"吞并，色块会只剩背景、文字整段消失。
+    """
+    bg = str(node.get("bg") or "").strip().lower()
+    if bg and bg not in {"transparent", "none", "rgba(0, 0, 0, 0)", "rgba(0,0,0,0)"}:
+        return True
+    try:
+        border = float(str(node.get("borderWidth") or "0").split()[0].rstrip("px") or 0)
+    except ValueError:
+        border = 0.0
+    if border > 0:
+        return True
+    return bool(str(node.get("boxShadow") or "").strip())
+
+
+def _accounts_for(ancestor: Mapping[str, Any], child: Mapping[str, Any]) -> bool:
+    """父级渲染出来的文字里是否**真的包含**子节点的字。
+
+    只有包含才算"被父级吸收"；否则吞并就是丢字——FluxWeaver/Gmail 那类
+    `flex` 列里挂着一个独立徽章，父级 text 只有自己的那半句。
+    """
+    child_text = _flat_text(child)
+    if not child_text:
+        return True  # 无字节点（纯图标盒）不涉及丢字，按老规则处理
+    return child_text in _flat_text(ancestor) or child_text in _runs_text(ancestor)
+
+
+def _is_readable_text(node: Mapping[str, Any]) -> bool:
+    """是否"人读的文字"（字母/数字/汉字）。
+
+    纯符号字形（`▾` `‹` `›` `▣` `⌄`）与 emoji 是图标的替代品：放出来只会多一个
+    字形不同的错位墨点，反而拉低相似度；它们在浏览器里本来就是"图标"，交给
+    图标回填那条链处理更合理。所以只有带可读字符的节点才值得从父级里救回来。
+    """
+    return any(ch.isalnum() for ch in _flat_text(node))
+
+
 def _is_inline_descendant(
     index: int,
     ancestor_index: int,
@@ -246,6 +302,18 @@ def build_text_model(dom_nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             parent_node = nodes[parent]
             if isinstance(parent_node.get("richRuns"), list) or _is_inline_node(node):
                 consumed_by_parent = _is_inline_descendant(index, parent, nodes)
+            # 两道否决（顺序即优先级）：
+            # 1) 自己画了底色/描边——小胶囊、彩色角标，必须是独立图元；
+            # 2) 父级文字里没有这几个字——吞掉就是丢字（父级只是 flex 列，不是富文本）。
+            #    但只救"可读文字"：纯符号字形是图标替代品，放出来反而更不像。
+            if consumed_by_parent and _paints_own_box(node):
+                consumed_by_parent = False
+            if (
+                consumed_by_parent
+                and _is_readable_text(node)
+                and not _accounts_for(parent_node, node)
+            ):
+                consumed_by_parent = False
             if consumed_by_parent:
                 consumed_indices.add(index)
         if not consumed_by_parent:
@@ -294,7 +362,12 @@ def build_text_model(dom_nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                         "tag": child.get("tag"),
                     }
                 )
-            elif isinstance(node.get("richRuns"), list) and _is_inline_node(child):
+            elif (
+                isinstance(node.get("richRuns"), list)
+                and _is_inline_node(child)
+                and not _paints_own_box(child)
+                and not (_is_readable_text(child) and not _accounts_for(node, child))
+            ):
                 consumed_indices.add(child_index)
 
         for child_index in sorted(consumed_indices):
