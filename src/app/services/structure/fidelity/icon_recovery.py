@@ -17,6 +17,7 @@ import copy
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 MIN_SIDE = 12
 MAX_SIDE = 64
@@ -90,7 +91,7 @@ def recover_small_icon_regions(
 
     recovered = copy.deepcopy(dict(graph))
     schema = "image-icon-recovery/1.0"
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return recovered, {
             "schema_version": schema,

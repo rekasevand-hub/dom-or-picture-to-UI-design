@@ -33,6 +33,7 @@ from src.app.services.structure.image_enrichment.table_scene import (
     normalize_table_design,
 )
 from src.app.services.structure.fidelity.style_resolver import resolve_text_style
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 SCHEMA_VERSION = "image-figma-mvp/1.0"
 REFERENCE_SCHEMA_VERSION = "image-reference/1.0"
@@ -296,7 +297,7 @@ def _rapidocr(image_path: str | Path) -> list[dict[str, Any]] | None:
 
     if _RAPIDOCR_ENGINE is None:
         _RAPIDOCR_ENGINE = RapidOCR()
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return []
     engine = _RAPIDOCR_ENGINE
@@ -373,7 +374,7 @@ def extract_easyocr_observations(
         use_gpu = bool(torch.cuda.is_available())
     except Exception:  # noqa: BLE001 - CPU OCR remains usable
         use_gpu = False
-    image = cv2.cvtColor(cv2.imread(str(image_path)), cv2.COLOR_BGR2RGB)
+    image = cv2.cvtColor(imread_unicode(image_path), cv2.COLOR_BGR2RGB)
     reader = easyocr.Reader(languages or ["en"], gpu=use_gpu)
     observations = []
     for polygon, text, confidence in reader.readtext(
@@ -3628,7 +3629,7 @@ def _logo_display_box(
     image_path: str | Path,
     requested_bbox: tuple[int, int, int, int],
 ) -> tuple[int, int, int, int] | None:
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return None
     x, y, w, h = requested_bbox
@@ -3695,7 +3696,7 @@ def _avatar_display_box(
     image_path: str | Path,
     requested_bbox: tuple[int, int, int, int],
 ) -> tuple[int, int, int, int] | None:
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return None
     x, y, w, h = requested_bbox
@@ -3726,7 +3727,7 @@ def _badge_display_box(
     image_path: str | Path,
     requested_bbox: tuple[int, int, int, int],
 ) -> tuple[int, int, int, int] | None:
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return None
     x, y, w, h = requested_bbox
@@ -4122,7 +4123,7 @@ def _largest_embedded_saturated_region(
     import cv2
     import numpy as np
 
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return None
     height, width = image.shape[:2]
@@ -4180,7 +4181,7 @@ def _local_text_surface(
     import cv2
     import numpy as np
 
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return None
     height, width = image.shape[:2]

@@ -33,7 +33,7 @@ def annotate_som(graph: dict, output_dir: str) -> dict:
     from src.app.services.structure.graph import assign_ids
 
     assign_ids(graph)
-    from src.app.utils.unicode_image import imread_unicode
+    from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
     img = imread_unicode(graph["image"])
     if img is None:
@@ -48,7 +48,7 @@ def annotate_som(graph: dict, output_dir: str) -> dict:
         x, y, w, h = e["bbox"]
         cv2.rectangle(board, (x, y), (x + w, y + h), (0, 200, 0), 2)
         _draw_label(board, str(e["id"]), x, y)
-    cv2.imwrite(os.path.join(output_dir, "11_som.png"), board)
+    imwrite_unicode(os.path.join(output_dir, "11_som.png"), board)
     som = {
         "image": graph["image"],
         "size": [graph["image_w"], graph["image_h"]],

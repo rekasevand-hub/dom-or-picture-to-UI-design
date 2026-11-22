@@ -12,6 +12,7 @@ from typing import Any
 
 from src.app.services.rendering.adapter_base import paint_order
 from src.app.services.structure.image_contract import audit_native_reconstruction
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 SCHEMA_VERSION = "grounding-image-enrichment-quality/1.0"
 REPORT_SCHEMA_VERSION = "grounding-image-enrichment-acceptance/1.0"
@@ -752,8 +753,8 @@ def _visual_metrics(
             "source_content_coverage": 0.0,
             "size_match": False,
         }
-    reference = cv2.imread(str(reference_value))
-    rendered = cv2.imread(str(rendered_png))
+    reference = imread_unicode(reference_value)
+    rendered = imread_unicode(rendered_png)
     if reference is None or rendered is None:
         return {
             "status": "not-evaluated",

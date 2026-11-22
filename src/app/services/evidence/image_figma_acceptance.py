@@ -17,6 +17,7 @@ from src.app.services.evidence.dom_figma_acceptance import (
 from src.app.services.evidence.image_enrichment_quality import (
     evaluate_image_enrichment,
 )
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 
 DEFAULT_POLICY = {
@@ -99,8 +100,8 @@ def visual_similarity_metrics(
     import cv2
     import numpy as np
 
-    reference = cv2.imread(str(reference_path))
-    render = cv2.imread(str(render_path))
+    reference = imread_unicode(reference_path)
+    render = imread_unicode(render_path)
     if reference is None or render is None:
         return {
             "status": "not-evaluated",

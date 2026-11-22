@@ -20,14 +20,13 @@ from src.config import Config
 logger = logging.getLogger(__name__)
 
 
-def _capture_root_frame(adapter) -> None:
-    """为"画完再导出"做准备：记下根画板 id，并把 `flush()` 的空实现挂上。
+def _record_root_frame(adapter) -> None:
+    """记下 `render_design` 建的**根画板** id（导出真机图要用）。
 
-    - `render_design` 把根画板 id 留在局部变量里，不写回 adapter；导出只能自己抓。
-      只包一层 `create_frame`（第一个被创建的就是根画板），不碰任何绘制逻辑。
-    - `render_design` 末尾会 `flush()`，Figma 适配器的 flush 会**断开连接**；导出必须
-      在这之后发生，所以这里先把 flush 置空（与 `figma_score._KeepAliveAdapter` 同一手法），
-      连接由外层的 `finally: adapter.disconnect()` 统一关。
+    `render_design` 把根画板 id 留在局部变量里，不写回 adapter；导出只能自己抓。
+    只包一层 `create_frame`（第一个被创建的就是根画板），不碰任何绘制逻辑，
+    **也不碰 `flush()`**——flush 里除了 disconnect 还有 `finalize_semantic_componentization()`，
+    置空它会丢掉画完之后的收尾批次（v1.6 首版就是这么把稿子导成 59KB 残图的）。
     """
     original = adapter.create_frame
 
@@ -38,7 +37,6 @@ def _capture_root_frame(adapter) -> None:
         return node_id
 
     adapter.create_frame = _create_frame
-    adapter.flush = lambda: None
 
 
 def _export_figma_png(adapter, output_dir) -> dict[str, Any] | None:
@@ -114,9 +112,14 @@ class RenderingController:
             # 只有 Figma 画板能导出真机图；axure 走 .rp，不在这里。
             export_hook = tool == "figma" and hasattr(adapter, "_send")
             if export_hook:
-                _capture_root_frame(adapter)
+                _record_root_frame(adapter)
+            # 正常走完 render_design：末尾的 flush() 会 finalize + 断开连接，
+            # 所有绘制/收尾批次都在这一步落盘。
             adapter.render_design(design)
             if export_hook:
+                # 导出必须发生在 flush **之后**，否则拿到的是半张图；
+                # 所以在断开后重连一次专做导出，再由 finally 统一断开。
+                adapter.connect()
                 _export_figma_png(adapter, self.config.output_dir)
         finally:
             adapter.disconnect()

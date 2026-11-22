@@ -64,3 +64,55 @@ def test_load_image_and_save_image_use_unicode_paths(tmp_path) -> None:
     save_image(frame, target)
     assert target.is_file()
     assert np.array_equal(imread_unicode(target), frame)
+
+
+def test_rapidocr_reads_a_chinese_path(tmp_path, monkeypatch) -> None:
+    """OCR 入口曾经漏改：`cv2.imread` 返回 None → 整页零文本、只 1 个 owner。
+
+    这里用假引擎把"能不能把图读进来"这一层单测钉住——引擎是假的，路径是真的中文。
+    """
+    import sys
+    import types
+
+    from src.app.services.structure import image_contract as ic
+
+    path = tmp_path / "图片" / "测试3.png"
+    imwrite_unicode(path, _gradient(120, 80))
+
+    class _FakeEngine:
+        text_score = 0.5
+
+        def __call__(self, image):
+            assert image is not None, "中文路径没读进来"
+            assert image.shape[:2] == (80, 120)
+            polygon = [[10, 10], [100, 10], [100, 30], [10, 30]]
+            return ([[polygon, "更多海量招聘", 0.99]], 0.01)
+
+    fake = types.ModuleType("rapidocr_onnxruntime")
+    fake.RapidOCR = lambda: _FakeEngine()
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake)
+    monkeypatch.setattr(ic, "_RAPIDOCR_ENGINE", None, raising=False)
+
+    observations = ic._rapidocr(path)
+    assert observations and observations[0]["text"] == "更多海量招聘"
+    assert observations[0]["bbox"] == [10, 10, 90, 20]
+
+
+def test_no_raw_cv2_image_io_left_in_src() -> None:
+    """源码级护栏：`src/` 里不许再出现裸 `cv2.imread` / `cv2.imwrite`。
+
+    这类调用在 Windows 中文路径上静默返回 None，而调用方往往只写
+    `if image is None: return []`——整页感知直接降级，日志里只有一行 OpenCV WARN。
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "src"
+    offenders = []
+    for path in sorted(root.rglob("*.py")):
+        if path.name == "unicode_image.py":
+            continue  # 唯一允许出现的地方
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("#", 1)[0]
+            if "cv2.imread(" in code or "cv2.imwrite(" in code:
+                offenders.append("%s:%d" % (path.relative_to(root).as_posix(), lineno))
+    assert offenders == []

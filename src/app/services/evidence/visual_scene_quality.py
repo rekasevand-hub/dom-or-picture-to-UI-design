@@ -10,6 +10,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 DEFAULT_POLICY = {
     "mae_max": 6.0,
@@ -54,8 +55,8 @@ def _visual(
     rendered_png: Path,
     reference_png: Path,
 ) -> dict[str, Any]:
-    reference = cv2.imread(str(reference_png))
-    rendered = cv2.imread(str(rendered_png))
+    reference = imread_unicode(reference_png)
+    rendered = imread_unicode(rendered_png)
     if reference is None or rendered is None:
         return {
             "status": "unreadable",

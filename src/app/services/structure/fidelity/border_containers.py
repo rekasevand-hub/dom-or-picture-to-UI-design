@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from src.app.services.structure.graph import add_container
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 MIN_MEMBERS = 2
 MIN_WIDTH = 120
@@ -160,7 +161,7 @@ def recover_border_containers(
         and box[3] >= 4
     ]
 
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         return recovered, {
             **base_report,

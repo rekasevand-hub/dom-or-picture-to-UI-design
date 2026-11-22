@@ -14,6 +14,7 @@ from src.app.services.evidence.image_figma_acceptance import (
     visual_similarity_metrics,
 )
 from src.app.services.rendering.axure import doc
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 AXURE_ACCEPTANCE_SCHEMA_VERSION = "axure-published-acceptance/1.0"
 DEFAULT_AXURE_POLICY = {
@@ -522,8 +523,8 @@ def _critical_regions(
 
     import cv2
 
-    reference_image = cv2.imread(str(reference), cv2.IMREAD_GRAYSCALE)
-    render_image = cv2.imread(str(render), cv2.IMREAD_GRAYSCALE)
+    reference_image = imread_unicode(reference, cv2.IMREAD_GRAYSCALE)
+    render_image = imread_unicode(render, cv2.IMREAD_GRAYSCALE)
     if reference_image is None or render_image is None:
         return {
             "status": "fail",

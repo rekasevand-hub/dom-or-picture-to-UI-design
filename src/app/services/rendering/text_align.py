@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 
 from src.app import tuning
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +60,8 @@ def align_text_baselines(
     import cv2
     import numpy as np
 
-    ref = cv2.imread(str(reference_png))
-    cur = cv2.imread(str(render_png))
+    ref = imread_unicode(reference_png)
+    cur = imread_unicode(render_png)
     if ref is None:
         raise FileNotFoundError(f"读不到参考截图：{reference_png}")
     if cur is None:

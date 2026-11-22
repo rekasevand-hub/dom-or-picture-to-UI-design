@@ -44,6 +44,7 @@ from pathlib import Path
 from src.app.services.structure.site_profiles import SiteProfile, load_profile
 from src.app.utils.pixel_metrics import (compare_images, default_bands, region_scores,
                                          score_key)
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,7 @@ def load_run(base_dir: Path) -> tuple[Path, Path, str | None, int, int]:
     shot_p = base_dir / "00_screenshot.png"
     if not dom_p.exists() or not shot_p.exists():
         raise FileNotFoundError(f"{base_dir} 里缺 00_dom.json / 00_screenshot.png")
-    ref = cv2.imread(str(shot_p))
+    ref = imread_unicode(shot_p)
     h, w = ref.shape[:2]
     return dom_p, shot_p, manifest_url(base_dir), w, h
 
@@ -192,8 +193,8 @@ def evaluate(base_dir: Path, *, url: str | None = None,
     adapter.flush()
     rasterize_svg(svg_p, tmp / "render.png", w, h)
 
-    ref = cv2.imread(str(shot_p))
-    new = cv2.imread(str(tmp / "render.png"))
+    ref = imread_unicode(shot_p)
+    new = imread_unicode(tmp / "render.png")
     if new.shape[:2] != (h, w):
         new = cv2.resize(new, (w, h))
     rep = compare_images(ref, new)

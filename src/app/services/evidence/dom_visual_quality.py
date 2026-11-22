@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 VISUAL_QUALITY_SCHEMA_VERSION = "dom-visual-quality/1.0"
 
@@ -111,8 +112,8 @@ def evaluate_dom_visual_quality(
     import cv2
     import numpy as np
 
-    reference = cv2.imread(str(reference_png))
-    rendered = cv2.imread(str(rendered_png))
+    reference = imread_unicode(reference_png)
+    rendered = imread_unicode(rendered_png)
     if reference is None or rendered is None:
         report = {
             "schema_version": VISUAL_QUALITY_SCHEMA_VERSION,

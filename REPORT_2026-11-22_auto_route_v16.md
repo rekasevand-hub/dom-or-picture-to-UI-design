@@ -72,8 +72,13 @@ imwrite_unicode(path, image)  # cv2.imencode + ndarray.tofile（自动建目录�
 | `src/hybrid/core.py` | 7 处 `imread` + 2 处 `imwrite`（打分、对照切图、缩略图） |
 | `src/hybrid/loop.py` | 9 处 `imread` + 3 处 `imwrite`（ROI 切图、diff、overview） |
 
+**首版漏了 38 处**（`image_contract` / `fidelity` / `image_enrichment` / `evidence` / `rendering`，
+其中 `image_contract._rapidocr` 直接导致 59KB 残图，见 §6）。复审后已全量替换为
+`imread_unicode` / `imwrite_unicode`，并加源码级护栏单测：`src/` 内再出现裸 `cv2.imread` / `cv2.imwrite` 即失败。
+
 **验证**：`--image "C:/Users/lzq/OneDrive/图片/测试1.png"` 的 `--route omni-cv --tool figma` 全链路跑通并导出 PNG。
-单测：`tests/v2/test_unicode_image.py`（5 条，含"对照组"：同一路径 `cv2.imread` 在 Windows 上返回 `None`）。
+单测：`tests/v2/test_unicode_image.py`（7 条，含"对照组"：同一路径 `cv2.imread` 在 Windows 上返回 `None`；
+含 `_rapidocr` 中文路径读图、源码级残留扫描）。
 
 ### 1.4 密集页 R1 预算 10000 → 14000
 
@@ -219,12 +224,12 @@ t2: 无富媒体判据命中 / 边缘以文字笔画为主（0.348） / 富媒�
 
 | 项 | 结果 |
 |---|---|
-| **中文路径 + auto → omni-cv** | `--image "C:/Users/lzq/OneDrive/图片/测试3.png" --route auto --tool figma` → `[auto] route=omni-cv … score=3`，`figma/export.png` 59,559 B，`auto_route_decision.json` 590 B，且已并入 `manifest.json` |
-| **中文路径 + omni 真机导出** | `--image "…/图片/测试1.png" --route omni-cv --tool figma` → `[emit] figma export -> …/figma/export.png`（2544×1336） |
+| **中文路径 + auto → omni-cv** | `--image "C:/Users/lzq/OneDrive/图片/测试3.png" --route auto --tool figma` → `[auto] route=omni-cv … score=3`，`figma/export.png` **329,040 B**（与冷启动封版基线 md5 一致），`auto_route_decision.json` 590 B，且已并入 `manifest.json` |
+| **中文路径 + omni 真机导出** | `--image "…/图片/测试1.png" --route omni-cv --tool figma` → `[emit] figma export -> …/figma/export.png`（2544×1336，**147,612 B**，与冷启动基线 md5 一致） |
 | **refine 自动拉起 4 轮** | `--hybrid-preset refine`（不传 `--loop-rounds`）→ `[loop] 起点 … rounds=4`，实跑 2 轮后 `no-progress` 正常早停 |
 | **7 页冻结红线** | `13 / 6 / 10 / 14 / 9 / 3 / 6` **逐位一致** |
-| **全量单测** | **1915 passed / 8 skipped / 0 failed**（202.2s，系统临时 `--basetemp`） |
-| **新增单测** | +23 条：`test_auto_router.py`(9) + `test_hybrid_refine_wiring.py`(5) + `test_unicode_image.py`(5) + `test_omni_figma_export.py`(4) = **23 条** |
+| **全量单测** | **1919 passed / 8 skipped / 0 failed**（198.8s，系统临时 `--basetemp`） |
+| **新增单测** | +27 条：`test_auto_router.py`(9) + `test_hybrid_refine_wiring.py`(5) + `test_unicode_image.py`(7) + `test_omni_figma_export.py`(6) = **27 条** |
 
 ---
 
@@ -233,3 +238,73 @@ t2: 无富媒体判据命中 / 边缘以文字笔画为主（0.348） / 富媒�
 - 分支 `feat/auto-route-v16`，提交后汇报；等确认再合 `main` 并打 `v1.6.0-auto-route`。
 - 未做（本轮范围外）：t3 的 `direct_design` 遮挡判定（`--route dom` 红线）；
   R1 `_pick_best` 在 `w30/w15` 分裂时偏好 `w30` 的行为（`smoke_refine` 里 `w15 89→37` 仍选了 `w30` 更高的一稿）。
+
+---
+
+# 6. 复审返工：59KB 残图（`--route auto` → `omni-cv` 导出空白）
+
+> 肉眼复核 `测试3.png` 经 `--route auto --tool figma` 导出的 `export.png`（59,559 B）：
+> 整页约八成空白，只剩第二行红白导航、搜索框边框与底部两块灰条。而同一张图用
+> `scripts/image_figma_mvp.py` 跑出的基线是 `83.93`。这一节是查因与修复。
+
+## 6.1 三项排查的结论
+
+| 假设 | 结论 | 证据 |
+|---|---|---|
+| **① `flush()` 置空导致导出早于落盘** | **真的有问题，但不是残图主因** | `figma_adapter.flush()` = `finalize_semantic_componentization()` + `disconnect()`；`dom_semantic_component_instances` 默认为 **True**，置空 flush 会让画完的 componentize 收尾批次整段不跑。不过 `_send` 是同步请求/响应，节点本身已写入，所以它**不会**造成八成空白 |
+| **② 主入口与封版脚本管线不一致** | **是主因，但不在"管线"，在输入** | 主入口 `12_design.json`：`elements=8 / text=0 / image=1 / ownerCount=1 / expected=10`；封版脚本：`elements=178 / text=128 / image=10 / ownerCount=128 / expected=138`。主入口拿的就是一张"几乎什么都没识别到"的设计稿 |
+| **③ 中文路径漏网读图点** | **命中，真因** | 同一张图：ASCII 路径 → 178 元素；中文路径 → 8 元素。追踪到 `image_contract._rapidocr()` 里的裸 `cv2.imread`（OpenCV 打 `can't open/read file` 后返回 `None` → OCR 返回 `[]` → 零文本 owner） |
+
+**完整因果链**：
+`中文路径` → `_rapidocr` 的 `cv2.imread` 返回 `None` → `extract_ocr_observations` 返回 `[]`
+→ 场景计划只剩 1 个 owner（整图当一块素材）→ `12_design.json` 只有 8 个元素
+→ 画到 Figma 就是"一块底 + 一条导航 + 几根边框" → 导出 59KB。
+
+首版只替换了 `image_utils` / `cv` provider / `annotate` / `hybrid` 四处，**漏了 OCR 主入口 `image_contract`**——
+它恰好是整条感知链最上游的那个读图点。
+
+## 6.2 修复
+
+1. **中文路径全量收口**：`src/` 下再扫一遍，又替换 **38 处**（`image_contract` 7、`fidelity` 2、
+   `image_enrichment` 3、`evidence` 8 个模块共 16、`rendering` 4、`profile_search` 3、`annotate` 1），
+   全部改用 `imread_unicode` / `imwrite_unicode`。新增源码级护栏单测：`src/` 内出现裸
+   `cv2.imread` / `cv2.imwrite` 即失败（`unicode_image.py` 除外）。
+2. **`flush()` 恢复原样**：`_capture_root_frame` → `_record_root_frame`，只包 `create_frame` 记根画板，
+   **不再置空 flush**。导出顺序改为：`render_design`（末尾 flush 会 finalize + 断开）
+   → `adapter.connect()` 重连 → `export_frame` → `finally: disconnect`。
+   即"先落盘、再导出、最后断开"，与封版脚本 `image_figma_mvp.py` 的顺序一致。
+3. 单测补两条：`test_flush_runs_before_export_and_is_never_swallowed`（flush 必须被调用一次、
+   且 export 排在 flush 之后、连接共两次）、`test_export_without_root_frame_is_skipped`。
+
+## 6.3 双图实测（真实中文路径，走正式主入口）
+
+| 页面 | 命令 | 设计稿 | 导出 | `Ref→Figma` | ±2px | 与冷启动基线 |
+|---|---|---|---|---|---|---|
+| **t3 门户** | `--route auto --tool figma` | 178 元素 / 128 文本 / 10 图 / owners 128 | **329,040 B** | **83.93 / 82.38** | 88.69 / 86.92 | **md5 完全一致**（`1ba557df…`）；基线 83.93 ✅ |
+| **t1 控制台** | `--route omni-cv --tool figma` | 58 元素 / 45 文本 | **147,612 B** | **96.03 / 94.34** | 98.23 / 97.24 | **md5 完全一致**（`0d1d2c38…`）；基线 96.03 ✅ |
+
+两页导出的 PNG 与冷启动封版脚本产出**逐字节相同**，说明主入口现在与封版路径完全等价。
+
+## 6.4 一条必须记住的教训：像素分抓不住这类故障
+
+| 版本 | `within30` | `within15` | 非白像素占比 | 视觉 |
+|---|---|---|---|---|
+| 参照 `测试3.png` | — | — | 31.60% | — |
+| 修复后（329KB） | 83.93 | 82.38 | 28.15% | 完整 |
+| **59KB 残图** | **84.92** | **83.69** | 24.48% | 八成空白 |
+
+残图的分数**比正确稿还高 0.99 分**——因为原图本身大片留白，"什么都不画"在像素口径上不吃亏。
+这类"结构性缺失"只能靠 ①肉眼 ②`12_design.json` 的 `returned / expected / ownerCount` 计数
+（8/10/1 vs 178/138/128）发现。后续若要加自动闸门，应该在**设计稿阶段**比对
+`returned / expected` 与 `ownerCount`，而不是在成品图上算像素——本轮未加（避免超范围），
+建议下一轮与 t3 遮挡判定一并立项。
+
+## 6.5 零回归
+
+| 项目 | 结果 |
+|---|---|
+| 7 页冻结红线 | `13 / 6 / 10 / 14 / 9 / 3 / 6` 逐位一致 |
+| 全量单测 | **1919 passed / 8 skipped / 0 failed**（198.8s，系统临时 `--basetemp`） |
+| 新增单测 | 本轮 +4（flush 顺序 / 无根画板跳过 / `_rapidocr` 中文路径 / 源码级 imread 扫描） |
+| `omni-cv` 重建算法 | 未改（只换读图/写图入口） |
+| `--route dom` | 未改 |

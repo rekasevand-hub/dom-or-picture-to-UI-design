@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 BAD_PIXEL_THRESHOLD = 30
 SCHEMA_VERSION = "grounding-region-quality/1.0"
@@ -88,8 +89,8 @@ def evaluate_region_quality(
 
     reference_value = Path(reference_path)
     render_value = Path(render_path)
-    reference = cv2.imread(str(reference_value))
-    render = cv2.imread(str(render_value))
+    reference = imread_unicode(reference_value)
+    render = imread_unicode(render_value)
     if reference is None or render is None:
         return {
             "schema_version": SCHEMA_VERSION,

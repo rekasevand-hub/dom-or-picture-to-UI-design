@@ -18,6 +18,7 @@ from src.app.services.rendering.figma_acceptance import (
     _match_element_candidate,
     _root_origin,
 )
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 
 def build_diff_attribution(
@@ -30,8 +31,8 @@ def build_diff_attribution(
     search_radius: int = 2,
 ) -> dict[str, Any]:
     """Join design elements to readback and attribute over-threshold pixels."""
-    reference = cv2.imread(str(reference_png))
-    render = cv2.imread(str(render_png))
+    reference = imread_unicode(reference_png)
+    render = imread_unicode(render_png)
     if reference is None or render is None:
         raise ValueError("reference and render PNGs must be readable")
     if reference.shape != render.shape:

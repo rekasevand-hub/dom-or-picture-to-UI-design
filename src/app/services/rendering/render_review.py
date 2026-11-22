@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -131,11 +132,11 @@ def review_render(png_path, cfg, *, ref_png=None,
 
     from src.app.services.llm.llm_service import call_vlm
 
-    img = cv2.imread(str(png_path))
+    img = imread_unicode(png_path)
     if img is None:
         raise FileNotFoundError("读不到渲染图：%s" % png_path)
     height, width = img.shape[:2]
-    ref = cv2.imread(str(ref_png)) if ref_png else None
+    ref = imread_unicode(ref_png) if ref_png else None
     if ref is not None and ref.shape[:2] != (height, width):
         ref = cv2.resize(ref, (width, height))
 

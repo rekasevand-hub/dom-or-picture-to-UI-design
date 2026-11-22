@@ -20,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.app.services.rendering.figma_adapter import FigmaBridgeAdapter
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 
 class _KeepAliveAdapter(FigmaBridgeAdapter):
@@ -68,8 +69,8 @@ def score_design_in_figma(design: dict, ref_png, *, bridge_url: str, out_png,
     finally:
         adapter.disconnect()
 
-    ref = cv2.imread(str(ref_png))
-    new = cv2.imread(str(out_png))
+    ref = imread_unicode(ref_png)
+    new = imread_unicode(out_png)
     if ref is None or new is None:
         raise RuntimeError("读不到图：%s / %s" % (ref_png, out_png))
     h, w = ref.shape[:2]

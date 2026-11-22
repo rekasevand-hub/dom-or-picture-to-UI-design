@@ -12,6 +12,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 FIELD_TYPES = {
     "button",
@@ -178,7 +179,7 @@ def _deduplicate(
 def _visible_rectangles(
     image_path: Path,
 ) -> tuple[list[list[int]], list[list[int]], np.ndarray]:
-    image = cv2.imread(str(image_path))
+    image = imread_unicode(image_path)
     if image is None:
         raise ValueError(f"unable to read control source image: {image_path}")
     height, width = image.shape[:2]

@@ -11,6 +11,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 TABLE_GRID_COLOR = "#e7ecf1"
 TABLE_HEADER_FILL = "#fbfcfd"
@@ -87,7 +88,7 @@ def detect_table_grid(
     *,
     prefer_color_lines: bool = False,
 ) -> dict[str, list[int]] | None:
-    source = cv2.imread(str(image_path))
+    source = imread_unicode(image_path)
     if source is None:
         return None
     image_height, image_width = source.shape[:2]
@@ -388,7 +389,7 @@ def normalize_table_design(
                         }
                     )
             generated = []
-            source = cv2.imread(str(image_path))
+            source = imread_unicode(image_path)
             grayscale = (
                 cv2.cvtColor(source, cv2.COLOR_BGR2GRAY) if source is not None else None
             )

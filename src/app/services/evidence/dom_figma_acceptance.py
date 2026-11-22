@@ -35,6 +35,7 @@ from src.app.services.structure.providers.base import ProviderContext
 from src.app.services.structure.providers.dom import DomProvider
 from src.app.services.structure.site_profiles import load_profile
 from src.app.services.rendering.figma_acceptance import accept_output
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 
 def build_frozen_sample_design(
@@ -614,8 +615,8 @@ def _visual_metrics(reference_path: Path, render_path: Path) -> dict[str, Any]:
     import cv2
     import numpy as np
 
-    reference = cv2.imread(str(reference_path))
-    render = cv2.imread(str(render_path))
+    reference = imread_unicode(reference_path)
+    render = imread_unicode(render_path)
     if reference is None or render is None:
         return {
             "status": "not-evaluated",
