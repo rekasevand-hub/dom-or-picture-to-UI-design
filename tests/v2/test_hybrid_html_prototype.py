@@ -941,6 +941,27 @@ def test_main_parser_accepts_hybrid_route_and_flags():
     assert args.generate_twice is True
 
 
+def test_hybrid_model_env_fallback_order(monkeypatch):
+    """显式参数 → HYBRID_MODEL → VISION_MODEL → 配置默认（空）。"""
+    from src.hybrid.cli import resolve_hybrid_model
+
+    monkeypatch.delenv("HYBRID_MODEL", raising=False)
+    monkeypatch.setenv("VISION_MODEL", "qwen3-vl-plus")
+    assert resolve_hybrid_model("") == ("qwen3-vl-plus", "env:VISION_MODEL")
+
+    monkeypatch.setenv("HYBRID_MODEL", "deepseek-v4.1-flash-economy")
+    assert resolve_hybrid_model("") == (
+        "deepseek-v4.1-flash-economy",
+        "env:HYBRID_MODEL",
+    )
+    # 显式参数永远最高优先级
+    assert resolve_hybrid_model("my-model") == ("my-model", "cli")
+
+    monkeypatch.delenv("HYBRID_MODEL", raising=False)
+    monkeypatch.delenv("VISION_MODEL", raising=False)
+    assert resolve_hybrid_model("") == ("", "config")
+
+
 def test_screen_name_is_per_page_and_stable():
     """画板名前缀必须按页区分：否则 replay 的"按前缀清旧画板"会误删别的页面。"""
     from pathlib import Path

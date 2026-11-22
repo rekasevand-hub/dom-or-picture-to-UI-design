@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,24 @@ PRESETS: dict[str, dict[str, Any]] = {
         "label": "精细出稿（low 思考）",
     },
 }
+
+
+#: 模型名的回退顺序：显式参数 → `HYBRID_MODEL` → `VISION_MODEL` → 配置文件默认。
+#: 单独给 hybrid 一个变量名，是为了让它换模型时不必连带影响 omni-cv / dom 的配置。
+HYBRID_MODEL_ENV = "HYBRID_MODEL"
+FALLBACK_MODEL_ENVS = (HYBRID_MODEL_ENV, "VISION_MODEL")
+
+
+def resolve_hybrid_model(explicit: str = "") -> tuple[str, str]:
+    """返回 `(模型名, 来源标签)`。空模型名表示"沿用配置里的默认值"。"""
+    value = str(explicit or "").strip()
+    if value:
+        return value, "cli"
+    for name in FALLBACK_MODEL_ENVS:
+        candidate = str(os.environ.get(name) or "").strip()
+        if candidate:
+            return candidate, f"env:{name}"
+    return "", "config"
 
 
 def resolve_options(
@@ -128,11 +147,14 @@ def run_hybrid(
     )
     if cfg is None:
         cfg = load_config()
+    # `load_config()` 会把 .env 里的键 `setdefault` 进 os.environ，所以这里能读到
+    model, model_source = resolve_hybrid_model(model)
     cfg, llm_info = core.apply_llm_overrides(
         cfg, model=model, base_url=base_url, api_key_env=api_key_env
     )
     core.LLM_OPTIONS["stream"] = bool(stream)
     llm_info.update(apply_options(cfg, options))
+    llm_info["model_source"] = model_source
     if tool:
         llm_info["tool"] = tool
         llm_info["generate_twice"] = bool(generate_twice) or None
@@ -292,12 +314,15 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     from src.config import load_config
 
+    cfg = load_config()  # 先把 .env 注入 os.environ，下面才能按 HYBRID_MODEL→VISION_MODEL 回退
+    model, model_source = resolve_hybrid_model(getattr(args, "model", ""))
     cfg, llm_info = core.apply_llm_overrides(
-        load_config(),
-        model=getattr(args, "model", ""),
+        cfg,
+        model=model,
         base_url=getattr(args, "base_url", ""),
         api_key_env=getattr(args, "api_key_env", ""),
     )
+    llm_info["model_source"] = model_source
     options = resolve_options(
         getattr(args, "preset", "") or "",
         attempts=int(getattr(args, "attempts", 0) or 0) or None,
