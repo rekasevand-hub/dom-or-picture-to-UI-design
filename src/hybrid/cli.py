@@ -297,6 +297,16 @@ def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
                 final.get("inline_svg"),
             )
         )
+        placeholder = loop.get("placeholder") or {}
+        if placeholder:
+            print(
+                "[hybrid] placeholder-icon %s -> %s（DOM 候选 %s）"
+                % (
+                    placeholder.get("baseline"),
+                    placeholder.get("final"),
+                    placeholder.get("raw"),
+                )
+            )
     return 0
 
 

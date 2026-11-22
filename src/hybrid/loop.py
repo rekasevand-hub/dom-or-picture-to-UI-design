@@ -69,6 +69,33 @@ EARLY_STOP_W30 = 96.5
 ROI_ACCEPT_DIFF_GAIN = 2.5
 ROI_ACCEPT_W30_FLOOR = -0.05
 
+#: 假图标 ROI 的优先级：仅次于 `asset-reuse`（1000），高于 `label-overlap`（900）。
+#: 一枚 24px 的空方框在像素分里几乎看不见，但它是最刺眼的"这页是 AI 画的"信号。
+PLACEHOLDER_ICON_SCORE = 950.0
+#: 原图对照的"干净"阈值：±6px 平移搜索下最小局部均差低于此值，说明原图该处本来
+#: 就是空框/同色块（邮件列表勾选列、图表色块图例），不算假图标。
+PLACEHOLDER_CLEAN_DIFF = 12.0
+#: 平移对齐搜索半径（两边排版整体错位 2~4px 是常态）。
+PLACEHOLDER_ALIGN_PAD = 6
+#: 相邻假图标聚类半径：一行 12 个复选框要并成一块 ROI，不能占满 4 个槽位。
+PLACEHOLDER_CLUSTER_PAD = 8
+#: 形态判据的参数（见 `_is_hollow_frame`）。这些值是在 Gmail / ERP 两页原图上量的：
+#: 真复选框 = 墨迹填充 0.25~0.30、中心 0、四角有墨；放大镜/刷新/文件夹/红方块在
+#: 「中心有墨」「四角没墨」「彩色」三条里至少踩中一条。
+PLACEHOLDER_INK_TOL = 18
+PLACEHOLDER_FRAME_FILL = 0.32
+PLACEHOLDER_FRAME_CENTRE = 0.06
+PLACEHOLDER_FRAME_ASPECT = 1.6
+PLACEHOLDER_FRAME_CHROMA = 26
+#: 形态搜索半径（行距漂移 8~20px 很常见）；步长 2 省一半时间，2px 内的错位不影响形态判定。
+#: 20px 是量出来的：16px 时 Gmail 的"全选"复选框与首行复选框仍会被误判成假图标。
+PLACEHOLDER_FRAME_PAD = 20
+PLACEHOLDER_FRAME_STRIDE = 2
+
+#: 空输出自动重试次数：模型偶发"0 条 patch + 空 content"，那不是"无进展"，
+#: 是接口抽风，重试一次比直接耗掉 patience 划算。
+LOOP_EMPTY_RETRY = 1
+
 #: 文案零退化：覆盖率只允许掉这么多（0.005 ≈ 55 条里丢 0 处），且**一条已命中的
 #: 可读文案都不许消失**。v2 的 Gmail 就是因为"允许掉 5 个点"而钻了空子。
 TEXT_COVERAGE_FLOOR_DROP = 0.005
@@ -203,6 +230,221 @@ def _nms(candidates: list[dict], limit: int, iou: float = 0.35) -> list[dict]:
             continue
         kept.append(item)
     return kept
+
+
+# ── 组件 1b：假图标雷达（placeholder-icon）─────────────────────────────────
+#
+# 为什么需要"原图对照"这一步：DOM 侧只能看见"这里有个 20×20 的空框"，看不见
+# "原图这里本来就是个空框"。邮件列表的勾选列在两张图里都是空框——那是**对的**；
+# 侧栏的文件夹图标画成空框——那才是假的。区别只有把两张图按同一坐标比一下才知道。
+
+
+def _as_bgr(image) -> "Any":
+    """接受路径或 ndarray，统一成 OpenCV BGR 数组（读不到返回 None）。"""
+    import cv2
+    import numpy as np
+
+    if isinstance(image, np.ndarray):
+        return image
+    if image is None:
+        return None
+    data = cv2.imread(str(image))
+    return data
+
+
+def _mean_abs_diff(left, right) -> float:
+    """两块同尺寸图的平均通道最大差（0-255，与打分口径同源）。"""
+    import numpy as np
+
+    if left is None or right is None:
+        return 255.0
+    if left.shape != right.shape or left.size == 0:
+        return 255.0
+    diff = np.abs(left.astype("int16") - right.astype("int16")).max(axis=2)
+    return float(diff.mean())
+
+
+def local_ref_diff(ref, cur, box: list[int], *, pad: int = PLACEHOLDER_ALIGN_PAD) -> float:
+    """同一坐标上"原图 vs 当前渲染"的**最小**局部均差（允许 ±pad 平移对齐）。
+
+    平移搜索是必须的：两次排版之间整体挪 2~4px 很常见，按死坐标比会把"同一个
+    空框挪了 3px"算成巨大差异，真复选框就全被误判成假图标了。
+    """
+    if ref is None or cur is None:
+        return 255.0
+    x, y, w, h = (int(v) for v in box)
+    height, width = cur.shape[:2]
+    if w < 1 or h < 1:
+        return 255.0
+    if x < 0 or y < 0 or x + w > width or y + h > height:
+        return 255.0
+    target = cur[y : y + h, x : x + w]
+    best = 255.0
+    for dy in range(-pad, pad + 1):
+        for dx in range(-pad, pad + 1):
+            sx = x + dx
+            sy = y + dy
+            if sx < 0 or sy < 0 or sx + w > ref.shape[1] or sy + h > ref.shape[0]:
+                continue
+            value = _mean_abs_diff(ref[sy : sy + h, sx : sx + w], target)
+            if value < best:
+                best = value
+                if best <= 0.5:  # 完全对齐，不必再搜
+                    return 0.0
+    return round(best, 2)
+
+
+def filter_placeholder_icons(items, ref_img, cur_img) -> list[dict]:
+    """用原图复核 DOM 候选，返回**确认的**假图标。
+
+    两条放行判据（命中任一即认为"原图这里本来就是个空框"，不是假图标）：
+
+    1. **像素对齐**：±6px 平移搜索下最小局部均差 `< 12`。适用于原图与渲染稿
+       画法基本一致的场景（尺寸、灰度都一样）。
+    2. **形态对齐**：`±PLACEHOLDER_FRAME_PAD` 邻域里能找到"空心方框"——四角有墨、
+       中心是空的、整体灰阶。这一条是给**行距漂移**兜底的：Gmail 原图的复选框是
+       22px 浅灰、渲染稿画成 30px 深灰，像素差恒在 48 左右，任何阈值都分不开；
+       但"原图这里是一个空心方框"这个事实没变。没有它，邮件列表 12 个真复选框会被
+       全判成假图标。
+
+    只对 `empty-box` 做形态判据：`glyph` 本身就是"把字符当图标"，像素对齐已经够用。
+    """
+    ref = _as_bgr(ref_img)
+    cur = _as_bgr(cur_img)
+    if ref is None or cur is None:
+        # 读不到图就不下结论：宁可这一轮不动，也不要凭 DOM 猜测去改真控件
+        return []
+    confirmed: list[dict] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        box = item.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        clean_box = [int(v) for v in box]
+        diff = local_ref_diff(ref, cur, clean_box)
+        if diff < PLACEHOLDER_CLEAN_DIFF:
+            continue
+        if str(item.get("kind") or "") == "empty-box":
+            at = hollow_frame_near(ref, clean_box)
+            if at is not None:
+                continue
+        confirmed.append({**item, "ref_diff": diff})
+    return confirmed
+
+
+def _is_hollow_frame(patch) -> bool:
+    """这块图里是不是一个"空心方框"（原图侧的形态指纹）。
+
+    真复选框 / 空占位框的共同形态：墨迹集中在一个近方形的边框上，**中心是空的**，
+    四个角都有墨，且整体是灰阶（彩色的是真图标）。放大镜、刷新、文件夹这类真图标
+    要么中心有墨（图形本体），要么四角没墨（圆环），要么是彩色——三条都过不了。
+    """
+    import numpy as np
+
+    if patch is None or patch.size == 0:
+        return False
+    gray = patch.mean(axis=2)
+    background = float(np.median(gray))
+    ink = np.abs(gray - background) > PLACEHOLDER_INK_TOL
+    if int(ink.sum()) < 8:
+        return False
+    ys, xs = np.where(ink)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    bw, bh = x1 - x0, y1 - y0
+    if min(bw, bh) < 10:
+        return False
+    if max(bw, bh) > PLACEHOLDER_FRAME_ASPECT * min(bw, bh):
+        return False
+    if float(ink[y0:y1, x0:x1].mean()) > PLACEHOLDER_FRAME_FILL:
+        return False
+    cx0, cx1 = x0 + int(bw * 0.32), x0 + int(bw * 0.68)
+    cy0, cy1 = y0 + int(bh * 0.32), y0 + int(bh * 0.68)
+    if float(ink[cy0:cy1, cx0:cx1].mean()) > PLACEHOLDER_FRAME_CENTRE:
+        return False
+    kw, kh = max(2, int(bw * 0.22)), max(2, int(bh * 0.22))
+    corners = (
+        float(ink[y0 : y0 + kh, x0 : x0 + kw].mean()),
+        float(ink[y0 : y0 + kh, x1 - kw : x1].mean()),
+        float(ink[y1 - kh : y1, x0 : x0 + kw].mean()),
+        float(ink[y1 - kh : y1, x1 - kw : x1].mean()),
+    )
+    if sum(1 for value in corners if value >= 0.2) < 4:
+        return False
+    pixels = patch[ink]
+    spread = float((pixels.max(axis=1).astype("int16") - pixels.min(axis=1)).mean())
+    return spread <= PLACEHOLDER_FRAME_CHROMA
+
+
+def hollow_frame_near(ref, box: list[int], *, pad: int = PLACEHOLDER_FRAME_PAD) -> list[int] | None:
+    """在 `ref` 的 ±pad 邻域里找空心方框，返回命中的平移量（找不到返回 None）。"""
+    if ref is None:
+        return None
+    x, y, w, h = (int(v) for v in box)
+    if w < 10 or h < 10:
+        return None
+    height, width = ref.shape[:2]
+    for dy in range(-pad, pad + 1, PLACEHOLDER_FRAME_STRIDE):
+        for dx in range(-pad, pad + 1, PLACEHOLDER_FRAME_STRIDE):
+            sx, sy = x + dx, y + dy
+            if sx < 0 or sy < 0 or sx + w > width or sy + h > height:
+                continue
+            if _is_hollow_frame(ref[sy : sy + h, sx : sx + w]):
+                return [dx, dy]
+    return None
+
+
+def placeholder_stats(gate: dict, ref_img, cur_img) -> dict:
+    """DOM 候选数 → 原图过滤后确认数（闭环的 before/after 都用这个口径）。"""
+    items = [item for item in (gate.get("placeholder_icons") or []) if isinstance(item, dict)]
+    confirmed = filter_placeholder_icons(items, ref_img, cur_img)
+    return {
+        "raw": len(items),
+        "confirmed": len(confirmed),
+        "ignored": max(0, len(items) - len(confirmed)),
+        "items": confirmed,
+    }
+
+
+def _cluster_boxes(boxes: list[list[int]], pad: int = PLACEHOLDER_CLUSTER_PAD) -> list[list[list[int]]]:
+    """把相邻/相碰的候选框并成簇（传递闭包）。一行 12 个复选框就是一簇。"""
+    clusters: list[list[list[int]]] = [[box] for box in boxes]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                if any(_boxes_touch(a, b, pad) for a in clusters[i] for b in clusters[j]):
+                    clusters[i].extend(clusters[j])
+                    clusters.pop(j)
+                    changed = True
+                    break
+            if changed:
+                break
+    return clusters
+
+
+def placeholder_rois(items: list[dict], canvas: tuple[int, int]) -> list[dict]:
+    """确认后的假图标 → 高优先级故障区（950，仅次于 asset-reuse 的 1000）。"""
+    boxes: list[list[int]] = []
+    for item in items or []:
+        box = item.get("box")
+        if isinstance(box, list) and len(box) == 4:
+            boxes.append([int(v) for v in box])
+    result: list[dict] = []
+    for cluster in _cluster_boxes(boxes):
+        union = _union_box(cluster)
+        if union is None:
+            continue
+        result.append(
+            {
+                "box": _expand(union, ROI_CONTEXT_PAD, canvas),
+                "score": PLACEHOLDER_ICON_SCORE,
+                "reason": "placeholder-icon x%d" % len(cluster),
+            }
+        )
+    return result
 
 
 # ── 组件 1：视觉焦点包 ──────────────────────────────────────────────────────
@@ -481,10 +723,17 @@ def build_focus_pack(
     folder.mkdir(parents=True, exist_ok=True)
 
     cooldown = {str(v) for v in (deprioritise or set()) if str(v)}
+    # 假图标：DOM 候选 → 原图逐块复核 → 高优先级故障区（950）。复核放在这里是因为
+    # 只有这一层同时握着 ref 与当前渲染图；`gate` 里带的是未定性的原始候选。
+    placeholder = placeholder_stats(gate, ref_path, render_path)
     fixed_all = [
         {**item, "score": float(item.get("score") or 0)}
-        for item in gate_rois(gate, canvas)
+        for item in (
+            gate_rois(gate, canvas) + placeholder_rois(placeholder["items"], canvas)
+        )
     ]
+    # 按分数定序：asset-reuse(1000) → placeholder-icon(950) → label-overlap(900) → ...
+    fixed_all.sort(key=lambda item: -float(item.get("score") or 0))
     # 只让位**门禁类**：像素热点区不受影响（那是"看起来差"的地方，永远值得看）
     fixed = [item for item in fixed_all if roi_category(item.get("reason")) not in cooldown]
     cooled = [
@@ -575,6 +824,7 @@ def build_focus_pack(
         "count": len(rois),
         "rois": rois,
         "cooled": cooled,
+        "placeholder": placeholder,
         "overview": str(overview) if overview else None,
         "seconds": round(time.time() - started, 2),
     }
@@ -715,6 +965,38 @@ def parse_diagnosis(raw: str) -> list[str]:
     return list(getattr(parse_patches, "_last_diagnosis", []) or [])
 
 
+#: 空输出时的补救提示。模型偶发只回一个空字符串/空白，追加一句"只要 JSON"就能救回来。
+_EMPTY_OUTPUT_NUDGE = (
+    "上一轮你返回了空内容（0 条 patch）。请**只**输出一个 JSON 对象："
+    '{"diagnosis": [...], "patches": [...]}，不要解释、不要省略。'
+    "至少给 1 条能逐字命中源码的 patch；如果确实没有可改之处，"
+    '输出 {"diagnosis": [], "patches": []}。'
+)
+
+
+def is_empty_output(raw: str, ops: list[dict], parse_error: str) -> bool:
+    """是不是"模型什么都没说"（而不是"说了但说错了"）。
+
+    `parse_error == "json-invalid"` / `find-0` 属于**有效但错误的输出**，那要计入
+    patience；空字符串是接口抽风，重试一次比早停划算。
+    """
+    if not str(raw or "").strip():
+        return True
+    return parse_error == "empty-output" and not ops
+
+
+def merge_usage(first: dict | None, second: dict | None) -> dict:
+    """两次调用的 token 记账合并（重试也要算钱）。"""
+    merged = dict(first or {})
+    for key, value in (second or {}).items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            base = merged.get(key)
+            merged[key] = (base if isinstance(base, (int, float)) else 0) + value
+        elif key not in merged:
+            merged[key] = value
+    return merged
+
+
 def _count_occurrences(haystack: str, needle: str) -> int:
     if not needle:
         return 0
@@ -807,6 +1089,9 @@ _LOOP_RULES = """\
 - 图标类视觉**优先用 inline `<svg>`**（必须带 `viewBox`、`width`、`height`，
   描边图加 `fill="none" stroke="currentColor"`）。空方框 `□`、纯色占位块、
   被重复贴了多次的小 `<img>` 都属于这一类。
+- **假图标**（空方框 `□`、纯色方块、`▣ ○ ●` 这类占位字形）必须按原图换成形态与颜色
+  贴合的 inline `<svg>`。但**真正的复选框一个都不许动**——邮件列表勾选列在原图里
+  本来就是空框，把空框换成 svg 对勾会让"已读/未读"语义整个反掉。
 - 同一个 `assets/…` 图片路径全页只许用一次。
 - 修 `canvas-overflow` 时**只收缩真正溢出的那一段**（底部 footer / 空态 / 表格行高）。
   不许改整页的 `gap` / `padding` / `line-height`——那会把上方所有内容一起上移，
@@ -905,6 +1190,19 @@ def build_loop_messages(
         ]
         gate_lines.append("asset_reuse=%s" % "; ".join(reuse))
 
+    # 假图标：只报**原图复核后确认**的（真复选框已经被 filter 放行，不进这里）
+    placeholder = focus.get("placeholder") or {}
+    ph_items = [item for item in (placeholder.get("items") or []) if isinstance(item, dict)]
+    if ph_items:
+        gate_lines.append(
+            "placeholder_icons=%d（DOM 候选 %d，原图复核剔除真复选框 %d）"
+            % (
+                len(ph_items),
+                int(placeholder.get("raw") or 0),
+                int(placeholder.get("ignored") or 0),
+            )
+        )
+
     history_lines: list[str] = []
     for item in history[-2:]:
         history_lines.append(
@@ -920,6 +1218,34 @@ def build_loop_messages(
     )
     prompt += "\n\n## 当前状态\n" + "\n".join(gate_lines)
     prompt += "\n\n## 本轮焦点区（共 %d 块）\n" % len(rois) + ("\n".join(roi_lines) or "- 无")
+    if ph_items:
+        ph_lines = []
+        for item in ph_items[:6]:
+            box = item.get("box") or [0, 0, 0, 0]
+            sample = str(item.get("text") or "").strip()
+            ph_lines.append(
+                "- (%d,%d) %dx%d  kind=%s%s  ref_diff=%.1f"
+                % (
+                    int(box[0]),
+                    int(box[1]),
+                    int(box[2]),
+                    int(box[3]),
+                    item.get("kind") or "?",
+                    ("  text=%s" % sample) if sample else "",
+                    float(item.get("ref_diff") or 0),
+                )
+            )
+        prompt += (
+            "\n\n## 已确认的假图标（共 %d 处，必须换真）\n" % len(ph_items)
+            + "\n".join(ph_lines)
+            + "\n这些坐标在原图里是**有内容的图标**（放大镜/刷新/文件夹/彩色图形），"
+            "当前渲染只画了空方框或纯色块。请对照 1:1 `REF | NOW` 切图，把它们换成"
+            "贴合原图形态与颜色的简洁 inline `<svg>`。\n"
+            "**例外**：邮件列表勾选列那种原图里本来就是空框的真复选框，不要动。"
+        )
+        if len(ph_items) > 6:
+            prompt += "\n（其余 %d 处同类，优先改切图里看得见的那几块）" % (len(ph_items) - 6)
+
     if history_lines:
         prompt += "\n\n## 前几轮发生了什么（别原地打转）\n" + "\n".join(history_lines)
     prompt += "\n\n先看下面这张**全页定位图**（红框=本轮焦点区编号），再看每块的 1:1 左右对照切图。"
@@ -1074,6 +1400,7 @@ def decide(
     *,
     roi_gains: dict | None = None,
     text_info: dict | None = None,
+    placeholder_info: dict | None = None,
 ) -> dict:
     """单调准入判定。返回 `{accept, reason, detail, deltas}`。
 
@@ -1082,6 +1409,10 @@ def decide(
     - **消告警**：真的消掉了 `asset-reuse` / `canvas-overflow` / `nav-missing`，
       且 within30 回退不超过 0.3。
     其它一律回滚——回滚是这套闭环的安全带，不是失败。
+
+    `placeholder_info` 是"确认假图标"的前后数量（`{"before": n, "after": m}`）。
+    它与 `asset-reuse` 走同一条**单调减少**通道：一道 24px 的假图标对全局像素分
+    几乎无影响，按"净提升"判永远是空转回滚。
     """
     best_gate = best.get("gate") or {}
     cand_gate = candidate.get("gate") or {}
@@ -1230,6 +1561,21 @@ def decide(
             % (reuse_before, reuse_after, deltas["within30"]),
             "deltas": deltas,
         }
+
+    # 2b-2) 假图标"单调减少"：与 asset-reuse 同一条通道。
+    #       真复选框已经被原图复核放行，这里减下去的只可能是假图标；而一封 12 行的
+    #       邮件列表要 3 轮才清得完，按"归零"判会把中间的正确进展全回滚掉。
+    if placeholder_info:
+        ph_before = max(0, int(placeholder_info.get("before") or 0))
+        ph_after = max(0, int(placeholder_info.get("after") or 0))
+        if ph_before > ph_after and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+            return {
+                "accept": True,
+                "reason": "accept",
+                "detail": "假图标 %d→%d（within30 %+.2f）"
+                % (ph_before, ph_after, deltas["within30"]),
+                "deltas": deltas,
+            }
 
     # 2c) 局部 ROI 收益：大画布微修的专用通道
     #     「全局涨 0.05」对一枚 24px 图标是天文数字（占画布 0.02%），按全局判永远是
@@ -1389,6 +1735,8 @@ def run_loop(
             )
             break
 
+        # 假图标基线：焦点包里的确认数就是"当前最佳稿"的数目（同一张渲染图复核出来的）
+        ph_before = int((focus.get("placeholder") or {}).get("confirmed") or 0)
         messages = build_loop_messages(
             round_index=index, pack=pack, focus=focus, best=best, history=history
         )
@@ -1416,8 +1764,30 @@ def run_loop(
             )
             stop_reason = "model-error"
             break
-        vlm_seconds = round(time.time() - vlm_started, 2)
         ops, parse_error = parse_patches(raw)
+        # 空输出自动重试一次：模型偶发"0 条 patch + 空 content"，那是接口抽风，
+        # 不是"这页没救了"——直接算进 patience 会提前早停，把后面几轮机会赔掉。
+        empty_retries = 0
+        while (
+            is_empty_output(raw, ops, parse_error) and empty_retries < LOOP_EMPTY_RETRY
+        ):
+            empty_retries += 1
+            try:
+                with thinking_enabled(str(effort or "").strip().lower() != "none"):
+                    retry_raw, retry_usage, retry_info = core.call_vision(
+                        list(messages) + [{"role": "user", "content": _EMPTY_OUTPUT_NUDGE}],
+                        cfg,
+                        max_tokens=max_tokens,
+                        reasoning_effort=effort,
+                        stream=stream,
+                    )
+            except Exception:  # noqa: BLE001 - 重试也失败就按空输出处理
+                break
+            usage = merge_usage(usage, retry_usage)
+            raw, call_info = retry_raw, retry_info
+            ops, parse_error = parse_patches(raw)
+        empty_round = is_empty_output(raw, ops, parse_error)
+        vlm_seconds = round(time.time() - vlm_started, 2)
         diagnosis = parse_diagnosis(raw)
         applied_html = apply_patches(best["html_text"], ops)
 
@@ -1437,13 +1807,23 @@ def run_loop(
             "tokens": usage,
             "finish_reason": call_info.get("finish_reason"),
             "call": call_info,
+            "placeholder": {
+                "raw": int((focus.get("placeholder") or {}).get("raw") or 0),
+                "ignored": int((focus.get("placeholder") or {}).get("ignored") or 0),
+                "confirmed_before": ph_before,
+            },
         }
+        if empty_retries:
+            entry["empty_retries"] = int(empty_retries)
 
         if parse_error or not applied_html["applied"]:
+            detail = parse_error or "没有一条 patch 通过严格匹配"
+            if empty_round:
+                detail = "空输出（已自动重试 %d 次）" % empty_retries
             entry["decision"] = {
                 "accept": False,
                 "reason": "rollback",
-                "detail": parse_error or "没有一条 patch 通过严格匹配",
+                "detail": detail,
                 "deltas": {},
             }
             entry["seconds"] = round(time.time() - round_started, 2)
@@ -1451,10 +1831,13 @@ def run_loop(
             history.append(
                 {
                     "round": index,
-                    "decision": "回滚",
+                    "decision": "空输出" if empty_round else "回滚",
                     "detail": entry["decision"]["detail"],
                 }
             )
+            if empty_round:
+                # 接口抽风不等于"改不动"：不耗 patience，也别把这一轮当成早停证据
+                continue
             patience += 1
             if patience >= EARLY_STOP_PATIENCE:
                 stop_reason = "no-progress"
@@ -1486,8 +1869,16 @@ def run_loop(
             ref_path, Path(str(candidate["browser_png"])), focus.get("rois") or []
         )
         text_info = text_delta(best["html_text"], applied_html["html"], pack)
+        ph_stats = placeholder_stats(
+            candidate["gate"], ref_path, Path(str(candidate["browser_png"]))
+        )
+        ph_after = int(ph_stats.get("confirmed") or 0)
         decision = decide(
-            best, candidate, roi_gains=roi_gains, text_info=text_info
+            best,
+            candidate,
+            roi_gains=roi_gains,
+            text_info=text_info,
+            placeholder_info={"before": ph_before, "after": ph_after},
         )
 
         # 文本护栏拦下时，先摘掉"会挤压文本的 CSS"再试一次：整批否掉会把同一轮里
@@ -1529,11 +1920,20 @@ def run_loop(
                         focus.get("rois") or [],
                     )
                     retry_text = text_delta(best["html_text"], retry_html["html"], pack)
+                    retry_ph = int(
+                        placeholder_stats(
+                            retry_candidate["gate"],
+                            ref_path,
+                            Path(str(retry_candidate["browser_png"])),
+                        ).get("confirmed")
+                        or 0
+                    )
                     retry_decision = decide(
                         best,
                         retry_candidate,
                         roi_gains=retry_gains,
                         text_info=retry_text,
+                        placeholder_info={"before": ph_before, "after": retry_ph},
                     )
                     retry_note = {
                         "dropped_patch_indices": sorted(drop),
@@ -1545,6 +1945,7 @@ def run_loop(
                         roi_gains = retry_gains
                         text_info = retry_text
                         decision = retry_decision
+                        ph_after = retry_ph
                         applied_html = {**applied_html, **retry_candidate["patch"]}
         entry["metrics"] = candidate["metrics"]
         entry["composite"] = composite_score(candidate["metrics"])
@@ -1557,6 +1958,11 @@ def run_loop(
             "canvas_overflow": candidate["gate"].get("canvas_overflow"),
             "nav_missing": candidate["gate"].get("nav_missing"),
             "asset_reuse": candidate["gate"].get("asset_reuse"),
+        }
+        entry["placeholder"] = {
+            **entry["placeholder"],
+            "confirmed_after": ph_after,
+            "removed": max(0, ph_before - ph_after),
         }
         entry["inline_svg"] = {
             "before": int(best.get("inline_svg") or 0),
@@ -1605,7 +2011,7 @@ def run_loop(
             )
 
         print(
-            "[loop] r%d  rois=%d  patch %d/%d  w30=%.2f w15=%.2f  ->  %s（%s）"
+            "[loop] r%d  rois=%d  patch %d/%d  w30=%.2f w15=%.2f  ph %d->%d  ->  %s（%s）"
             % (
                 index,
                 len(entry["rois"] or []),
@@ -1613,13 +2019,18 @@ def run_loop(
                 len(ops),
                 candidate["metrics"].get("within30", 0),
                 candidate["metrics"].get("within15", 0),
+                ph_before,
+                ph_after,
                 "采纳" if decision["accept"] else "回滚",
                 decision["detail"],
             )
         )
 
-        if float(candidate["metrics"].get("within30") or 0) >= EARLY_STOP_W30 and not (
-            candidate["gate"].get("warnings") or []
+        # 假图标没清完也算"还有活没干"：不能因为 within30 高就早早收工
+        if (
+            float(candidate["metrics"].get("within30") or 0) >= EARLY_STOP_W30
+            and not (candidate["gate"].get("warnings") or [])
+            and not ph_after
         ):
             stop_reason = "score-saturated"
             break
@@ -1633,6 +2044,13 @@ def run_loop(
         final_html.write_text(best["html_text"], encoding="utf-8")
         best["html"] = str(final_html)
     best["accepted"] = True
+    # 末态假图标：用胜出稿的渲染图重新复核一次，不受中途回滚的候选影响
+    end_placeholder = placeholder_stats(
+        best.get("gate") or {}, ref_path, Path(str(best.get("browser_png") or ""))
+    )
+    start_placeholder = placeholder_stats(
+        baseline.get("gate") or {}, ref_path, Path(str(baseline.get("browser_png") or ""))
+    )
     for entry in trace:
         entry.setdefault("composite", composite_score(entry.get("metrics") or {}) if entry.get("metrics") else None)
     return {
@@ -1641,6 +2059,11 @@ def run_loop(
         "final_html": str(final_html),
         "stop_reason": stop_reason,
         "accepted_rounds": accepted_rounds,
+        "placeholder": {
+            "baseline": int(start_placeholder.get("confirmed") or 0),
+            "final": int(end_placeholder.get("confirmed") or 0),
+            "raw": int(end_placeholder.get("raw") or 0),
+        },
         "baseline": {
             "metrics": baseline.get("metrics") or {},
             "composite": composite_score(baseline.get("metrics") or {}),

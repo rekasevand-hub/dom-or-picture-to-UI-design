@@ -2523,6 +2523,104 @@ STRUCTURE_JS = """(cfg) => {
   }
   assetReuse.sort((a, b) => b.count - a.count);
 
+  // 假图标雷达：模型画不出图标时留下两类确定性痕迹——
+  //   1) `empty-box`：空壳小方框 / 纯色占位块。12~48px、近似方形、内部无字无图，
+  //      但有可见边框或非透明实心底色（`<div class="ico">` 只有背景色的那种）。
+  //   2) `glyph`：直接拿几何占位字符当图标（`□ ▣ ○ ●`），去空白后只有一个字符。
+  // 必须排除真复选框（`<input type=checkbox|radio>`、`[role=checkbox]`）——邮件列表
+  // 的勾选列在原图里本来就是一排空框，误报会把 12 个真控件当成 12 个假图标。
+  // 这里只做**候选**采集，误伤由 `loop.filter_placeholder_icons` 用原图逐块复核。
+  const PLACEHOLDER_GLYPHS = '□▢■▣◻◼◽◾⬜⬛○●◯▪▫';
+  const pAlpha = (colour) => {
+    const low = String(colour || '').trim().toLowerCase();
+    if (!low) return 0;
+    if (low === 'transparent') return 0;
+    const cut = low.lastIndexOf(',');
+    if (low.indexOf('rgba(') === 0 && cut > 0) {
+      const value = parseFloat(low.slice(cut + 1, low.length - 1));
+      return isNaN(value) ? 1 : value;
+    }
+    return 1;
+  };
+  const pHidden = (el) => {
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return true;
+    return parseFloat(st.opacity || '1') === 0;
+  };
+  const pOverlap = (a, b) => {
+    const ix = Math.max(0, Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]));
+    const iy = Math.max(0, Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]));
+    const inter = ix * iy;
+    if (inter <= 0) return 0;
+    return inter / Math.max(1, a[2] * a[3] + b[2] * b[3] - inter);
+  };
+  const placeholderItems = [];
+  const pPush = (item) => {
+    if (placeholderItems.length >= 60) return;
+    for (const seen of placeholderItems) {
+      if (seen.kind === item.kind && pOverlap(seen.box, item.box) > 0.85) return;
+    }
+    placeholderItems.push(item);
+  };
+  for (const el of document.querySelectorAll('body *')) {
+    if (placeholderItems.length >= 60) break;
+    const name = el.tagName.toLowerCase();
+    if (name === 'input' || name === 'textarea' || name === 'select' || name === 'option') continue;
+    if (name === 'img' || name === 'svg' || name === 'canvas' || name === 'video') continue;
+    if (el.getAttribute('role') === 'checkbox' || el.getAttribute('role') === 'radio') continue;
+    // `<label><input type=checkbox>文案</label>` 这种包装层同样不算假图标
+    if (el.closest('[role="checkbox"],[role="radio"]')) continue;
+    if (el.closest('input[type="checkbox"],input[type="radio"]')) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 12 || rect.height < 12) continue;   // 极小圆点（状态点、分隔点）
+    if (rect.width > 48 || rect.height > 48) continue;   // 大容器、面板、图片位
+    if (rect.right <= 0 || rect.bottom <= 0) continue;
+    if (pHidden(el)) continue;
+    const style = window.getComputedStyle(el);
+    const box = [Math.round(rect.x), Math.round(rect.y),
+                 Math.round(rect.width), Math.round(rect.height)];
+    const raw = (el.textContent || '').replace(/\\s+/g, '');
+    if (el.children.length === 0 && raw.length === 1 && PLACEHOLDER_GLYPHS.indexOf(raw) >= 0) {
+      pPush({
+        kind: 'glyph',
+        text: raw,
+        box: box,
+        style: 'font-size:' + style.fontSize + ';color:' + style.color,
+      });
+      continue;
+    }
+    if (raw) continue;                                   // 有可见文字的不是占位块
+    if (el.querySelector('img,svg')) continue;            // 里面有真图/真 svg
+    // 有子元素就别在父层判：父层是个"套壳"，真正画东西的是子元素。
+    // **伪元素不算"画了东西"**：`::after` 画的放大镜手柄、`::before` 画的键盘按键
+    // 在 Figma 导出里会整段消失，只留一个空方框——那正是这一层要抓的东西。
+    if (el.children.length) continue;
+    const bgImage = String(style.backgroundImage || 'none');
+    if (bgImage && bgImage !== 'none') continue;          // 背景图/渐变是"画了东西"
+    // 「实心底色」或「闭合边框」。**四边必须等宽同色且有 alpha**：
+    // CSS 三角（`border-top:12px solid;border-left:9px transparent`）四边不等宽、
+    // 颜色也不一致，那是一个画好的下拉箭头，不是空壳。
+    const bwSides = [style.borderTopWidth, style.borderRightWidth,
+                     style.borderBottomWidth, style.borderLeftWidth].map((v) => parseFloat(v || '0'));
+    const bcSides = [style.borderTopColor, style.borderRightColor,
+                     style.borderBottomColor, style.borderLeftColor];
+    const uniformFrame = bwSides.every((v) => Math.abs(v - bwSides[0]) < 0.6)
+      && bcSides.every((c) => String(c) === String(bcSides[0]))
+      && bwSides[0] >= 1 && pAlpha(bcSides[0]) >= 0.1;
+    const solidFill = pAlpha(style.backgroundColor) >= 0.05;
+    if (!uniformFrame && !solidFill) continue;
+    const ratio = rect.width / Math.max(1, rect.height);
+    if (ratio < 0.5 || ratio > 2.0) continue;
+    pPush({
+      kind: 'empty-box',
+      text: '',
+      box: box,
+      style: 'bg:' + style.backgroundColor + ';border:' + style.borderTopWidth + ' '
+        + style.borderTopStyle + ';radius:' + style.borderTopLeftRadius,
+    });
+  }
+  placeholderItems.sort((a, b) => (a.box[1] - b.box[1]) || (a.box[0] - b.box[0]));
+
   return {
     visible_elements: visible,
     absolute_elements: absolute,
@@ -2545,6 +2643,8 @@ STRUCTURE_JS = """(cfg) => {
     bottom_clipped_samples: bottomSamples,
     // 同一素材被贴了多次的清单（count > 1）：闭环据此切图并让模型换成 inline svg
     asset_reuse: assetReuse.slice(0, 8),
+    // 假图标候选（空壳小方框 / 纯色占位块 / 占位字形）：闭环拿原图逐块复核后再动手
+    placeholder_icons: {count: placeholderItems.length, items: placeholderItems.slice(0, 60)},
     // 文本截断总量（px）：闭环用它守"文字不许被挤掉"
     text_clip_px: Math.round(textClipPx),
     text_clip_samples: textClipSamples,
@@ -2883,6 +2983,33 @@ def structure_gate(
     if reuse:
         warnings.append("asset-reuse")
 
+    # 假图标候选（DOM 侧）：**只带数据、不记告警**。这些候选里混着原图本来就有的
+    # 真复选框，必须先用原图逐块复核（`loop.filter_placeholder_icons`）才能定性，
+    # 而门禁这一层拿不到原图。把它写进 warnings 会让 `--loop-rounds 0` 的 fast 档
+    # 多出一条永远清不掉的软告警，破坏既有基线。
+    placeholder_raw = structure.get("placeholder_icons") or {}
+    if isinstance(placeholder_raw, dict):
+        placeholder_items = placeholder_raw.get("items") or []
+    elif isinstance(placeholder_raw, list):
+        placeholder_items = placeholder_raw
+    else:
+        placeholder_items = []
+    placeholder_icons = []
+    for item in placeholder_items:
+        if not isinstance(item, dict):
+            continue
+        box = item.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        placeholder_icons.append(
+            {
+                "kind": str(item.get("kind") or "")[:16],
+                "text": str(item.get("text") or "")[:4],
+                "box": [int(v) for v in box],
+                "style": str(item.get("style") or "")[:96],
+            }
+        )
+
     hard_reasons = [reason for reason in reasons if reason in HARD_REASONS]
     soft_reasons = [reason for reason in reasons if reason in SOFT_REASONS]
     return {
@@ -2924,6 +3051,7 @@ def structure_gate(
             }
             for item in reuse
         ][:8],
+        "placeholder_icons": placeholder_icons[:60],
     }
 
 
@@ -3516,6 +3644,7 @@ def _loop_phase(
         "accepted_rounds": result["accepted_rounds"],
         "stop_reason": result["stop_reason"],
         "baseline": result["baseline"],
+        "placeholder": result.get("placeholder") or {},
         "final": {
             "round": winner_round,
             "metrics": final.get("metrics") or {},
