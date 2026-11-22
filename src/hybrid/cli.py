@@ -2,7 +2,7 @@
 """Hybrid 路线的命令行入口与主链接线。
 
 两档预设（产品语义）：
-- `fast`：关思考 + max_tokens=10000 + attempts=3，靠确定性门禁择优（~1.5-2min/页）
+- `fast`：关思考 + max_tokens=14000 + attempts=3，靠确定性门禁择优（~1.5-2min/页）
 - `quality`：reasoning_effort=low + max_tokens=32768 + attempts=2（~7-9min/页）
 
 显式参数永远覆盖预设：`--max-tokens` / `--attempts` / `--reasoning-effort` / `--no-thinking`。
@@ -112,7 +112,7 @@ def resolve_options(
     if loop_max_tokens:
         options["loop_max_tokens"] = int(loop_max_tokens)
     if options["disable_thinking"] and not options["max_tokens"]:
-        # 关思考但没给上限：收口到 10000（防失控写满 32768）
+        # 关思考但没给上限：收口到 14000（防失控写满 32768）
         options["max_tokens"] = core.NO_THINKING_MAX_TOKENS
     options["attempts"] = max(1, int(options["attempts"]))
     return options
@@ -210,6 +210,20 @@ def run_hybrid(
     )
 
 
+def loop_rounds_from_args(args) -> int | None:
+    """`--loop-rounds` 的解析：**没给就是 None**（让预设决定，refine=4）。
+
+    曾经的写法是 `int(getattr(args, "loop_rounds", None) or 0)`：命令行走 `src.main`
+    且不写 `--loop-rounds` 时得到 `0`，而 `resolve_options` 把 0 当"显式覆盖"，
+    `--hybrid-preset refine` 自带的 4 轮会被静默吃掉（冷启动盲测实测：只有 R1、
+    `loop_trace` 为空）。显式 `--loop-rounds 0` 仍然表示"关掉闭环"。
+    """
+    value = getattr(args, "loop_rounds", None)
+    if value is None:
+        return None
+    return max(0, int(value))
+
+
 def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
     """`src.main --route hybrid` 的接线：校验输入 → 跑 → 打印成绩单。"""
     if len(images) != 1:
@@ -243,7 +257,7 @@ def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
             reasoning_effort=getattr(args, "hybrid_reasoning_effort", "") or None,
             no_thinking=True if getattr(args, "hybrid_no_thinking", False) else None,
             resume=bool(getattr(args, "hybrid_reuse", False)),
-            loop_rounds=int(getattr(args, "loop_rounds", None) or 0),
+            loop_rounds=loop_rounds_from_args(args),
             loop_effort=getattr(args, "loop_reasoning_effort", "") or "",
             loop_max_tokens=int(getattr(args, "loop_max_tokens", 0) or 0),
             loop_from_html=getattr(args, "loop_from_html", "") or "",
@@ -319,7 +333,7 @@ def _parser() -> argparse.ArgumentParser:
         "--preset",
         default="",
         choices=["", "fast", "quality", "refine"],
-        help="三档预设：fast=关思考+10000+3次；quality=low+32768+2次；"
+        help="三档预设：fast=关思考+14000+3次；quality=low+32768+2次；"
         "refine=R1 fast + 4 轮自主闭环（默认按显式参数）",
     )
     # Round 2 是"整篇重写"，三轮实测稳定负收益（93.80 / 86.34 / 76.50）且耗时翻倍，
@@ -343,7 +357,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Key 来源：变量名（VISION_API_KEY）或 `.env 文件路径 变量名`；只记录来源，不记录值",
     )
     parser.add_argument(
-        "--max-tokens", type=int, default=0, help="覆盖总输出上限（默认按预设：fast=10000）"
+        "--max-tokens", type=int, default=0, help="覆盖总输出上限（默认按预设：fast=14000）"
     )
     parser.add_argument(
         "--thinking-budget",

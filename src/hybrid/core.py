@@ -70,9 +70,11 @@ HARD_REASONS = {
 }
 SOFT_REASONS = {"canvas-overflow", "nav-missing"}
 SOFT_REASON_PENALTY = 0.75
-# 关思考档的两个止损阀：默认输出上限收口到 10000，正文超过 36000 字符直接掐流。
+# 关思考档的两个止损阀：默认输出上限收口到 14000，正文超过 36000 字符直接掐流。
 # 依据：`none` 档实测出现过 58,749 字符的失控生成，白烧 229s 还被 max_tokens 截断。
-NO_THINKING_MAX_TOKENS = 10000
+# 10000 → 14000：冷启动盲测里 58同城 那种密集门户在 R1 正常写完前就被截断（finish=length，
+# 整份作废）；14000 仍远小于 36000 的失控阀，只是把"正常长稿"和"跑飞"分开。
+NO_THINKING_MAX_TOKENS = 14000
 RUNAWAY_CHARS = 36000
 # 表格识别：连续多少行同列数才当表；列数下限刻意取 3——两列且每行两格，多半是
 # "标签 | 取值"的表单行，不是数据表（FluxWeaver 的表单正是这个形状）。
@@ -84,6 +86,7 @@ TABLE_MIN_COLS = 3
 # 页级桶，按视觉行重新成组。
 MIN_SECTION_AREA_RATIO = 0.02
 
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
 # ── 阶段一：真值资产包（v2：只给结构与文案，**不给逐条坐标**）─────────────────
 #
@@ -1952,7 +1955,7 @@ def call_vision(
     tokens = int(max_tokens or LLM_OPTIONS["max_tokens"] or 0)
     no_think_early = bool(LLM_OPTIONS.get("disable_thinking"))
     if not tokens:
-        # 关思考时默认收口到 10000：没有思考约束的模型容易一路写下去
+        # 关思考时默认收口到 14000：没有思考约束的模型容易一路写下去
         tokens = NO_THINKING_MAX_TOKENS if no_think_early else int(cfg.vision_max_tokens)
     use_stream = LLM_OPTIONS["stream"] if stream is None else bool(stream)
     budget = int(thinking_budget if thinking_budget is not None else LLM_OPTIONS["thinking_budget"])
@@ -3364,8 +3367,8 @@ def score_pair(ref_path: Path, render_path: Path) -> dict:
     from src.app.utils.pixel_metrics import compare_images
     import cv2
 
-    ref = cv2.imread(str(ref_path))
-    new = cv2.imread(str(render_path))
+    ref = imread_unicode(ref_path)
+    new = imread_unicode(render_path)
     if ref is None or new is None:
         return {"error": "unreadable"}
     if new.shape[:2] != ref.shape[:2]:
@@ -3386,14 +3389,14 @@ def _side_by_side(ref_path: Path, other_path: Path, out_path: Path) -> Path:
     import cv2
     import numpy as np
 
-    left = cv2.imread(str(ref_path))
-    right = cv2.imread(str(other_path))
+    left = imread_unicode(ref_path)
+    right = imread_unicode(other_path)
     if right.shape[:2] != left.shape[:2]:
         right = cv2.resize(right, (left.shape[1], left.shape[0]))
     canvas = np.concatenate(
         [left, np.full((left.shape[0], 8, 3), 255, np.uint8), right], axis=1
     )
-    cv2.imwrite(str(out_path), canvas)
+    imwrite_unicode(out_path, canvas)
     return out_path
 
 
@@ -3402,8 +3405,8 @@ def _misalignment_hints(ref_path: Path, render_path: Path, limit: int = 4) -> li
     import cv2
     import numpy as np
 
-    ref = cv2.imread(str(ref_path))
-    new = cv2.imread(str(render_path))
+    ref = imread_unicode(ref_path)
+    new = imread_unicode(render_path)
     if new.shape[:2] != ref.shape[:2]:
         new = cv2.resize(new, (ref.shape[1], ref.shape[0]))
     diff = np.abs(new.astype(np.int16) - ref.astype(np.int16)).max(axis=2)

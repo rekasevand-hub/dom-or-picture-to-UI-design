@@ -34,6 +34,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
+
 from . import core
 
 #: 每轮最多 12 条手术指令。v1 用的是 6：18 次重复贴图要 3 轮才清完，把"修红块 /
@@ -249,7 +251,7 @@ def _as_bgr(image) -> "Any":
         return image
     if image is None:
         return None
-    data = cv2.imread(str(image))
+    data = imread_unicode(image)
     return data
 
 
@@ -478,8 +480,8 @@ def diff_rois(
     import cv2
     import numpy as np
 
-    ref = cv2.imread(str(ref_path))
-    cur = cv2.imread(str(render_path))
+    ref = imread_unicode(ref_path)
+    cur = imread_unicode(render_path)
     if ref is None or cur is None:
         return []
     heat, _ = _diff_heat(ref, cur)
@@ -617,8 +619,8 @@ def write_pair_image(
     import cv2
     import numpy as np
 
-    ref = cv2.imread(str(ref_path))
-    cur = cv2.imread(str(render_path))
+    ref = imread_unicode(ref_path)
+    cur = imread_unicode(render_path)
     if ref is None or cur is None:
         return None
     if ref.shape[:2] != cur.shape[:2]:
@@ -659,7 +661,7 @@ def write_pair_image(
         1,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_path), canvas)
+    imwrite_unicode(out_path, canvas)
     return out_path
 
 
@@ -667,7 +669,7 @@ def write_overview(render_path: Path, boxes: list[list[int]], out_path: Path, *,
     """全页定位缩略图：在当前渲染上画编号红框，告诉模型"这几块在页面哪"。"""
     import cv2
 
-    cur = cv2.imread(str(render_path))
+    cur = imread_unicode(render_path)
     if cur is None:
         return None
     height_px, width_px = cur.shape[:2]
@@ -694,7 +696,7 @@ def write_overview(render_path: Path, boxes: list[list[int]], out_path: Path, *,
             cv2.LINE_AA,
         )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_path), thumb)
+    imwrite_unicode(out_path, thumb)
     return out_path
 
 
@@ -834,8 +836,8 @@ def build_focus_pack(
 def _roi_mean_diff(ref_path: Path, render_path: Path, box: list[int]) -> float:
     import cv2
 
-    ref = cv2.imread(str(ref_path))
-    cur = cv2.imread(str(render_path))
+    ref = imread_unicode(ref_path)
+    cur = imread_unicode(render_path)
     if ref is None or cur is None:
         return 0.0
     if ref.shape[:2] != cur.shape[:2]:

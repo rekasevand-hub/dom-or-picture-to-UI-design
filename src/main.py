@@ -43,6 +43,15 @@ def _build_parser() -> argparse.ArgumentParser:
                              "（先看图再排版，出可编辑 HTML；双档预设见 --hybrid-preset）")
     parser.add_argument("--omni-cv", action="store_true",
                         help=f"等价于 --route {ROUTE_OMNI_CV}；与冲突的 --route 同时出现会报错")
+    # ── 自动路由（--route auto）的显式意图 ──────────────────────────────────
+    parser.add_argument("--prefer-editable", action="store_true",
+                        help="--route auto 时强制走 hybrid：要可编辑 HTML / 原生控件，"
+                             "不追求像素分（截图专用）")
+    parser.add_argument("--prefer-speed", action="store_true",
+                        help="--route auto 时强制走 omni-cv：30s 级像素重建优先，"
+                             "放弃可编辑语义")
+    parser.add_argument("--auto-refine", action="store_true",
+                        help="--route auto 命中 hybrid 时升档 refine（R1 fast + 4 轮自主闭环）")
     parser.add_argument("--fast", action="store_true",
                         help="（已废弃，参数被忽略）DOM 路线恒定 computed style 直出，保留仅为兼容旧脚本")
     parser.add_argument("--enrich", action="store_true",
@@ -81,7 +90,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--hybrid-preset",
         default="fast",
         choices=["fast", "quality", "refine"],
-        help="hybrid 三档：fast=关思考+max_tokens 10000+3 次择优（~1.5-2min/页）；"
+        help="hybrid 三档：fast=关思考+max_tokens 14000+3 次择优（~1.5-2min/页）；"
              "quality=low 思考+32768+2 次（~7-9min/页）；"
              "refine=R1 fast + 3 轮自主闭环（ROI 局部 Patch，不重写整页）",
     )
@@ -229,13 +238,39 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("必须提供 --url 或 --image")
 
     try:
+        # ── 零 Token 自动路由：只对"单张截图"生效（URL 输入仍走 dom）──────────
+        # 判定发生在任何模型调用之前：显式意图（--tool axure / --prefer-*）优先，
+        # 否则按截图的确定性视觉特征分流（见 src/pipeline/auto_router.py）。
+        auto_decision = None
+        if args.route == "auto" and images and not urls:
+            from src.pipeline.auto_router import decide_route, format_decision, persist_decision
+
+            auto_decision = decide_route(
+                images[0],
+                tool=tool,
+                prefer_editable=bool(getattr(args, "prefer_editable", False)),
+                prefer_speed=bool(getattr(args, "prefer_speed", False)),
+                refine=bool(getattr(args, "auto_refine", False)),
+            )
+            for line in format_decision(auto_decision):
+                print(line)
+            if auto_decision.selected_route == "hybrid":
+                args.route = ROUTE_HYBRID
+                if auto_decision.hybrid_preset:
+                    args.hybrid_preset = auto_decision.hybrid_preset
+            else:
+                args.route = ROUTE_OMNI_CV
+
         # hybrid 是独立管线（截图专用），不经过 PreciseAgent 的 dom/omni-cv 分支
         if args.route == ROUTE_HYBRID:
             if urls:
                 parser.error("--route hybrid 只接受 --image（截图）；--url 请用 --route dom")
             from src.hybrid import run_hybrid_from_main
 
-            return run_hybrid_from_main(args, config, tool=tool, images=images)
+            code = run_hybrid_from_main(args, config, tool=tool, images=images)
+            if auto_decision is not None:
+                persist_decision(config.output_dir, auto_decision)
+            return code
 
         # 多输入（N 个 URL / N 张截图）也走 PreciseAgent：它按 §3.1 组装多页。
         if urls or args.route or len(urls) + len(images) > 1:
@@ -252,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
                           image=images[0] if images else None,
                           route=route, tool=tool, pick_crops=args.pick_crops,
                           strict_ir=args.strict_ir)
+            if auto_decision is not None:
+                persist_decision(config.output_dir, auto_decision)
             return 0
 
         agent = ReconstructAgent(config)

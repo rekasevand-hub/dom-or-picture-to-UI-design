@@ -145,7 +145,9 @@ class CVProvider(BaseProvider):
         import easyocr
         from container_borders_v2_4 import detect_boxes as d2
 
-        img_bgr = cv2.imread(ctx.image_path)
+        from src.app.utils.unicode_image import imread_unicode
+
+        img_bgr = imread_unicode(ctx.image_path)
         if img_bgr is None:
             raise FileNotFoundError(f"CV provider 无法读取图片: {ctx.image_path}")
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)

@@ -33,7 +33,9 @@ def annotate_som(graph: dict, output_dir: str) -> dict:
     from src.app.services.structure.graph import assign_ids
 
     assign_ids(graph)
-    img = cv2.imread(graph["image"])
+    from src.app.utils.unicode_image import imread_unicode
+
+    img = imread_unicode(graph["image"])
     if img is None:
         raise FileNotFoundError("无法读取截图: %s" % graph["image"])
     board = img.copy()

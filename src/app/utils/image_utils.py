@@ -11,6 +11,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
+
 try:
     import mss
 except Exception:
@@ -29,7 +31,7 @@ def load_image(path: str | Path) -> np.ndarray:
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"图片不存在: {path}")
-    frame = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    frame = imread_unicode(path, cv2.IMREAD_COLOR)
     if frame is None:
         raise ValueError(f"无法读取图片: {path}")
     return frame
@@ -38,7 +40,7 @@ def load_image(path: str | Path) -> np.ndarray:
 def save_image(frame: np.ndarray, path: Path) -> None:
     """保存 OpenCV BGR 图像到文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(path), frame)
+    imwrite_unicode(path, frame)
     logger.info(f"图像已保存: {path}")
 
 

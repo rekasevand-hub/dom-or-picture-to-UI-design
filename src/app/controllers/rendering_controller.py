@@ -1,6 +1,9 @@
 """渲染控制器：把 DesignSpec 输出到目标原型工具。"""
 from __future__ import annotations
 
+import base64
+import logging
+from pathlib import Path
 from typing import Any
 
 from src.app.services.contracts import DeliveryProfile
@@ -13,6 +16,56 @@ from src.app.services.delivery.runtime_delivery import (
 )
 from src.app.services.rendering import build_adapter
 from src.config import Config
+
+logger = logging.getLogger(__name__)
+
+
+def _capture_root_frame(adapter) -> None:
+    """为"画完再导出"做准备：记下根画板 id，并把 `flush()` 的空实现挂上。
+
+    - `render_design` 把根画板 id 留在局部变量里，不写回 adapter；导出只能自己抓。
+      只包一层 `create_frame`（第一个被创建的就是根画板），不碰任何绘制逻辑。
+    - `render_design` 末尾会 `flush()`，Figma 适配器的 flush 会**断开连接**；导出必须
+      在这之后发生，所以这里先把 flush 置空（与 `figma_score._KeepAliveAdapter` 同一手法），
+      连接由外层的 `finally: adapter.disconnect()` 统一关。
+    """
+    original = adapter.create_frame
+
+    def _create_frame(spec):
+        node_id = original(spec)
+        if node_id and not getattr(adapter, "_root_frame_id", None):
+            adapter._root_frame_id = node_id
+        return node_id
+
+    adapter.create_frame = _create_frame
+    adapter.flush = lambda: None
+
+
+def _export_figma_png(adapter, output_dir) -> dict[str, Any] | None:
+    """把刚画好的画板导出成 `<output_dir>/figma/export.png`。
+
+    为什么要补这一层：`render_design()` 只往 Figma 里画，**不导出**。hybrid 路线自己
+    有 `export_figma()`，而 `--route omni-cv --tool figma` / `--route dom --tool figma`
+    走这里时只画画板，用户拿不到真机图（冷启动盲测里踩过）。这里复用适配器已有的
+    `export_frame`，不改任何重建/绘制算法。
+    """
+    frame_id = getattr(adapter, "_root_frame_id", None)
+    if not frame_id or not hasattr(adapter, "_send"):
+        return None
+    try:
+        payload = adapter._send("export_frame", {"nodeId": frame_id, "scale": 1})
+    except Exception as exc:  # noqa: BLE001 - 导出失败不该把已经画好的稿子带崩
+        logger.warning("Figma 画板导出失败：%s: %s", type(exc).__name__, exc)
+        return None
+    encoded = str((payload or {}).get("base64") or "")
+    if not encoded:
+        logger.warning("Figma 导出没有返回 PNG 字节（frame=%s）", frame_id)
+        return None
+    target = Path(output_dir) / "figma" / "export.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(base64.b64decode(encoded))
+    print("[emit] figma export -> %s" % target)
+    return {"path": str(target), "bytes": target.stat().st_size, "frame_id": frame_id}
 
 
 class RenderingController:
@@ -58,7 +111,13 @@ class RenderingController:
         adapter = build_adapter(tool, self.config)
         adapter.connect()
         try:
+            # 只有 Figma 画板能导出真机图；axure 走 .rp，不在这里。
+            export_hook = tool == "figma" and hasattr(adapter, "_send")
+            if export_hook:
+                _capture_root_frame(adapter)
             adapter.render_design(design)
+            if export_hook:
+                _export_figma_png(adapter, self.config.output_dir)
         finally:
             adapter.disconnect()
         return bundle
