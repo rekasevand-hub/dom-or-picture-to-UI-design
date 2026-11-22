@@ -238,11 +238,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("必须提供 --url 或 --image")
 
     try:
-        # ── 零 Token 自动路由：只对"单张截图"生效（URL 输入仍走 dom）──────────
+        # ── 零 Token 自动路由：只对"单张截图"生效（URL / 多图仍走原路径）────────
         # 判定发生在任何模型调用之前：显式意图（--tool axure / --prefer-*）优先，
         # 否则按截图的确定性视觉特征分流（见 src/pipeline/auto_router.py）。
         auto_decision = None
-        if args.route == "auto" and images and not urls:
+        if args.route == "auto" and len(images) == 1 and not urls:
             from src.pipeline.auto_router import decide_route, format_decision, persist_decision
 
             auto_decision = decide_route(
