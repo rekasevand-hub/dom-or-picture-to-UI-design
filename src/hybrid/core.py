@@ -59,6 +59,17 @@ TEXT_COVERAGE_MIN = 0.60
 # 其余只记 warning（轻微压边很常见，不该一票否决）。
 LABEL_OVERLAP_HARD_RATIO = 0.5
 LABEL_OVERLAP_HARD_AREA = 1200
+# 门禁原因分级：硬失败是"这份稿子不能用"，软失败只是"有瑕疵"。
+# 择优时硬失败仍一票否决；软失败只扣分，不再无条件压倒分数更高的候选。
+HARD_REASONS = {
+    "aborted-runaway",
+    "output-truncated",
+    "absolute-ratio",
+    "text-coverage",
+    "label-overlap",
+}
+SOFT_REASONS = {"canvas-overflow", "nav-missing"}
+SOFT_REASON_PENALTY = 0.75
 # 关思考档的两个止损阀：默认输出上限收口到 10000，正文超过 36000 字符直接掐流。
 # 依据：`none` 档实测出现过 58,749 字符的失控生成，白烧 229s 还被 max_tokens 截断。
 NO_THINKING_MAX_TOKENS = 10000
@@ -466,6 +477,117 @@ def _detect_table(items: list[dict], canvas: tuple[int, int]):
     return table, consumed
 
 
+HEADER_ONLY_MIN_COLS = 5
+
+
+def _detect_header_only_table(
+    items: list[dict], canvas: tuple[int, int], texts: list[dict] | None = None
+) -> tuple[dict, list[dict]] | None:
+    """只有表头的空表（`rows: []`）。
+
+    holdout_erp 底部就是"一行表头 + 一大片空态"，旧逻辑要求 ≥4 行同列数才算表，
+    于是 `table_count=0`，模型自己编表头，出现 `免备料品↑ / 虚拟件↑` 这种错乱。
+    判据全是确定性的：≥5 个等高短标题、横跨 ≥50% 画布宽、位于画布下半部、
+    正下方 300px 内几乎没有别的文字（空态区）。
+    """
+    width, height = float(canvas[0]), float(canvas[1])
+    rows = _cluster_rows(items)
+    if not rows:
+        return None
+    pool = texts if texts is not None else items
+    for row in rows:
+        cells = row["items"]
+        if len(cells) < HEADER_ONLY_MIN_COLS:
+            continue
+        if row["centre"] < height * 0.45:
+            continue
+        heights = sorted(float(cell["box"][3]) for cell in cells)
+        median_h = heights[len(heights) // 2] or 1.0
+        if max(heights) > median_h * 1.45 or min(heights) < median_h * 0.6:
+            continue
+        texts_only = [str(cell["text"]).strip() for cell in cells]
+        if any(len(text) > 10 or not text for text in texts_only):
+            continue
+        left = min(float(cell["box"][0]) for cell in cells)
+        right = max(float(cell["box"][0]) + float(cell["box"][2]) for cell in cells)
+        if right - left < width * 0.5:
+            continue
+        # 列间距要均匀（表头才有的节奏），避免把一排导航胶囊当成表头
+        centres = sorted(float(cell["box"][0]) + float(cell["box"][2]) / 2.0 for cell in cells)
+        gaps = [b - a for a, b in zip(centres, centres[1:])]
+        if gaps:
+            median_gap = sorted(gaps)[len(gaps) // 2] or 1.0
+            if max(gaps) > median_gap * 2.2:
+                continue
+        bottom = max(float(cell["box"][1]) + float(cell["box"][3]) for cell in cells)
+        below = [
+            item
+            for item in pool
+            if bottom + 4 < float(item["box"][1]) < min(height, bottom + 300)
+        ]
+        if len(below) > 2:
+            continue
+        starts = [float(cell["box"][0]) for cell in cells]
+        ends = [float(cell["box"][0]) + float(cell["box"][2]) for cell in cells]
+        widths = [max(24.0, ends[i] - starts[i]) for i in range(len(cells))]
+        total = sum(widths) or 1.0
+        table = {
+            "columns": texts_only,
+            "rows": [],
+            "row_count": 0,
+            "column_count": len(texts_only),
+            "col_pct": [round(w / total * 100.0, 1) for w in widths],
+            "empty": True,
+        }
+        return table, list(cells)
+    return None
+
+
+EMPTY_STATE_WORDS = ("暂无数据", "暂无内容", "暂无记录", "无数据", "No data", "No Data")
+
+
+def _detect_empty_table(
+    texts: list[dict], containers: list[dict], canvas: tuple[int, int]
+) -> tuple[dict, list[dict]] | None:
+    """只有空态、OCR 又没读到表头的空表。
+
+    holdout_erp 的表头是极浅的灰字，OCR 一条都没抓到，`table_count=0`，
+    模型于是用 div 拼表头、列宽各写各的。这里退一步：只认"空态文案 + 它所在的
+    大容器"，告诉模型"这是个空表、区域多大"，**列名让模型从图里读**（不编造）。
+    """
+    width, height = float(canvas[0]), float(canvas[1])
+    for item in texts:
+        text = str(item.get("text") or "").strip()
+        if text not in EMPTY_STATE_WORDS and not any(
+            word in text for word in EMPTY_STATE_WORDS
+        ):
+            continue
+        x, y, w, h = (float(v) for v in item["box"])
+        host = None
+        for node in containers:
+            bx, by, bw, bh = (float(v) for v in node["bbox"])
+            if bx <= x and by <= y and x + w <= bx + bw and y + h <= by + bh:
+                if bw >= width * 0.55 and bh >= height * 0.12:
+                    if host is None or bw * bh < host[2] * host[3]:
+                        host = [bx, by, bw, bh]
+        if host is None:
+            continue
+        return (
+            {
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+                "column_count": 0,
+                "col_pct": [],
+                "empty": True,
+                "region": [int(round(host[2])), int(round(host[3]))],
+                "note": "空表：表头列名从图里读，不要编造；不要用 div 冒充表格",
+            },
+            [item],
+        )
+    return None
+
+
 def _band_is_table(band: list[dict], count: int, canvas: tuple[int, int]) -> bool:
     lefts = [min(float(it["box"][0]) for it in row["items"]) for row in band]
     rights = [max(float(it["box"][0]) + float(it["box"][2]) for it in row["items"]) for row in band]
@@ -495,15 +617,102 @@ def _band_is_table(band: list[dict], count: int, canvas: tuple[int, int]) -> boo
     return True
 
 
+def _column_ink_coverage(image, x0: int, x1: int, y0: int, y1: int, background) -> float:
+    """某一列区间里"与主底色明显不同"的行占比（用来找通高侧栏）。"""
+    import numpy as np
+
+    zone = image[y0:y1, x0:x1]
+    if zone.size == 0:
+        return 0.0
+    diff = np.abs(zone.astype(np.int16) - np.array(background, dtype=np.int16)).max(axis=2)
+    return float((diff > 24).mean())
+
+
+def _detect_sidebar_pixels(image, canvas: tuple[int, int], topbar_h: int):
+    """容器层没识别出侧栏时的**像素兜底**（深色/带高亮条的侧栏常整块糊成一片）。
+
+    判据：从 x=0 起连续若干列的"非底色像素占比"都 > 0.55，且宽度 40~45% 画布宽。
+    返回 `(width, background, [x,y,w,h])` 或 `None`。
+    """
+    import numpy as np
+
+    height, width = image.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    y0 = max(0, int(topbar_h))
+    if height - y0 < height * 0.3:
+        y0 = 0
+    body = image[y0:height, int(width * 0.5) :]
+    if body.size == 0:
+        return None
+    background = [int(v) for v in np.median(body.reshape(-1, 3), axis=0)]
+    limit = int(width * 0.45)
+    run = 0
+    best = 0
+    step = 2
+    for x in range(0, limit, step):
+        coverage = _column_ink_coverage(image, x, x + step, y0, height, background)
+        if coverage > 0.55:
+            run += step
+            best = max(best, run)
+        else:
+            if run >= 40:
+                break
+            run = 0
+    if best < 40:
+        return None
+    zone = image[y0:height, 0:best]
+    colour = [int(v) for v in np.median(zone.reshape(-1, 3), axis=0)]
+    return int(best), "#%02x%02x%02x" % tuple(colour), [0, int(y0), int(best), int(height - y0)]
+
+
+def _detect_topbar_pixels(image, canvas: tuple[int, int], sidebar_w: int):
+    """容器层没识别出顶栏时的像素兜底：从 y=0 起连续"整行异色"的横带。"""
+    import numpy as np
+
+    height, width = image.shape[:2]
+    x0 = max(0, int(sidebar_w))
+    if width - x0 < width * 0.3:
+        x0 = 0
+    body = image[int(height * 0.4) :, x0:]
+    if body.size == 0:
+        return None
+    background = [int(v) for v in np.median(body.reshape(-1, 3), axis=0)]
+    limit = int(height * 0.22)
+    run = 0
+    best = 0
+    step = 2
+    for y in range(0, limit, step):
+        band = image[y : y + step, x0:width]
+        diff = np.abs(band.astype(np.int16) - np.array(background, dtype=np.int16)).max(axis=2)
+        if float((diff > 24).mean()) > 0.55:
+            run += step
+            best = max(best, run)
+        else:
+            if run >= 24:
+                break
+            run = 0
+    if best < 24:
+        return None
+    zone = image[0:best, x0:width]
+    colour = [int(v) for v in np.median(zone.reshape(-1, 3), axis=0)]
+    return int(best), "#%02x%02x%02x" % tuple(colour), [int(x0), 0, int(width - x0), int(best)]
+
+
 def _macro_layout(containers: list[dict], canvas: tuple[int, int], image) -> dict:
-    """顶层骨架：只到"侧栏多宽 / 顶栏多高 / 主内容区起止"，不下钻到子元素。"""
+    """顶层骨架：侧栏/顶栏尺寸 + **外壳拓扑**（顶栏横跨整幅 vs 侧栏通高）。
+
+    `shell_mode` 是这一轮补的：AtomGit 原图是"全宽顶栏在上、侧栏从顶栏下沿开始"，
+    之前只给了 sidebar/topbar 两个数，模型默认画成"通高侧栏在左"，于是左上角品牌块
+    被右挤一条侧栏宽、右列被画布裁掉。拓扑必须显式告诉模型，不能让它猜。
+    """
     width, height = float(canvas[0]), float(canvas[1])
     sidebar = None
     topbar = None
     rest: list[dict] = []
     for node in containers:
         x, y, w, h = (float(v) for v in node["bbox"])
-        if sidebar is None and x <= width * 0.02 and w <= width * 0.40 and h >= height * 0.5:
+        if sidebar is None and x <= width * 0.02 and w <= width * 0.40 and h >= height * 0.45:
             sidebar = node
             continue
         if topbar is None and y <= height * 0.02 and h <= height * 0.20 and w >= width * 0.55:
@@ -511,24 +720,48 @@ def _macro_layout(containers: list[dict], canvas: tuple[int, int], image) -> dic
             continue
         rest.append(node)
 
+    sbox = [int(v) for v in sidebar["bbox"]] if sidebar is not None else None
+    tbox = [int(v) for v in topbar["bbox"]] if topbar is not None else None
+    s_bg = _dominant_colour(image, sbox) if sbox else ""
+    t_bg = _dominant_colour(image, tbox) if tbox else ""
+
+    # 像素兜底：深色/高亮条侧栏在容器层经常整块糊成一片（holdout_erp 实测 sidebar=null）
+    if sbox is None:
+        found = _detect_sidebar_pixels(image, canvas, tbox[3] if tbox else 0)
+        if found:
+            s_width, s_bg, sbox = found
+    if tbox is None:
+        found = _detect_topbar_pixels(image, canvas, sbox[2] if sbox else 0)
+        if found:
+            t_height, t_bg, tbox = found
+
     macro: dict[str, Any] = {}
-    if sidebar is not None:
-        box = [int(v) for v in sidebar["bbox"]]
-        macro["sidebar"] = {
-            "width": int(round(float(sidebar["bbox"][2]))),
-            "background": _dominant_colour(image, box),
-        }
-    if topbar is not None:
-        box = [int(v) for v in topbar["bbox"]]
-        macro["topbar"] = {
-            "height": int(round(float(topbar["bbox"][3]))),
-            "background": _dominant_colour(image, box),
-        }
+    if sbox is not None:
+        macro["sidebar"] = {"width": int(sbox[2]), "background": s_bg}
+    if tbox is not None:
+        macro["topbar"] = {"height": int(tbox[3]), "background": t_bg}
+
+    # 外壳拓扑：顶栏是否横跨整幅画布（含侧栏左沿上方）
+    shell_mode = "plain"
+    if tbox is not None and tbox[0] <= width * 0.02 and tbox[2] >= width * 0.9:
+        shell_mode = "header-top"
+    elif sbox is not None and sbox[1] <= height * 0.02 and sbox[3] >= height * 0.9:
+        shell_mode = "sidebar-full"
+    elif tbox is not None:
+        shell_mode = "header-top"
+    elif sbox is not None:
+        shell_mode = "sidebar-full"
+    macro["shell_mode"] = shell_mode
 
     content = None
     for node in rest:
         w, h = float(node["bbox"][2]), float(node["bbox"][3])
         if w * h >= width * height * 0.30:
+            # 只认"贴着外壳下沿开始"的大块：ERP 里最大的块是底部表格区（y≈647），
+            # 拿它当主内容会把"主区从 647 开始"写进提示词，整页骨架直接错。
+            top_limit = (tbox[3] if tbox else 0) + height * 0.25
+            if float(node["bbox"][1]) > top_limit:
+                continue
             content = node
             break
     if content is not None:
@@ -541,16 +774,20 @@ def _macro_layout(containers: list[dict], canvas: tuple[int, int], image) -> dic
         }
     else:
         left = 0
-        if sidebar is not None:
-            left = int(round(float(sidebar["bbox"][0]) + float(sidebar["bbox"][2])))
-        top = 0
-        if topbar is not None:
-            top = int(round(float(topbar["bbox"][1]) + float(topbar["bbox"][3])))
+        if shell_mode == "sidebar-full" and sbox is not None:
+            left = int(sbox[2])
+        top = int(tbox[3]) if tbox is not None else 0
         macro["content"] = {"left": left, "top": top, "right": int(width), "bottom": int(height)}
 
-    if sidebar is not None:
+    # 拓扑与内容盒必须自洽：header-top 时主区从 x=0 起（侧栏在顶栏下方另算）
+    if shell_mode == "header-top" and sbox is not None:
+        macro["content"]["left"] = 0
+    if shell_mode == "sidebar-full" and sbox is not None:
+        macro["content"]["left"] = int(sbox[2])
+
+    if sidebar is not None or sbox is not None:
         macro["main_axis"] = "sidebar-left"
-    elif topbar is not None:
+    elif topbar is not None or tbox is not None:
         macro["main_axis"] = "topbar"
     else:
         macro["main_axis"] = "plain"
@@ -1141,14 +1378,18 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
 
     used: set[int] = set()
     sections: list[dict] = []
-    detected = _detect_table(texts, canvas)
+    detected = (
+        _detect_table(texts, canvas)
+        or _detect_header_only_table(texts, canvas, texts)
+        or _detect_empty_table(texts, containers, canvas)
+    )
     if detected:
         table, members = detected
         used.update(id(it) for it in members)
         sections.append(
             {
                 "_sort": min(float(it["box"][1]) for it in members),
-                "section": "数据表格",
+                "section": "数据表格" if not table.get("empty") else "空表（仅表头）",
                 "role": "table",
                 "table": table,
             }
@@ -1334,7 +1575,8 @@ ROUND1_RULES = """硬性约束（违反任意一条都算失败）：
 __RULER_RULE__
 
 【布局：必须用 flex / grid / table 真排版】
-4. 页面骨架：
+4. 页面骨架（外壳拓扑 = __SHELL_MODE__）：
+__SHELL_RULE__
 __SIDEBAR_RULE__
 __TOPBAR_RULE__
 __COLUMNS_RULE__
@@ -1358,6 +1600,8 @@ __COLUMNS_RULE__
    `<colgroup><col style="width:28%"><col style="width:14%">…</colgroup>` 按表格自带的
    `col_pct` 分配（每个 col 的宽度 = 该列 col_pct），
    单元格 `overflow:hidden`。**严禁**表格比画布宽（会右溢被裁）。
+   若某 table 节点 `empty:true`：仍然要画 `<table>`——表头列名**从图里逐字读**，
+   不要编造、不要用 div 拼；表体放一行空态（`暂无数据`），列数按图上竖线等分。
 10. 全页每个区块**只画一次**：不许把卡片区、表格、按钮行在页面底部再画一遍
    （重复块会把内容撑到画布外，底部被裁掉）。
 10b. **紧凑元素不许意外折行**：侧栏导航项、顶栏链接、标签、按钮统一
@@ -1376,6 +1620,9 @@ __COLUMNS_RULE__
 12. 搜索框 `<input type="search">`；表单输入 `<input>` / `<textarea>`；按钮 `<button>`；
     数据表 `<table><thead><tr><th>…</th></tr></thead><tbody><tr><td>…</td></tr></tbody></table>`。
     **禁止**用 `<div>` 冒充按钮 / 输入框 / 表格单元格。
+    **凡图上有搜索框或主操作按钮（写邮件 / 登录 / 新建 / 搜索 / 提交 / 保存），
+    必须落成原生 `<input>` / `<button>`**——哪怕它只包着一张图标；图标做 `<img>`，
+    控件本体仍要是 `<button>`。下拉用 `<select>`，多行输入用 `<textarea>`。
 
 【文案与素材】
 13. 文案逐字取自 `content_outline`，不得改写、不得编造；同一段文案**只出现一次**。
@@ -1383,6 +1630,8 @@ __COLUMNS_RULE__
     放左上角、按 `width/height` 原尺寸，别拉伸；其余按 `placement` 摆位。
     **每个 `assets` 路径全页最多使用一次**（同一张图贴两处＝错）；
     徽章/折扣章**不要**贴图，用 CSS 画；按钮里的箭头直接用文本 `→`，不要用素材图。
+    **带数字/文案的彩色胶囊（如 `19 个新会话`、`推广`、`置顶`）必须用文字 + 背景色实现，
+    严禁退化成无字实心色块**；抠图没覆盖到的小图标，宁可画 CSS 形状或省略，也不要拿碎图画纯色方块。
     **禁止**用色块或假 SVG 替代真实素材，更**禁止**把素材拉伸成整页背景。
 15. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
     `'Noto Sans SC','Open Sans','Microsoft YaHei',sans-serif`。
@@ -1432,17 +1681,38 @@ def _rules_for(canvas: dict, macro: dict) -> str:
         scale_note = ""
     ruler_rule += scale_note
 
+    shell_mode = str(macro.get("shell_mode") or "")
+    if shell_mode == "header-top":
+        shell_rule = (
+            "   - **顶栏横跨整幅画布**（左上角品牌块在侧栏正上方）：\n"
+            "     `body>.app{display:flex;flex-direction:column}` → `<header>` 宽 100% →\n"
+            "     `<div class=\"body-row\">{display:flex;flex:1;min-height:0}` 里放侧栏 + 主区。\n"
+            "     **严禁**把侧栏做成通高——那会把左上角品牌块右挤一条侧栏宽，右列被画布裁掉。\n"
+            "     侧栏高度 = 画布高 − 顶栏高，从顶栏下沿开始。"
+        )
+    elif shell_mode == "sidebar-full":
+        shell_rule = (
+            "   - **侧栏通高在左**（从 y=0 到底）：`.app{display:flex}` → `<aside>` 通高 →\n"
+            "     `<main>{display:flex;flex-direction:column;flex:1;min-width:0}`，主区第一行才是顶栏。\n"
+            "     顶栏**只覆盖主区宽度**，不要横跨侧栏上方。"
+        )
+    else:
+        shell_rule = "   - 本页没有稳定的顶栏/侧栏外壳，按图中实际分块排。"
+
     if sidebar:
+        position = "顶栏下沿开始" if shell_mode == "header-top" else "从 y=0 通高"
+        row_class = ".body-row" if shell_mode == "header-top" else "body>.app"
         sidebar_rule = (
-            f"   - 左侧有 {sidebar}px 宽侧栏：`body>.app{{display:flex}}`，"
+            f"   - 左侧有 {sidebar}px 宽侧栏（{position}）：`{row_class}{{display:flex}}`，"
             f"侧栏 `flex:0 0 {sidebar}px`，主区 `flex:1;min-width:0`（别忘了 min-width:0，"
             f"否则表格会把主区撑破）。"
         )
     else:
         sidebar_rule = "   - 本页没有侧栏，不要凭空加一条。"
     if topbar:
+        scope = "横跨整幅画布" if shell_mode == "header-top" else "只在主区上方"
         topbar_rule = (
-            f"   - 顶栏是主区最上面的一行（高约 {topbar}px，`display:flex;align-items:center`），"
+            f"   - 顶栏{scope}（高约 {topbar}px，`display:flex;align-items:center`），"
             f"不要用绝对定位压住下面的内容。"
         )
     else:
@@ -1466,6 +1736,8 @@ def _rules_for(canvas: dict, macro: dict) -> str:
         ("__CONTENT_TOP__", str(content_top)),
         ("__CONTENT_BOTTOM__", str(content_bottom)),
         ("__CONTENT_H__", str(max(0, content_bottom - content_top))),
+        ("__SHELL_MODE__", shell_mode or "plain"),
+        ("__SHELL_RULE__", shell_rule),
         ("__SIDEBAR_RULE__", sidebar_rule),
         ("__TOPBAR_RULE__", topbar_rule),
         ("__COLUMNS_RULE__", columns_rule),
@@ -2335,6 +2607,35 @@ def sidebar_rows_pixel(image, canvas: tuple[int, int], macro: dict) -> int:
     return min(12, len(best) + 1)
 
 
+NAV_NOISE_PREFIXES = "广AaIiJjLl1|丨"
+
+
+def _clean_nav_label(text: str) -> str:
+    """去掉图标紧贴文字时被 OCR 粘进来的孤立噪点前缀。
+
+    `广配方管理` → `配方管理`、`A报警管理` → `报警管理`。
+    只在前缀是**单个孤立字符**、且去掉后仍是 ≥3 字的 CJK 词时才动。
+    """
+    value = str(text or "").strip()
+    if len(value) >= 4:
+        head, rest = value[0], value[1:]
+        rest_cjk = sum(1 for ch in rest if "\u4e00" <= ch <= "\u9fff")
+        if head in NAV_NOISE_PREFIXES and rest_cjk >= 3 and rest_cjk >= len(rest) - 1:
+            return rest.strip()
+    return value
+
+
+def _nav_present(label: str, body: str) -> bool:
+    """导航项是否出现在 DOM 文本里（容忍 OCR 粘上去的 1~2 个噪点前缀）。"""
+    candidates = [label]
+    if len(label) >= 4:
+        candidates.extend([label[1:], label[2:]])
+    return any(
+        len(candidate) >= 2 and _normalise_text(candidate) in body
+        for candidate in candidates
+    )
+
+
 def nav_expectations(pack: dict, texts: list[dict]) -> dict:
     """导航完整性核对清单（确定性，无模型）。
 
@@ -2363,6 +2664,9 @@ def nav_expectations(pack: dict, texts: list[dict]) -> dict:
                     continue
                 # 纯拉丁的长串是品牌字标（TETUORUTO），模型会画成图，不该算导航
                 if not any("\u4e00" <= ch <= "\u9fff" for ch in text) and len(text) > 6:
+                    continue
+                text = _clean_nav_label(text)
+                if len(text) < 2:
                     continue
                 if text not in labels:
                     labels.append(text)
@@ -2397,10 +2701,12 @@ def nav_expectations(pack: dict, texts: list[dict]) -> dict:
                 else:
                     merged.append((centre, list(bucket)))
             sidebar_rows = max(len(bucket) for _centre, bucket in merged)
-    # 像素兜底与 OCR 取更稳值：像素数只允许在 OCR 基础上 +2 以内（防图标被当成行）
+    # 像素兜底与 OCR 取更稳值：**取较小值**当"至少要有几行"。
+    # 多级侧栏里分组标题/子菜单会把 OCR 计数抬得很高（AtomGit 13 vs 实际渲染 25），
+    # 用较小值当上界才不会误杀；FluxWeaver 的 OCR=4 / 像素=4 仍能抓住丢 `PC端`（4→3）。
     pixel_rows = int((pack.get("meta") or {}).get("sidebar_rows_pixel") or 0)
-    if pixel_rows > sidebar_rows:
-        sidebar_rows = min(pixel_rows, sidebar_rows + 2)
+    if pixel_rows >= 2:
+        sidebar_rows = min(sidebar_rows, pixel_rows) if sidebar_rows else pixel_rows
     return {
         "labels": labels[:12],
         "sidebar_rows": int(sidebar_rows),
@@ -2467,7 +2773,7 @@ def structure_gate(
     nav_count = {}
     if nav_list or sidebar_rows:
         body = _normalise_text(str(structure.get("body_text") or ""))
-        missing_nav = [label for label in nav_list if _normalise_text(label) not in body]
+        missing_nav = [label for label in nav_list if not _nav_present(label, body)]
         sidebar_texts = int(structure.get("sidebar_text_count") or 0)
         if sidebar_rows:
             nav_count = {"expected": sidebar_rows, "actual": sidebar_texts}
@@ -2490,9 +2796,13 @@ def structure_gate(
     elif overlaps:
         warnings.append("label-overlap")
 
+    hard_reasons = [reason for reason in reasons if reason in HARD_REASONS]
+    soft_reasons = [reason for reason in reasons if reason in SOFT_REASONS]
     return {
         "ok": not reasons,
         "reasons": reasons,
+        "hard_reasons": hard_reasons,
+        "soft_reasons": soft_reasons,
         "warnings": warnings,
         "absolute_ratio": round(ratio, 3),
         "absolute_elements": int(structure.get("absolute_elements") or 0),
@@ -2725,20 +3035,33 @@ def ref_path_for(out_dir: Path) -> Path:
 
 
 def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
-    """门禁优先、告警次之、分数再次。返回 (胜出稿, 是否至少有一份过门禁)。"""
-    usable = [entry for entry in entries if (entry.get("gate") or {}).get("ok")]
-    pool = usable or entries
+    """硬失败一票否决；软失败只扣分，不再无条件压倒分数更高的候选。
+
+    旧策略是"只要有稿子过门禁，就只在过门禁的里面挑"。OOD 实测这条会主动降分：
+    AtomGit 的 r1a1/r1a2 只是轻微超框（85.11 / 85.67），却因为 r1a3 干干净净
+    （85.10）而被整体排除，最后选了最低分。
+    """
+    def hard(entry: dict) -> list[str]:
+        gate = entry.get("gate") or {}
+        return list(gate.get("hard_reasons") or [])
+
+    def soft_count(entry: dict) -> int:
+        gate = entry.get("gate") or {}
+        return len(gate.get("soft_reasons") or [])
+
+    clean = [entry for entry in entries if not hard(entry)]
+    pool = clean or entries
     winner = max(
         pool,
         key=lambda entry: (
-            # 告警越少越好（`label-overlap` 这类轻微交叠只扣优先级，不一票否决）
+            entry["metrics"].get("within30", 0) - SOFT_REASON_PENALTY * soft_count(entry),
             -len((entry.get("gate") or {}).get("warnings") or []),
             entry["metrics"].get("within30", 0),
         ),
     )
     for entry in entries:
         entry["accepted"] = entry is winner
-    return winner, bool(usable)
+    return winner, bool(clean)
 
 
 def compose_html(pack: dict, ref_path: Path, out_dir: Path, *, rounds: int, cfg) -> dict:
@@ -3026,8 +3349,11 @@ def run_once(
             previous = json.loads(report_path.read_text(encoding="utf-8"))
             pack = json.loads(pack_path.read_text(encoding="utf-8"))
             composition = previous["composition"]
+            # **不要覆盖首次生成的 `llm` 块**：补发 axure 时通常不带 --hybrid-model，
+            # 覆盖会把 model / model_source / max_tokens 全记成默认值（OOD 轮踩过）。
+            # 补发参数单独记在 emit_llm，不污染生成记录。
             if llm_info:
-                previous["llm"] = llm_info
+                previous["emit_llm"] = llm_info
             return _emit_phase(
                 image_path, out_dir, pack, composition, previous, emit, started,
                 axure_twice=axure_twice,

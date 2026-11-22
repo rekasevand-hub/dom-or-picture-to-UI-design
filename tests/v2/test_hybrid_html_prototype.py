@@ -976,6 +976,116 @@ def test_screen_name_is_per_page_and_stable():
     )
 
 
+def test_shell_mode_distinguishes_header_top_and_sidebar_full():
+    import numpy as np
+
+    from src.hybrid.core import _macro_layout
+
+    image = np.full((700, 1000, 3), 255, np.uint8)
+
+    header_top = [
+        {"bbox": [0, 0, 1000, 60], "role": "header"},
+        {"bbox": [0, 60, 200, 640], "role": "sidebar"},
+    ]
+    macro = _macro_layout(header_top, (1000, 700), image)
+    assert macro["shell_mode"] == "header-top"
+    assert macro["content"]["left"] == 0  # 顶栏横跨整幅时主区从 x=0 起
+
+    sidebar_full = [
+        {"bbox": [0, 0, 200, 700], "role": "sidebar"},
+        {"bbox": [200, 0, 800, 60], "role": "header"},
+    ]
+    macro = _macro_layout(sidebar_full, (1000, 700), image)
+    assert macro["shell_mode"] == "sidebar-full"
+    assert macro["content"]["left"] == 200
+
+
+def test_detect_empty_table_from_empty_state_and_host_container():
+    from src.hybrid.core import _detect_empty_table
+
+    texts = [{"box": [700, 900, 120, 30], "text": "暂无数据"}]
+    containers = [{"bbox": [200, 820, 900, 300], "role": "table"}]
+    detected = _detect_empty_table(texts, containers, (1200, 1300))
+    assert detected is not None
+    table, members = detected
+    assert table["empty"] is True and table["rows"] == []
+    assert table["region"] == [900, 300]
+    assert members[0]["text"] == "暂无数据"
+    # 没有空态文案时不乱判
+    assert _detect_empty_table([{"box": [0, 0, 10, 10], "text": "x"}], containers, (1200, 1300)) is None
+
+
+def test_nav_label_cleans_icon_noise_prefix_and_matches_suffix():
+    from src.hybrid.core import _clean_nav_label, _nav_present
+
+    assert _clean_nav_label("广配方管理") == "配方管理"
+    assert _clean_nav_label("A报警管理") == "报警管理"
+    assert _clean_nav_label("系统管理") == "系统管理"  # 正常四字词不动
+    assert _clean_nav_label("模型广场") == "模型广场"
+    # DOM 里只有干净文案时，带噪点前缀的清单项仍算命中
+    assert _nav_present("广配方管理", "生产 配方管理 仓库管理") is True
+    assert _nav_present("A报警管理", "报警管理") is True
+    assert _nav_present("PC端", "首页 系统管理 移动端") is False
+
+
+def test_pick_best_prefers_higher_score_over_minor_overflow():
+    from src.hybrid.core import _pick_best
+
+    soft = {
+        "metrics": {"within30": 90.0},
+        "gate": {"ok": False, "hard_reasons": [], "soft_reasons": ["canvas-overflow"], "warnings": []},
+        "accepted": False,
+    }
+    clean = {
+        "metrics": {"within30": 86.0},
+        "gate": {"ok": True, "hard_reasons": [], "soft_reasons": [], "warnings": []},
+        "accepted": False,
+    }
+    winner, passed = _pick_best([soft, clean])
+    # 温和溢框不再无条件压倒 4 分更高的候选
+    assert winner is soft and passed is True
+
+    hard = {
+        "metrics": {"within30": 95.0},
+        "gate": {"ok": False, "hard_reasons": ["text-coverage"], "soft_reasons": [], "warnings": []},
+        "accepted": False,
+    }
+    winner, _ = _pick_best([hard, clean])
+    assert winner is clean
+
+
+def test_resume_keeps_original_llm_metadata(monkeypatch, tmp_path):
+    """--hybrid-reuse 补发只记 emit_llm，不覆盖首次生成的 llm 块。"""
+    from src.hybrid import core
+
+    (tmp_path / "grounding_pack.json").write_text(
+        json.dumps({"canvas": {"width": 10, "height": 10}, "image": "x.png"}), encoding="utf-8"
+    )
+    (tmp_path / "hybrid_report.json").write_text(
+        json.dumps(
+            {
+                "llm": {"model": "deepseek-v4.1-flash-economy", "model_source": "cli"},
+                "composition": {"final_html": str(tmp_path / "final.html"), "rounds": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "final.html").write_text("<html></html>", encoding="utf-8")
+    captured = {}
+
+    def fake_emit(image_path, out_dir, pack, composition, result, emit, started, *, axure_twice=True):
+        captured.update(result)
+        return result
+
+    monkeypatch.setattr(core, "_emit_phase", fake_emit)
+    core.run_once(
+        tmp_path / "x.png", tmp_path, rounds=1, emit=set(), cfg=object(),
+        resume=True, llm_info={"model": "qwen3-vl-plus", "model_source": "env:VISION_MODEL"},
+    )
+    assert captured["llm"]["model"] == "deepseek-v4.1-flash-economy"
+    assert captured["emit_llm"]["model"] == "qwen3-vl-plus"
+
+
 def test_reasoning_effort_accepts_none_and_max():
     from hybrid_html_prototype import _parser
 
