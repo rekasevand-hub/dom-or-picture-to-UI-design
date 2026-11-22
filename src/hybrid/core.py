@@ -2500,6 +2500,27 @@ STRUCTURE_JS = """(cfg) => {
     }
   }
   const assetReuse = Array.from(assetMap.values()).filter((row) => row.count > 1);
+
+  // 文本被容器挤掉多少（nowrap 但内容比盒子宽）：这是"文字看不见"的确定性指纹。
+  // 用 scrollWidth-clientWidth **累加**，不是数元素个数——同一个元素被多挤 170px 和
+  // 10px 不是一回事。Gmail 的 `.c4` 就是这么丢掉 "Welcome to Figma for Education" 的：
+  // 旁边的 `.c3` 从 220 撑到 390，`.c4` 被挤成两行，发射端按 lines 出字只剩第二行。
+  let textClipPx = 0;
+  const textClipSamples = [];
+  for (const el of document.querySelectorAll('body *')) {
+    const csClip = window.getComputedStyle(el);
+    if (csClip.whiteSpace !== 'nowrap') continue;
+    if (el.clientWidth < 8) continue;
+    if (el.scrollWidth <= el.clientWidth + 2) continue;
+    const px = el.scrollWidth - el.clientWidth;
+    textClipPx += px;
+    if (textClipSamples.length < 5) {
+      textClipSamples.push({
+        text: (el.textContent || '').trim().slice(0, 24),
+        px: Math.round(px),
+      });
+    }
+  }
   assetReuse.sort((a, b) => b.count - a.count);
 
   return {
@@ -2524,6 +2545,9 @@ STRUCTURE_JS = """(cfg) => {
     bottom_clipped_samples: bottomSamples,
     // 同一素材被贴了多次的清单（count > 1）：闭环据此切图并让模型换成 inline svg
     asset_reuse: assetReuse.slice(0, 8),
+    // 文本截断总量（px）：闭环用它守"文字不许被挤掉"
+    text_clip_px: Math.round(textClipPx),
+    text_clip_samples: textClipSamples,
   };
 }"""
 
@@ -2880,6 +2904,14 @@ def structure_gate(
         "nav_missing": missing_nav,
         "nav_sidebar": nav_count,
         "label_overlaps": overlaps[:5],
+        "text_clip": {
+            "px": int(structure.get("text_clip_px") or 0),
+            "samples": [
+                item
+                for item in (structure.get("text_clip_samples") or [])
+                if isinstance(item, dict)
+            ][:5],
+        },
         "asset_reuse": [
             {
                 "src": str(item.get("src") or ""),

@@ -68,6 +68,12 @@ EARLY_STOP_W30 = 96.5
 #: 判据：至少一块被展示的 ROI 平均差下降 ≥2.5，且全局 within30 不倒退超过 0.05。
 ROI_ACCEPT_DIFF_GAIN = 2.5
 ROI_ACCEPT_W30_FLOOR = -0.05
+
+#: 文案零退化：覆盖率只允许掉这么多（0.005 ≈ 55 条里丢 0 处），且**一条已命中的
+#: 可读文案都不许消失**。v2 的 Gmail 就是因为"允许掉 5 个点"而钻了空子。
+TEXT_COVERAGE_FLOOR_DROP = 0.005
+#: 文本截断总量允许多出这么多像素（给字体度量抖动留余量）。
+TEXT_CLIP_TOLERANCE_PX = 8
 #: 连续多少轮没有有效采纳就停。
 EARLY_STOP_PATIENCE = 2
 
@@ -962,6 +968,77 @@ def build_loop_messages(
 # ── 组件 4：确定性单调验收 + 回滚 ──────────────────────────────────────────
 
 
+def readable(text: str) -> bool:
+    """是不是"人读的文字"（含字母/数字/汉字）。纯符号字形不参与丢字判定。"""
+    return any(ch.isalnum() for ch in str(text or ""))
+
+
+def text_hits(html: str, pack: dict) -> set[str]:
+    """这份 HTML 命中了 truth pack 里的哪些文案（与 `core.text_coverage` 同口径）。"""
+    texts = core._outline_texts(pack)
+    haystack = str(html or "").replace("\n", "")
+    return {text for text in texts if text and text in haystack}
+
+
+def text_delta(best_html: str, cand_html: str, pack: dict) -> dict:
+    """本轮丢掉了哪些**此前已命中**的可读文案。
+
+    为什么用"命中集合差"而不是只看覆盖率：覆盖率是分母摊薄的平均值，55 条里丢 1 条
+    只掉 0.018，被 0.05 的容忍一口吞掉。这里逐条比，丢一条就是一条。
+    """
+    before = text_hits(best_html, pack)
+    after = text_hits(cand_html, pack)
+    lost = sorted(text for text in (before - after) if readable(text))
+    return {
+        "lost": lost[:8],
+        "lost_count": len(lost),
+        "coverage_before": core.text_coverage(best_html, pack),
+        "coverage_after": core.text_coverage(cand_html, pack),
+    }
+
+
+#: 会改动"盒子几何"的 CSS 属性（宽高、间距、行高、栅格）。
+#: 批次被判回滚时先摘掉这些补丁再试一次：模型很容易把"改图标"和"把整页往下推 24px"
+#: 写在同一轮里，整批否掉会把对的那一半一起陪葬（Gmail r1 就是这个形状）。
+_LAYOUT_HINTS = (
+    "width:",
+    "min-width:",
+    "max-width:",
+    "height:",
+    "min-height:",
+    "max-height:",
+    "flex:",
+    "flex-basis",
+    "grid-template",
+    "gap:",
+    "column-gap",
+    "row-gap",
+    "padding:",
+    "padding-",
+    "margin:",
+    "margin-",
+    "line-height:",
+)
+
+
+def layout_patch_indices(ops: list[dict]) -> set[int]:
+    """挑出"会挪动布局"的 CSS 补丁下标（按属性判，不看页面）。"""
+    picked: set[int] = set()
+    for index, op in enumerate(ops or []):
+        kind = str(op.get("op") or "")
+        if kind not in {"replace_css", "append_css"}:
+            continue
+        body = str(op.get("replace") or "") + " " + str(op.get("css") or "")
+        low = body.lower().replace(" ", "")
+        if any(hint.replace(" ", "") in low for hint in _LAYOUT_HINTS):
+            picked.add(index)
+    return picked
+
+
+#: 兼容旧名（单测与历史调用）
+width_patch_indices = layout_patch_indices
+
+
 def reuse_total(gate: dict) -> int:
     """同一素材被重复贴的总次数（`asset-reuse` 的可比数值）。
 
@@ -991,7 +1068,13 @@ def widget_regression(before: dict, after: dict) -> list[str]:
     return losses
 
 
-def decide(best: dict, candidate: dict, *, roi_gains: dict | None = None) -> dict:
+def decide(
+    best: dict,
+    candidate: dict,
+    *,
+    roi_gains: dict | None = None,
+    text_info: dict | None = None,
+) -> dict:
     """单调准入判定。返回 `{accept, reason, detail, deltas}`。
 
     接受只有两条路：
@@ -1060,6 +1143,50 @@ def decide(best: dict, candidate: dict, *, roi_gains: dict | None = None) -> dic
             "detail": "覆盖率骤降 %.3f → %.3f" % (coverage_best, coverage_cand),
             "deltas": deltas,
         }
+    # 文案零退化（v1.4）：丢一条已命中的可读文案，或覆盖率掉过 0.005，一律回滚。
+    # 这两条比"覆盖率跌破 0.60"严得多——后者是"整页写崩"的兜底，拦不住逐条漏字。
+    if text_info:
+        lost = [str(v) for v in (text_info.get("lost") or []) if str(v).strip()]
+        if lost:
+            return {
+                "accept": False,
+                "reason": "rollback",
+                "detail": "丢失文案 %d 条：%s" % (len(lost), " / ".join(lost[:3])),
+                "deltas": deltas,
+            }
+        drop = float(text_info.get("coverage_before") or 0) - float(
+            text_info.get("coverage_after") or 0
+        )
+        if drop > TEXT_COVERAGE_FLOOR_DROP:
+            return {
+                "accept": False,
+                "reason": "rollback",
+                "detail": "覆盖率下跌 %.4f > %.3f" % (drop, TEXT_COVERAGE_FLOOR_DROP),
+                "deltas": deltas,
+            }
+
+    # 文本被容器挤掉（nowrap 溢出总量上升）：Gmail 的 `Welcome to Figma...` 就是这么
+    # 丢的——`.c3` 撑宽把 `.c4` 挤成两行，发射端按 lines 出字只剩第二行。分数反而涨了。
+    clip_before = int(((best_gate.get("text_clip") or {}).get("px")) or 0)
+    clip_after = int(((cand_gate.get("text_clip") or {}).get("px")) or 0)
+    if clip_after > clip_before + TEXT_CLIP_TOLERANCE_PX:
+        samples = [
+            str(item.get("text") or "")
+            for item in ((cand_gate.get("text_clip") or {}).get("samples") or [])[:2]
+        ]
+        return {
+            "accept": False,
+            "reason": "rollback",
+            "detail": "文本截断 +%dpx（%d→%d）%s"
+            % (
+                clip_after - clip_before,
+                clip_before,
+                clip_after,
+                ("：" + " / ".join(samples)) if samples else "",
+            ),
+            "deltas": deltas,
+        }
+
     if float(cand_gate.get("absolute_ratio") or 0) > core.ABSOLUTE_RATIO_MAX:
         return {
             "accept": False,
@@ -1358,7 +1485,67 @@ def run_loop(
         roi_gains = measure_roi_gains(
             ref_path, Path(str(candidate["browser_png"])), focus.get("rois") or []
         )
-        decision = decide(best, candidate, roi_gains=roi_gains)
+        text_info = text_delta(best["html_text"], applied_html["html"], pack)
+        decision = decide(
+            best, candidate, roi_gains=roi_gains, text_info=text_info
+        )
+
+        # 文本护栏拦下时，先摘掉"会挤压文本的 CSS"再试一次：整批否掉会把同一轮里
+        # 正确的重排（比如"推广 + 胶囊同行"）一起陪葬，那正是 Gmail 上一版的两难。
+        retry_note = None
+        if not decision["accept"]:
+            drop = layout_patch_indices(ops)
+            if drop and len(drop) < len(ops):
+                filtered = [op for i, op in enumerate(ops) if i not in drop]
+                retry_html = apply_patches(best["html_text"], filtered)
+                if retry_html["applied"]:
+                    retry_candidate = score_html(
+                        retry_html["html"],
+                        out_dir=out_dir,
+                        label="loop_r%d_retry" % index,
+                        width=width,
+                        height=height,
+                        pack=pack,
+                        background=background,
+                        nav_expected=nav_expected,
+                        cfg=cfg,
+                    )
+                    retry_candidate["round"] = index
+                    retry_candidate["html_text"] = retry_html["html"]
+                    retry_candidate["inline_svg"] = inline_svg_count(retry_html["html"])
+                    retry_candidate["vlm_seconds"] = vlm_seconds
+                    retry_candidate["tokens"] = usage
+                    retry_candidate["call"] = call_info
+                    retry_candidate["finish_reason"] = call_info.get("finish_reason")
+                    retry_candidate["patch"] = {
+                        **applied_html,
+                        "applied": retry_html["applied"],
+                        "rejected": retry_html["rejected"],
+                        "filtered_out": sorted(drop),
+                    }
+                    retry_gains = measure_roi_gains(
+                        ref_path,
+                        Path(str(retry_candidate["browser_png"])),
+                        focus.get("rois") or [],
+                    )
+                    retry_text = text_delta(best["html_text"], retry_html["html"], pack)
+                    retry_decision = decide(
+                        best,
+                        retry_candidate,
+                        roi_gains=retry_gains,
+                        text_info=retry_text,
+                    )
+                    retry_note = {
+                        "dropped_patch_indices": sorted(drop),
+                        "decision": retry_decision["detail"],
+                        "accept": retry_decision["accept"],
+                    }
+                    if retry_decision["accept"]:
+                        candidate = retry_candidate
+                        roi_gains = retry_gains
+                        text_info = retry_text
+                        decision = retry_decision
+                        applied_html = {**applied_html, **retry_candidate["patch"]}
         entry["metrics"] = candidate["metrics"]
         entry["composite"] = composite_score(candidate["metrics"])
         entry["gate"] = {
@@ -1376,6 +1563,9 @@ def run_loop(
             "after": int(candidate.get("inline_svg") or 0),
         }
         entry["roi_gains"] = roi_gains
+        entry["text"] = text_info
+        if retry_note:
+            entry["retry"] = retry_note
         entry["decision"] = decision
         entry["thinking"] = {
             "chars": int(call_info.get("reasoning_chars") or 0),

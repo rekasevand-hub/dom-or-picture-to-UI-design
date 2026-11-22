@@ -703,3 +703,87 @@ def test_decide_accepts_gain_exactly_at_the_threshold() -> None:
     best = _entry(90.17, 87.87)
     cand = _entry(90.22, 87.92)
     assert loop.decide(best, cand)["accept"] is True
+
+
+# ── 8. v1.4：文案零退化 + 文本挤压护栏 ──────────────────────────────────────
+
+
+def _pack_with_texts(*texts: str) -> dict:
+    return {
+        "canvas": {"width": 320, "height": 240},
+        "macro_layout": {},
+        "content_outline": [{"section": "正文", "role": "paragraph", "items": list(texts)}],
+        "assets": [],
+    }
+
+
+def test_text_delta_reports_lost_readable_text() -> None:
+    pack = _pack_with_texts("安全提醒", "Welcome to Figma for Education", "收件箱")
+    best = "<div>安全提醒</div><div>Welcome to Figma for Education</div><div>收件箱</div>"
+    cand = "<div>收件箱</div>"  # 两条标题被删
+    delta = loop.text_delta(best, cand, pack)
+    assert delta["lost_count"] == 2
+    assert "安全提醒" in delta["lost"]
+    assert delta["coverage_before"] > delta["coverage_after"]
+
+
+def test_text_delta_ignores_symbol_glyphs() -> None:
+    pack = _pack_with_texts("▣", "收件箱")
+    delta = loop.text_delta("<div>▣ 收件箱</div>", "<div>收件箱</div>", pack)
+    # 符号字形换成 inline svg 不算丢字
+    assert delta["lost_count"] == 0
+
+
+def test_decide_rolls_back_when_a_hit_text_disappears() -> None:
+    best = _entry(85.03, 78.74)
+    cand = _entry(86.00, 79.50)  # 分数还涨了
+    info = {
+        "lost": ["安全提醒"],
+        "lost_count": 1,
+        "coverage_before": 0.80,
+        "coverage_after": 0.78,
+    }
+    decision = loop.decide(best, cand, text_info=info)
+    assert decision["accept"] is False
+    assert "丢失文案" in decision["detail"]
+
+
+def test_decide_rolls_back_on_coverage_drop_above_floor() -> None:
+    best = _entry(85.03, 78.74)
+    cand = _entry(86.00, 79.50)
+    info = {
+        "lost": [],
+        "lost_count": 0,
+        "coverage_before": 0.800,
+        "coverage_after": 0.790,  # 掉 0.010 > 0.005
+    }
+    decision = loop.decide(best, cand, text_info=info)
+    assert decision["accept"] is False
+    assert "覆盖率下跌" in decision["detail"]
+
+
+def test_decide_allows_tiny_coverage_noise() -> None:
+    best = _entry(85.03, 78.74)
+    cand = _entry(85.20, 78.90)
+    info = {"lost": [], "lost_count": 0, "coverage_before": 0.8, "coverage_after": 0.798}
+    assert loop.decide(best, cand, text_info=info)["accept"] is True
+
+
+def test_decide_rolls_back_when_text_gets_squeezed() -> None:
+    best = _entry(85.03, 78.74, text_clip={"px": 10, "samples": []})
+    cand = _entry(85.32, 79.03, text_clip={"px": 180, "samples": [{"text": "Welcome to Figma", "px": 170}]})
+    decision = loop.decide(best, cand)
+    assert decision["accept"] is False
+    assert "文本截断" in decision["detail"]
+    assert "Welcome to Figma" in decision["detail"]
+
+
+def test_width_patch_indices_only_picks_box_width_css() -> None:
+    ops = [
+        {"op": "replace_css", "find": "a{color:red}", "replace": "a{color:blue}"},
+        {"op": "replace_css", "find": ".c3{width:220px}", "replace": ".c3{width:390px}"},
+        {"op": "append_css", "css": ".x{flex:1 1 auto}"},
+        {"op": "replace_html", "find": "a", "replace": "b"},
+        {"op": "append_css", "css": ".y{color:#fff}"},
+    ]
+    assert loop.width_patch_indices(ops) == {1, 2}
