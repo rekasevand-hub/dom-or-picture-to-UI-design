@@ -548,9 +548,9 @@ def _media_type(patch) -> str:
 
 
 
-#: 含字小素材的判定窗：短边 ≤ 80、面积 ≤ 26000（按钮/角标/状态胶囊的尺码）。
-TEXT_ICON_MAX_SIDE = 80
-TEXT_ICON_MAX_AREA = 26000
+#: 含字小素材的判定窗：短边 ≤ 96、面积 ≤ 30000（按钮/角标/状态胶囊的尺码）。
+TEXT_ICON_MAX_SIDE = 96
+TEXT_ICON_MAX_AREA = 30000
 TEXT_ICON_COVER_MIN = 0.18
 
 
