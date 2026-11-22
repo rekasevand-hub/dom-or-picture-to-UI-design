@@ -2621,6 +2621,123 @@ STRUCTURE_JS = """(cfg) => {
   }
   placeholderItems.sort((a, b) => (a.box[1] - b.box[1]) || (a.box[0] - b.box[0]));
 
+  // ── 可见文本清单（多重集）+ 两个"隐性丢字"指纹 ───────────────────────────
+  // 为什么不再只看 OCR 集合：`text_delta` 比的是"命中集合"，同一个词在页面别处
+  // 还有副本时，删掉一处 Set 差集是空的（AtomGit 的 `推荐` 侧栏也有）。这里按
+  // **可见叶子文本片段**逐条列出来，闭环侧做 Counter，频次掉一份就回滚。
+  const fragments = [];
+  const leafTextOf = (el) => {
+    // 只取"自己直接含文本、且没有含文本的子元素"的叶子，父子不重复采。
+    // `<svg>` 里的 `<text>` 是**图形**不是文案流：既不让父节点变成"混合内容"，
+    // 也不该自己进片段表（否则 `Cj`/`his` 会顶掉 `Cangjie`/`HiS` 的频次）。
+    let own = '';
+    let childHasText = false;
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3) own += node.textContent || '';
+      else if (node.nodeType === 1 && node.tagName.toLowerCase() !== 'svg'
+               && (node.textContent || '').trim()) childHasText = true;
+    }
+    if (!own.trim() || childHasText) return '';
+    return own.replace(/\\s+/g, ' ').trim();
+  };
+  // 隐性丢字 1：单行混合内容（直接文本 + 内联富文本子节点）——发射端量到的"一行"
+  // 只覆盖直接文本，前缀（`<b>安全提醒</b>`）会被当成多余片段丢掉。
+  // 判据与编译器同源：直接文本那一行占了盒子 80% 以上宽，编译器就会相信它。
+  const mixedRunRisk = [];
+  // 隐性丢字 2：子元素纵向顶出 `overflow:hidden` 父级——父带被裁成 scrollHeight，
+  // 子文本整体上移/下移出画（AtomGit 的 8 枚胶囊就是这么整排消失的）。
+  const clippedText = [];
+  // 单行容器行数表：`1 行 → 2 行` 是"首行被发射端吃掉"的前兆（Gmail 老毛病）
+  const textLines = [];
+  const normalizeFrag = (value) => {
+    // 去掉首尾的非字母数字（emoji / 符号字形）：`📁生产管理` 与换成 svg 后的
+    // `生产管理` 是同一份文案，不能算"丢了一份"。
+    let out = String(value || '');
+    out = out.replace(/^[^\\p{L}\\p{N}]+/u, '').replace(/[^\\p{L}\\p{N}]+$/u, '');
+    return out.trim();
+  };
+  for (const el of document.querySelectorAll('body *')) {
+    if (pHidden(el)) continue;
+    if (el.closest('svg')) continue;   // svg 内部的 <text> 是图形，不是文案流
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    const lineCountOf = () => {
+      const rangeL = document.createRange();
+      rangeL.selectNodeContents(el);
+      const tops = new Set(
+        Array.from(rangeL.getClientRects())
+          .filter((r) => r.width >= 2 && r.height >= 2)
+          .map((r) => Math.round(r.top / 2) * 2),
+      );
+      return Math.max(1, tops.size);
+    };
+    const txt = normalizeFrag(leafTextOf(el));
+    if (txt && Array.from(txt).some((ch) => /[\\p{L}\\p{N}]/u.test(ch))) {
+      if (fragments.length < 4000) {
+        fragments.push(txt.length > 80 ? txt.slice(0, 80) : txt);
+      }
+      if (textLines.length < 900) {
+        // m=0：叶子节点。它自己折成几行，发射端能按自己的行框全画出来，不算丢字。
+        textLines.push({t: txt.slice(0, 40), n: lineCountOf(), m: 0});
+      }
+    }
+    // 1) 单行混合内容：直接文本行宽 / 盒宽 ≥ 0.8
+    const ownNodes = Array.from(el.childNodes)
+      .filter((n) => n.nodeType === 3 && (n.textContent || '').trim());
+    const richChild = Array.from(el.children).some(
+      (child) => (child.textContent || '').trim()
+        && ['inline', 'inline-block'].includes(window.getComputedStyle(child).display),
+    );
+    if (ownNodes.length && richChild && textLines.length < 900) {
+      // m=1：混合内容。发射端量到的"行"只覆盖直接文本，折行时前缀整段消失，
+      // 所以这一类的 1 行→2 行才是真退化（v1.4 Gmail 的 `安全提醒`）。
+      textLines.push({
+        t: normalizeFrag(el.textContent).slice(0, 40) || (ownNodes[0].textContent || '').trim().slice(0, 40),
+        n: lineCountOf(),
+        m: 1,
+      });
+    }
+    if (ownNodes.length && richChild && el.clientWidth > 0) {
+      const rangeM = document.createRange();
+      rangeM.setStart(ownNodes[0], 0);
+      rangeM.setEnd(ownNodes[ownNodes.length - 1],
+                    (ownNodes[ownNodes.length - 1].textContent || '').length);
+      const rs = Array.from(rangeM.getClientRects()).filter((r) => r.width >= 2 && r.height >= 2);
+      const tops = new Set(rs.map((r) => Math.round(r.top / 2) * 2));
+      if (tops.size === 1 && rs.length) {
+        const ownW = Math.max(...rs.map((r) => r.width));
+        if (ownW >= el.clientWidth * 0.8 && mixedRunRisk.length < 12) {
+          const sample = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+          mixedRunRisk.push({
+            text: sample.length > 40 ? sample.slice(0, 40) : sample,
+            box: [Math.round(rect.x), Math.round(rect.y),
+                  Math.round(rect.width), Math.round(rect.height)],
+            ratio: Math.round((ownW / Math.max(1, el.clientWidth)) * 100) / 100,
+          });
+        }
+      }
+    }
+    // 2) 纵向裁切：自身是 clip 容器，内容比盒子高 → 记第一条可见子文本
+    const stClip = window.getComputedStyle(el);
+    const clipY = ['hidden', 'clip'].includes(stClip.overflowY)
+      || ['hidden', 'clip'].includes(stClip.overflow);
+    if (clipY && el.clientHeight >= 8 && el.scrollHeight > el.clientHeight + 4) {
+      let sample = '';
+      for (const child of el.querySelectorAll('*')) {
+        const t = (child.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (t) { sample = t.slice(0, 40); break; }
+      }
+      if (clippedText.length < 12) {
+        clippedText.push({
+          text: sample,
+          box: [Math.round(rect.x), Math.round(rect.y),
+                Math.round(rect.width), Math.round(rect.height)],
+          overflow: Math.round(el.scrollHeight - el.clientHeight),
+        });
+      }
+    }
+  }
+
   return {
     visible_elements: visible,
     absolute_elements: absolute,
@@ -2648,6 +2765,13 @@ STRUCTURE_JS = """(cfg) => {
     // 文本截断总量（px）：闭环用它守"文字不许被挤掉"
     text_clip_px: Math.round(textClipPx),
     text_clip_samples: textClipSamples,
+    // 可见叶子文本片段（多重集口径）：同名副本掩盖丢字时，只能靠频次发现
+    text_fragments: fragments.slice(0, 4000),
+    // 单行容器行数：`1 → 2` 即"首行被吃掉"的前兆
+    text_lines: textLines.slice(0, 900),
+    // 两处"浏览器看得见、发射端看不见"的隐性丢字指纹
+    mixed_run_risk: mixedRunRisk,
+    clipped_text: clippedText,
   };
 }"""
 
@@ -3010,6 +3134,56 @@ def structure_gate(
             }
         )
 
+    # 可见文本多重集 + 两处"浏览器看得见、发射端看不见"的隐性丢字指纹。
+    # 同样**只带数据不记告警**：这些信号必须成对比较（best vs cand），单帧无法定性。
+    text_fragments = [
+        str(value)[:80]
+        for value in (structure.get("text_fragments") or [])
+        if str(value or "").strip()
+    ][:4000]
+    text_lines = []
+    for item in structure.get("text_lines") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("t") or "").strip()[:40]
+        if not text:
+            continue
+        text_lines.append(
+            {
+                "t": text,
+                "n": max(1, int(item.get("n") or 1)),
+                "m": 1 if item.get("m") else 0,
+            }
+        )
+    mixed_run_risk = []
+    for item in structure.get("mixed_run_risk") or []:
+        if not isinstance(item, dict):
+            continue
+        box = item.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        mixed_run_risk.append(
+            {
+                "text": str(item.get("text") or "")[:40],
+                "box": [int(v) for v in box],
+                "ratio": float(item.get("ratio") or 0),
+            }
+        )
+    clipped_text = []
+    for item in structure.get("clipped_text") or []:
+        if not isinstance(item, dict):
+            continue
+        box = item.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        clipped_text.append(
+            {
+                "text": str(item.get("text") or "")[:40],
+                "box": [int(v) for v in box],
+                "overflow": int(item.get("overflow") or 0),
+            }
+        )
+
     hard_reasons = [reason for reason in reasons if reason in HARD_REASONS]
     soft_reasons = [reason for reason in reasons if reason in SOFT_REASONS]
     return {
@@ -3052,6 +3226,10 @@ def structure_gate(
             for item in reuse
         ][:8],
         "placeholder_icons": placeholder_icons[:60],
+        "text_fragments": text_fragments,
+        "text_lines": text_lines[:900],
+        "mixed_run_risk": mixed_run_risk[:12],
+        "clipped_text": clipped_text[:12],
     }
 
 

@@ -30,6 +30,7 @@ import io
 import json
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -1306,20 +1307,128 @@ def text_hits(html: str, pack: dict) -> set[str]:
     return {text for text in texts if text and text in haystack}
 
 
-def text_delta(best_html: str, cand_html: str, pack: dict) -> dict:
+def text_delta(
+    best_html: str,
+    cand_html: str,
+    pack: dict,
+    *,
+    best_structure: dict | None = None,
+    cand_structure: dict | None = None,
+) -> dict:
     """本轮丢掉了哪些**此前已命中**的可读文案。
 
     为什么用"命中集合差"而不是只看覆盖率：覆盖率是分母摊薄的平均值，55 条里丢 1 条
     只掉 0.018，被 0.05 的容忍一口吞掉。这里逐条比，丢一条就是一条。
+
+    但**集合差有盲区**：同一个词在页面别处还有副本时（`推荐` 侧栏也有、`CANN` 导航
+    里也有），删掉顶栏那一份，集合差是空的。所以再叠一层 DOM 可见文本的 **Counter**
+    频次比对（`fragments` 字段），掉一份也记一份。
     """
     before = text_hits(best_html, pack)
     after = text_hits(cand_html, pack)
     lost = sorted(text for text in (before - after) if readable(text))
-    return {
+    result = {
         "lost": lost[:8],
         "lost_count": len(lost),
         "coverage_before": core.text_coverage(best_html, pack),
         "coverage_after": core.text_coverage(cand_html, pack),
+    }
+    if best_structure is not None and cand_structure is not None:
+        result["fragments"] = text_fragment_delta(best_structure, cand_structure)
+    return result
+
+
+def text_fragment_delta(best_structure: dict, cand_structure: dict) -> dict:
+    """DOM 可见文本的**多重集**（Counter）零退化。
+
+    为什么集合差不够：同一个词在页面别处还有副本时（`推荐` 侧栏也有 7 份、`CANN`
+    在侧栏导航里也有），删掉一处 `text_hits` 的集合差是空的。这里按"可见叶子文本
+    片段"逐条数频次，**掉一份就记一份**。
+    """
+    before = Counter(best_structure.get("text_fragments") or [])
+    after = Counter(cand_structure.get("text_fragments") or [])
+    lost: list[dict] = []
+    for text, count in before.items():
+        if not readable(text):
+            continue
+        left = after.get(text, 0)
+        if left < count:
+            lost.append({"text": text, "before": int(count), "after": int(left)})
+    lost.sort(key=lambda item: (-(item["before"] - item["after"]), item["text"]))
+    return {
+        "lost": [item["text"] for item in lost[:8]],
+        "lost_count": len(lost),
+        "pairs": lost[:8],
+    }
+
+
+def text_wrap_regress(best_structure: dict, cand_structure: dict) -> dict:
+    """单行文本被挤成多行 / 被父级纵向裁切 / 单行混合内容丢前缀。
+
+    三条都是"浏览器里看得见、发射端画不出来"的隐性丢字，`scrollWidth` 都测不到：
+
+    1. `wrapped`：同一个叶子文案在 best 是 1 行、在 cand 变成 ≥2 行（首行被按
+       `lines` 出字的发射端吃掉，Gmail v1.4 的老毛病）。
+    2. `clipped`：`overflow:hidden` 容器内容比盒子高（`scrollHeight > clientHeight+4`），
+       子元素被父带裁掉——AtomGit 8 枚胶囊整排消失就是这么来的（`.tab` 比父带高 5px）。
+    3. `mixed`：单行混合内容（`<b>安全提醒</b> + 正文`）里，直接文本那一行占盒子 ≥80%
+       宽时，编译器会用"只覆盖直接文本"的 `measuredLines` 出字，前缀整段丢失。
+    """
+    before_lines = {
+        str(row.get("t") or ""): (int(row.get("n") or 1), 1 if row.get("m") else 0)
+        for row in (best_structure.get("text_lines") or [])
+        if isinstance(row, dict)
+    }
+    wrapped: list[dict] = []
+    for row in cand_structure.get("text_lines") or []:
+        if not isinstance(row, dict):
+            continue
+        text = str(row.get("t") or "")
+        now = int(row.get("n") or 1)
+        was = before_lines.get(text)
+        # 只有**混合内容**（直接文本 + 内联富文本）的 1→2 才是真丢字：发射端量到的
+        # "一行"只覆盖直接文本，折行后前缀整段消失。叶子节点自己折行能全画出来。
+        if was and was[1] and was[0] == 1 and now >= 2:
+            wrapped.append({"text": text, "from": was[0], "to": now})
+
+    best_clip = [
+        item for item in (best_structure.get("clipped_text") or []) if isinstance(item, dict)
+    ]
+    cand_clip = [
+        item for item in (cand_structure.get("clipped_text") or []) if isinstance(item, dict)
+    ]
+    best_overflow = sum(int(item.get("overflow") or 0) for item in best_clip)
+    cand_overflow = sum(int(item.get("overflow") or 0) for item in cand_clip)
+    clipped: list[dict] = []
+    if len(cand_clip) > len(best_clip) or cand_overflow > best_overflow + 4:
+        worst = max(cand_clip, key=lambda item: int(item.get("overflow") or 0), default={})
+        clipped.append(
+            {
+                "text": str(worst.get("text") or "")[:40],
+                "overflow": int(worst.get("overflow") or 0),
+                "count": [len(best_clip), len(cand_clip)],
+            }
+        )
+
+    best_mixed = {
+        str(item.get("text") or "")[:40]
+        for item in (best_structure.get("mixed_run_risk") or [])
+        if isinstance(item, dict)
+    }
+    mixed = [
+        {
+            "text": str(item.get("text") or "")[:40],
+            "ratio": float(item.get("ratio") or 0),
+        }
+        for item in (cand_structure.get("mixed_run_risk") or [])
+        if isinstance(item, dict) and str(item.get("text") or "")[:40] not in best_mixed
+    ]
+
+    return {
+        "wrapped": wrapped[:6],
+        "clipped": clipped[:3],
+        "mixed": mixed[:6],
+        "count": len(wrapped) + len(clipped) + len(mixed),
     }
 
 
@@ -1401,6 +1510,7 @@ def decide(
     roi_gains: dict | None = None,
     text_info: dict | None = None,
     placeholder_info: dict | None = None,
+    structure_info: dict | None = None,
 ) -> dict:
     """单调准入判定。返回 `{accept, reason, detail, deltas}`。
 
@@ -1517,6 +1627,41 @@ def decide(
             ),
             "deltas": deltas,
         }
+
+    # 文案零退化的三条**隐性**通道（`scrollWidth` 全都测不到，只有 DOM 多重集能看见）：
+    #   1) 同名副本掩盖丢字 → Counter 频次下降；
+    #   2) 单行被挤成多行 / 被父带纵向裁切 → 发射端按 `lines` 出字只画后半段；
+    #   3) 单行混合内容（`<b>前缀</b> + 正文`）→ 编译器用只覆盖正文的 measuredLines。
+    if structure_info:
+        fragments = structure_info.get("fragments") or {}
+        lost_fragments = [str(v) for v in (fragments.get("lost") or []) if str(v).strip()]
+        if lost_fragments:
+            return {
+                "accept": False,
+                "reason": "rollback",
+                "detail": "文案频次下降 %d 条：%s"
+                % (int(fragments.get("lost_count") or len(lost_fragments)),
+                   " / ".join(lost_fragments[:3])),
+                "deltas": deltas,
+            }
+        wrap = structure_info.get("wrap") or {}
+        if int(wrap.get("count") or 0):
+            parts: list[str] = []
+            for item in (wrap.get("wrapped") or [])[:2]:
+                parts.append("单行→%d 行「%s」" % (int(item.get("to") or 0), item.get("text") or ""))
+            for item in (wrap.get("clipped") or [])[:1]:
+                parts.append(
+                    "纵向裁切 %dpx（%s）"
+                    % (int(item.get("overflow") or 0), item.get("text") or "")
+                )
+            for item in (wrap.get("mixed") or [])[:2]:
+                parts.append("单行混合内容丢前缀「%s」" % (item.get("text") or ""))
+            return {
+                "accept": False,
+                "reason": "rollback",
+                "detail": "文本排版退化：%s" % "；".join(parts),
+                "deltas": deltas,
+            }
 
     if float(cand_gate.get("absolute_ratio") or 0) > core.ABSOLUTE_RATIO_MAX:
         return {
@@ -1868,7 +2013,19 @@ def run_loop(
         roi_gains = measure_roi_gains(
             ref_path, Path(str(candidate["browser_png"])), focus.get("rois") or []
         )
-        text_info = text_delta(best["html_text"], applied_html["html"], pack)
+        text_info = text_delta(
+            best["html_text"],
+            applied_html["html"],
+            pack,
+            best_structure=best.get("structure") or {},
+            cand_structure=candidate.get("structure") or {},
+        )
+        structure_info = {
+            "fragments": text_info.get("fragments") or {"lost": [], "lost_count": 0},
+            "wrap": text_wrap_regress(
+                best.get("structure") or {}, candidate.get("structure") or {}
+            ),
+        }
         ph_stats = placeholder_stats(
             candidate["gate"], ref_path, Path(str(candidate["browser_png"]))
         )
@@ -1879,6 +2036,7 @@ def run_loop(
             roi_gains=roi_gains,
             text_info=text_info,
             placeholder_info={"before": ph_before, "after": ph_after},
+            structure_info=structure_info,
         )
 
         # 文本护栏拦下时，先摘掉"会挤压文本的 CSS"再试一次：整批否掉会把同一轮里
@@ -1919,7 +2077,20 @@ def run_loop(
                         Path(str(retry_candidate["browser_png"])),
                         focus.get("rois") or [],
                     )
-                    retry_text = text_delta(best["html_text"], retry_html["html"], pack)
+                    retry_text = text_delta(
+                        best["html_text"],
+                        retry_html["html"],
+                        pack,
+                        best_structure=best.get("structure") or {},
+                        cand_structure=retry_candidate.get("structure") or {},
+                    )
+                    retry_structure = {
+                        "fragments": retry_text.get("fragments")
+                        or {"lost": [], "lost_count": 0},
+                        "wrap": text_wrap_regress(
+                            best.get("structure") or {}, retry_candidate.get("structure") or {}
+                        ),
+                    }
                     retry_ph = int(
                         placeholder_stats(
                             retry_candidate["gate"],
@@ -1934,6 +2105,7 @@ def run_loop(
                         roi_gains=retry_gains,
                         text_info=retry_text,
                         placeholder_info={"before": ph_before, "after": retry_ph},
+                        structure_info=retry_structure,
                     )
                     retry_note = {
                         "dropped_patch_indices": sorted(drop),
@@ -1944,6 +2116,7 @@ def run_loop(
                         candidate = retry_candidate
                         roi_gains = retry_gains
                         text_info = retry_text
+                        structure_info = retry_structure
                         decision = retry_decision
                         ph_after = retry_ph
                         applied_html = {**applied_html, **retry_candidate["patch"]}
@@ -1970,6 +2143,7 @@ def run_loop(
         }
         entry["roi_gains"] = roi_gains
         entry["text"] = text_info
+        entry["text_guard"] = structure_info
         if retry_note:
             entry["retry"] = retry_note
         entry["decision"] = decision

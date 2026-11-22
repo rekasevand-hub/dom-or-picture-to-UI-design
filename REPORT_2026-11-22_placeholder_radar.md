@@ -197,3 +197,124 @@ R1 一轮清完 5 个：搜索框放大镜、刷新、右上键盘区、`▣` �
 | 新增单测 | `tests/v2/test_hybrid_placeholder_radar.py` 21 条（DOM 采集/排除、原图放行 vs 检出、聚类与冷却、单调准入 + 四条硬红线反例、空输出重试与 patience） |
 
 单测均用系统临时目录 `--basetemp`（工作区内会被沙箱删除保护拦截）。
+
+---
+
+# v1.5 补丁：两处漏报丢字的真因与两条通用硬护栏
+
+> 上一轮（`aa04f61`）肉眼复核揪出两处**报告漏报**的丢字：AtomGit 顶栏 8 枚胶囊只剩图标、
+> Gmail `Google 2` 行的 `安全提醒` 再次消失。两处都不是"文字被 Patch 删了"——HTML 里一个字没少。
+
+## 6.1 真因（查证过程与证据）
+
+### A. AtomGit 8 枚胶囊：`.tab` 比父带高 5px，被 `overflow:hidden` 父级裁掉
+
+| 证据 | 值 |
+|---|---|
+| `final.html` 里 8 个标签文本 | 全部还在（`OpenHarmony` / `Cangjie` / `HiS` 各 1 份） |
+| 浏览器渲染 | 8 个标签**都可见**（`loop_r1_browser.png`） |
+| `.tab` 的 `getBoundingClientRect()` | `y=98, h=52` |
+| 父带 `.tabs` | `y=103, h=41`（`overflow:hidden`） |
+| `12_design.json` 的 container | `div.tab 205×41`，而 text 元素 `y=98, h=52` → 文本框整体在父带上方 5px |
+
+即：R1 的一条 padding 补丁把胶囊行整体上移 5px，父带高度仍是 41px。浏览器 `overflow:visible` 照画，
+编译器把父带裁成 41px，文本框被裁到只剩图标。**`text_clip_px` 看不见**——`.tab` 自己既不 nowrap 溢出、
+也不 scroll 溢出，溢出发生在**父级**。
+
+### B. Gmail `安全提醒`：`.c3` 撑宽 → 触发编译器的"比例启发式"，`measuredLines` 只含 `<b>` 之后的尾段
+
+| 证据 | BEFORE | AFTER（坏稿） |
+|---|---|---|
+| `.c3` 宽度 | 230px | **385px**（R2/R3 的补丁） |
+| `.c4` 的 `clientWidth` | 1480 | **1325** |
+| `<b>` 之后直接文本的行宽 | 1160 | 1160 |
+| `direct_design._normalize_measured_text_geometry` 的判据 | `1160 < 1480*0.8=1184` → **True**，丢掉 `measuredLines` | `1160 < 1060` → **False**，**保留 `measuredLines`** |
+| 该元素的 `measuredLines` | `[]` | `[{text: "- 您的账号中添加了…"}]`（只有尾段） |
+| 发射结果 | 两个 rich run 都画 | 只画 `lines`（尾段），`安全提醒` 消失 |
+
+根因是编译器里一条**比例启发式**（`line_width < width * 0.8` 才认为"量到的行不能代表整段"），
+`.c4` 被压窄到 1325 后阈值翻面，于是"只覆盖直接文本"的 `measuredLines` 被当成真相。
+`text_clip_px` 同样是 0（`.c4` 的 `scrollWidth == clientWidth`，文字没被挤，只是**测量口径**变了）。
+
+## 6.2 两条硬护栏（+1 条同源隐性通道）
+
+都在 `STRUCTURE_JS` 采集、在 `decide()` 里做硬回滚。全部是**成对比较**（best vs cand），
+所以不影响 `--loop-rounds 0` 的 fast 档，也不会拦基线本身。
+
+### 护栏 1：DOM 可见文本多重集（Counter）
+
+- `STRUCTURE_JS.text_fragments`：可见叶子文本片段（去首尾非字母数字，`📁生产管理` 与 `生产管理` 同key），
+  上限 4000 条；`<svg>` 内的 `<text>` 不算文案（否则 `Cj`/`his` 会顶掉 `Cangjie`/`HiS`）。
+- `loop.text_fragment_delta(best, cand)`：`Counter` 逐条比，**频次掉一份就记一份**，点名 `text / before / after`。
+- 已接进 `text_delta(..., best_structure=, cand_structure=)` 的返回体（`fragments` 字段），
+  `decide()` 里排在原有的"逐条丢字 / 覆盖率 / 文本截断"之后、所有准入分支之前。
+
+### 护栏 2：单行意外折行 / 纵向裁切 / 单行混合内容丢前缀
+
+`STRUCTURE_JS` 新增 `text_lines`（`{t, n, m}`）与 `clipped_text`（`{text, box, overflow}`）：
+
+| 子判据 | 采集口径 | 拦的是什么 |
+|---|---|---|
+| `wrapped` | `m=1`（混合内容）的元素行数 `1 → ≥2` | 折行后 `lines` 只覆盖直接文本（v1.4 Gmail 老毛病） |
+| `clipped` | `overflow:hidden` 容器 `scrollHeight > clientHeight + 4`，且**数量增加或溢出量增加 >4px** | `.tab` 顶出父带（AtomGit 本轮） |
+| `mixed` | 单行混合内容里直接文本行宽 `≥ 0.8 × clientWidth` | `.c4` 被压窄触发比例启发式（Gmail 本轮） |
+
+`m=0`（纯叶子）的 1→2 行**不拦**：叶子自己折行，发射端按自己的行框能全画出来（ERP `生产订单` 实测误伤过一次，已收窄）。
+
+## 6.3 定向复验（同起点 `ea85147` R1 HTML，同 4 轮配置）
+
+### 数据
+
+| 页面 | 指标 | v1.5（丢字版） | **本轮（护栏后）** | Δ |
+|---|---|---|---|---|
+| **AtomGit** | `Ref→browser` | 86.52 | **86.55** | +0.03 |
+| | `browser→Figma` | 93.27 | 93.17 | −0.10 |
+| | `Ref→Figma` | 87.13 | 87.12 | −0.01 |
+| | Axure | `93b6b128` / 211 | **`20b18727` / 219** | **+8 控件**（8 枚标签回来了） |
+| **Gmail** | `Ref→browser` | 85.42 | **85.26** | −0.16 |
+| | `browser→Figma` | 90.53 | **90.68** | +0.15 |
+| | `Ref→Figma` | 85.76 | 85.68 | −0.08 |
+| | Axure | `a7a13209` / 159 | `472cb918` / 161 | +2 控件 |
+
+两页 `--generate-twice` 均 `identical: true`。
+
+Gmail 的 −0.16 是**主动付的代价**：R3 拿到 85.37（+0.11）但触发了 `mixed` 护栏，整轮回滚。
+`安全提醒` 值这 0.11。
+
+### 逐轮
+
+- **AtomGit**：R1 采纳（`asset-reuse` 归零，`within30 +0.04`，svg 36）；R2 模型端 `RemoteProtocolError`
+  重试耗尽 → `stop=model-error`。护栏本轮**没有触发**，因为 R1 的补丁这次没有挪动胶囊行；
+  护栏的拦截能力由 6.1 的脏稿离线回放证明（同一份 `_ph_atomgit/final.html` → `纵向裁切 6px（推荐）` → 回滚）。
+- **Gmail**：R1 假图标 5→0 采纳（`-0.01`）；R2 首轮被判回滚 → **摘掉 2 条宽度补丁重试** →
+  局部 ROI +8.53、`within30 +0.24` 采纳；R3 被 `mixed` 护栏直接回滚；R4 无净提升回滚。
+
+### 肉眼
+
+| 文件 | 内容 |
+|---|---|
+| `ph3_atomgit_before_after.png` | REF / 丢字版 / 护栏后（整页三联） |
+| `ph3_atomgit_zoom_tabs.png` | 8 枚胶囊 1:1 三行对照 |
+| `ph3_gmail_before_after.png` | 同上 |
+| `ph3_gmail_zoom_anquan.png` | `Google 2` 行（`安全提醒`） |
+| `ph3_gmail_zoom_welcome.png` | `Welcome to Figma for Education` 行 + 复选框列 |
+| `ph3_gmail_zoom_bar.png` | 搜索框放大镜 / 刷新 |
+| `ph3_{atomgit,gmail}_after_full.png` | After 高清整图 |
+
+- AtomGit：8 枚标签 `推荐 / G-Star / CANN / OpenHarmony / openEuler / Cangjie / openJiuwen / HiS` **全部完好**。
+- Gmail：5 个假图标全换真（放大镜 / 刷新 / 右上图标 / `▣`×2）、13 个复选框完好、
+  `推广 + 19个新会话` 同行、`安全提醒` 与 `Welcome to Figma for Education` 两条都清晰可见。
+
+### 残留
+
+Gmail 右上那枚图标（ROI #3，box `2372,95,108×98`）换成了**文件夹**，语义上应该是键盘。
+1:1 切图里 REF 侧只有一条灰色竖条（R1 稿把这个占位框放在比 REF 键盘右 30px 的位置），
+模型没有可参考的形态——**位置偏移是 R1 稿自身的布局误差，不是雷达给错了坐标**。图标本身已是真 svg。
+
+## 6.4 零回归
+
+| 项目 | 结果 |
+|---|---|
+| `omni-cv` 7 页冻结红线 | `13 / 6 / 10 / 14 / 9 / 3 / 6` **逐位一致** |
+| 新增单测 | `tests/v2/test_hybrid_text_guards.py` 17 条（同名副本掉 1 份必拦、单行挤成两行必拦、真多行不误伤、叶子折行不误伤、裁切缩小放行、混合内容前缀风险、`decide()` 四条反例 + 两条不误伤、DOM 采集形状） |
+| 全量单测 | **1892 passed / 8 skipped / 0 failed**（203.2s，系统临时 `--basetemp`） |
