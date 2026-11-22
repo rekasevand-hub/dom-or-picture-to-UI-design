@@ -18,13 +18,15 @@ from typing import Any
 
 from . import core
 
-#: 双档预设。`attempts` 是"最多试几次"，`_pick_best` 会按门禁 → 告警 → 分数择优。
+#: 三档预设。`attempts` 是"最多试几次"，`_pick_best` 会按门禁 → 告警 → 分数择优。
+#: `refine` = fast 的 Round 1 + 3 轮自主闭环（`loop_rounds` 由 run_once 消费）。
 PRESETS: dict[str, dict[str, Any]] = {
     "fast": {
         "disable_thinking": True,
         "reasoning_effort": "",
         "max_tokens": core.NO_THINKING_MAX_TOKENS,
         "attempts": 3,
+        "loop_rounds": 0,
         "label": "快速可编辑原型（关思考）",
     },
     "quality": {
@@ -32,7 +34,18 @@ PRESETS: dict[str, dict[str, Any]] = {
         "reasoning_effort": "low",
         "max_tokens": 32768,
         "attempts": 2,
+        "loop_rounds": 0,
         "label": "精细出稿（low 思考）",
+    },
+    "refine": {
+        # R1 用 fast 的便宜档拿到"能跑的稿"，再交给闭环逐轮做手术。
+        # 实测（3 页 OOD）R1 用 quality 反而更慢更差，钱应该花在闭环的 ROI 上。
+        "disable_thinking": True,
+        "reasoning_effort": "",
+        "max_tokens": core.NO_THINKING_MAX_TOKENS,
+        "attempts": 3,
+        "loop_rounds": 3,
+        "label": "R1 fast + 3 轮自主闭环",
     },
 }
 
@@ -62,6 +75,9 @@ def resolve_options(
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     no_thinking: bool | None = None,
+    loop_rounds: int | None = None,
+    loop_effort: str | None = None,
+    loop_max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """预设 + 显式覆盖 → 最终选项。显式值优先，空值视为"未指定"。"""
     options: dict[str, Any] = {
@@ -70,6 +86,9 @@ def resolve_options(
         "reasoning_effort": "",
         "max_tokens": 0,
         "attempts": 2,
+        "loop_rounds": 0,
+        "loop_effort": "",
+        "loop_max_tokens": 0,
     }
     name = str(preset or "").strip().lower()
     if name in PRESETS:
@@ -85,6 +104,12 @@ def resolve_options(
             options["disable_thinking"] = False
     if no_thinking is not None:
         options["disable_thinking"] = bool(no_thinking)
+    if loop_rounds is not None:
+        options["loop_rounds"] = max(0, int(loop_rounds))
+    if loop_effort:
+        options["loop_effort"] = str(loop_effort)
+    if loop_max_tokens:
+        options["loop_max_tokens"] = int(loop_max_tokens)
     if options["disable_thinking"] and not options["max_tokens"]:
         # 关思考但没给上限：收口到 10000（防失控写满 32768）
         options["max_tokens"] = core.NO_THINKING_MAX_TOKENS
@@ -112,6 +137,9 @@ def apply_options(cfg, options: dict[str, Any]) -> dict[str, Any]:
         "thinking_budget": None,
         "reasoning_effort": core.LLM_OPTIONS["reasoning_effort"] or None,
         "disable_thinking": core.LLM_OPTIONS["disable_thinking"] or None,
+        "loop_rounds": int(options.get("loop_rounds") or 0) or None,
+        "loop_reasoning_effort": options.get("loop_effort") or None,
+        "loop_max_tokens": int(options.get("loop_max_tokens") or 0) or None,
     }
 
 
@@ -133,6 +161,10 @@ def run_hybrid(
     rounds: int = 1,
     stream: bool = True,
     resume: bool = False,
+    loop_rounds: int | None = None,
+    loop_effort: str | None = None,
+    loop_max_tokens: int | None = None,
+    loop_from_html: str = "",
     cfg: Any = None,
 ) -> dict:
     """程序化入口：`src.main --route hybrid` 与 CLI 共用这一条路径。"""
@@ -144,6 +176,9 @@ def run_hybrid(
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         no_thinking=no_thinking,
+        loop_rounds=loop_rounds,
+        loop_effort=loop_effort,
+        loop_max_tokens=loop_max_tokens,
     )
     if cfg is None:
         cfg = load_config()
@@ -167,6 +202,10 @@ def run_hybrid(
         resume=resume,
         llm_info=llm_info,
         axure_twice=bool(generate_twice),
+        loop_rounds=int(options.get("loop_rounds") or 0),
+        loop_effort=str(options.get("loop_effort") or ""),
+        loop_max_tokens=int(options.get("loop_max_tokens") or 0),
+        loop_from_html=str(loop_from_html or ""),
     )
 
 
@@ -203,6 +242,10 @@ def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
             reasoning_effort=getattr(args, "hybrid_reasoning_effort", "") or None,
             no_thinking=True if getattr(args, "hybrid_no_thinking", False) else None,
             resume=bool(getattr(args, "hybrid_reuse", False)),
+            loop_rounds=int(getattr(args, "loop_rounds", None) or 0),
+            loop_effort=getattr(args, "loop_reasoning_effort", "") or "",
+            loop_max_tokens=int(getattr(args, "loop_max_tokens", 0) or 0),
+            loop_from_html=getattr(args, "loop_from_html", "") or "",
         )
     except Exception as exc:  # noqa: BLE001 - 主链接线要给出可读原因
         print(f"[hybrid] 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
@@ -239,6 +282,20 @@ def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
                 axure.get("widgets"),
             )
         )
+    loop = composition.get("loop_trace") or {}
+    if loop.get("enabled"):
+        final = loop.get("final") or {}
+        print(
+            "[hybrid] loop rounds=%d accepted=%s stop=%s final_w30=%s composite=%s svg=%s"
+            % (
+                len(loop.get("rounds") or []),
+                loop.get("accepted_rounds"),
+                loop.get("stop_reason"),
+                (final.get("metrics") or {}).get("within30"),
+                final.get("composite"),
+                final.get("inline_svg"),
+            )
+        )
     return 0
 
 
@@ -250,8 +307,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset",
         default="",
-        choices=["", "fast", "quality"],
-        help="双档预设：fast=关思考+10000+3次；quality=low+32768+2次（默认按显式参数）",
+        choices=["", "fast", "quality", "refine"],
+        help="三档预设：fast=关思考+10000+3次；quality=low+32768+2次；"
+        "refine=R1 fast + 3 轮自主闭环（默认按显式参数）",
     )
     # Round 2 是"整篇重写"，三轮实测稳定负收益（93.80 / 86.34 / 76.50）且耗时翻倍，
     # 所以默认关。留着开关是为了下一轮改成"局部重画"后能直接接管。
@@ -307,6 +365,30 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只探测模型/端点支持哪些参数（极短 ping，不跑管线），然后退出",
     )
+    # ── 自主视觉闭环（VLM Critique & Surgical Patch Loop）────────────────
+    parser.add_argument(
+        "--loop-rounds",
+        type=int,
+        default=None,
+        help="自主校准最大轮数（默认按预设：0=关闭；1~5。每轮只出最多 6 条局部 Patch，不重写整页）",
+    )
+    parser.add_argument(
+        "--loop-reasoning-effort",
+        default="",
+        choices=["", "none", "minimal", "low", "medium", "high", "max"],
+        help="闭环轮次的思考档位（默认 low；与 Round 1 的档位互不影响）",
+    )
+    parser.add_argument(
+        "--loop-max-tokens",
+        type=int,
+        default=0,
+        help="闭环轮次的输出上限（默认 16384；强制流式）",
+    )
+    parser.add_argument(
+        "--loop-from-html",
+        default="",
+        help="直接从这份 HTML 起跑闭环（跳过 Round 1 生成；做零噪声单变量测试用）",
+    )
     return parser
 
 
@@ -329,6 +411,13 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens=int(getattr(args, "max_tokens", 0) or 0) or None,
         reasoning_effort=getattr(args, "reasoning_effort", "") or None,
         no_thinking=True if getattr(args, "no_thinking", False) else None,
+        loop_rounds=(
+            None
+            if getattr(args, "loop_rounds", None) is None
+            else max(0, int(args.loop_rounds))
+        ),
+        loop_effort=getattr(args, "loop_reasoning_effort", "") or None,
+        loop_max_tokens=int(getattr(args, "loop_max_tokens", 0) or 0) or None,
     )
     core.LLM_OPTIONS["stream"] = bool(getattr(args, "stream", True))
     core.LLM_OPTIONS["thinking_budget"] = int(getattr(args, "thinking_budget", 0) or 0)

@@ -80,9 +80,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hybrid-preset",
         default="fast",
-        choices=["fast", "quality"],
-        help="hybrid 双档：fast=关思考+max_tokens 10000+3 次择优（~1.5-2min/页）；"
-             "quality=low 思考+32768+2 次（~7-9min/页）",
+        choices=["fast", "quality", "refine"],
+        help="hybrid 三档：fast=关思考+max_tokens 10000+3 次择优（~1.5-2min/页）；"
+             "quality=low 思考+32768+2 次（~7-9min/页）；"
+             "refine=R1 fast + 3 轮自主闭环（ROI 局部 Patch，不重写整页）",
     )
     parser.add_argument(
         "--hybrid-attempts", type=int, default=0, help="覆盖预设的尝试次数（0=用预设）"
@@ -117,6 +118,30 @@ def _build_parser() -> argparse.ArgumentParser:
         "--hybrid-reuse",
         action="store_true",
         help="hybrid 复用输出目录里已有的 pack/final.html，只补发射（换 --tool 重发时用，不再调模型）",
+    )
+    # ── 自主视觉闭环（ROI 诊断 → 局部 Patch → 单调验收/回滚）──────────────
+    parser.add_argument(
+        "--loop-rounds",
+        type=int,
+        default=None,
+        help="自主校准最大轮数（1~5；不传按预设，fast/quality=0、refine=3）",
+    )
+    parser.add_argument(
+        "--loop-reasoning-effort",
+        default="",
+        choices=["", "none", "minimal", "low", "medium", "high", "max"],
+        help="闭环轮次的思考档位（默认 low，与 Round 1 分开配置）",
+    )
+    parser.add_argument(
+        "--loop-max-tokens",
+        type=int,
+        default=0,
+        help="闭环轮次的输出上限（默认 16384；强制流式）",
+    )
+    parser.add_argument(
+        "--loop-from-html",
+        default="",
+        help="直接从这份 HTML 起跑闭环（跳过 Round 1 生成，做零噪声单变量测试）",
     )
     parser.add_argument("--debug", action="store_true", help="打印更多日志")
     return parser

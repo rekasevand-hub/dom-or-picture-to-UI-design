@@ -2398,6 +2398,9 @@ STRUCTURE_JS = """(cfg) => {
             tag: control.tag,
             ratio: Math.round(ratio * 100) / 100,
             inter: Math.round(inter),
+            // 碰撞框（文字那一侧）：闭环要据此切 1:1 对照图。
+            box: [Math.round(rect.x), Math.round(rect.y),
+                  Math.round(rect.width), Math.round(rect.height)],
           });
         }
       }
@@ -2451,6 +2454,28 @@ STRUCTURE_JS = """(cfg) => {
       for (const rect of range2.getClientRects()) note(el, rect, 'text');
     }
   }
+  // 素材复用：同一个 `assets/…` 图片在可见 DOM 里被贴了几次。
+  // 模型见过"一枚小圆标"之后很容易把它当万能图标，一排贴 18 次——像素分掉得不多
+  // （面积小），但页面语义明显是错的，所以单独记一条可定位的软告警。
+  const assetMap = new Map();
+  for (const el of document.querySelectorAll('img[src^="assets/"]')) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    if (parseFloat(st.opacity || '1') === 0) continue;
+    const src = el.getAttribute('src') || '';
+    const row = assetMap.get(src) || {src: src, count: 0, boxes: []};
+    row.count += 1;
+    if (row.boxes.length < 24) {
+      row.boxes.push([Math.round(rect.x), Math.round(rect.y),
+                      Math.round(rect.width), Math.round(rect.height)]);
+    }
+    assetMap.set(src, row);
+  }
+  const assetReuse = Array.from(assetMap.values()).filter((row) => row.count > 1);
+  assetReuse.sort((a, b) => b.count - a.count);
+
   return {
     visible_elements: visible,
     absolute_elements: absolute,
@@ -2471,6 +2496,8 @@ STRUCTURE_JS = """(cfg) => {
     sidebar_text_count: sidebarTexts,
     bottom_clipped: bottomClipped,
     bottom_clipped_samples: bottomSamples,
+    // 同一素材被贴了多次的清单（count > 1）：闭环据此切图并让模型换成 inline svg
+    asset_reuse: assetReuse.slice(0, 8),
   };
 }"""
 
@@ -2796,6 +2823,16 @@ def structure_gate(
     elif overlaps:
         warnings.append("label-overlap")
 
+    # 素材复用（同一 `assets/…` 被贴多次）：只记软告警——面积小、不致命，
+    # 但闭环会把它当成 ROI 送进模型，让它换成语义正确的 inline svg。
+    reuse = [
+        item
+        for item in (structure.get("asset_reuse") or [])
+        if isinstance(item, dict) and int(item.get("count") or 0) > 1
+    ]
+    if reuse:
+        warnings.append("asset-reuse")
+
     hard_reasons = [reason for reason in reasons if reason in HARD_REASONS]
     soft_reasons = [reason for reason in reasons if reason in SOFT_REASONS]
     return {
@@ -2817,6 +2854,18 @@ def structure_gate(
         "nav_missing": missing_nav,
         "nav_sidebar": nav_count,
         "label_overlaps": overlaps[:5],
+        "asset_reuse": [
+            {
+                "src": str(item.get("src") or ""),
+                "count": int(item.get("count") or 0),
+                "boxes": [
+                    [int(v) for v in box]
+                    for box in (item.get("boxes") or [])
+                    if isinstance(box, list) and len(box) == 4
+                ][:24],
+            }
+            for item in reuse
+        ][:8],
     }
 
 
@@ -3326,6 +3375,160 @@ def emit_axure(
 # ── 编排 ────────────────────────────────────────────────────────────────────
 
 
+def _loop_phase(
+    image_path: Path,
+    out_dir: Path,
+    pack: dict,
+    composition: dict,
+    cfg,
+    *,
+    rounds: int,
+    effort: str,
+    max_tokens: int,
+    stream: bool = True,
+) -> dict:
+    """把 Round 1 胜出稿交给多轮自主闭环，并把结果并回 composition。
+
+    为什么并回 `composition` 而不是另起一份：发射端（`_emit_phase`）只认
+    `composition["final_html"]` 与 `rounds[*].accepted` 的 `browser_png`。
+    闭环胜出稿必须挂成"最后一条 accepted"，下游的 `browser→Figma` 才比的是它。
+    """
+    from . import loop as loop_mod
+
+    accepted = [entry for entry in composition.get("rounds") or [] if entry.get("accepted")]
+    baseline = accepted[0] if accepted else None
+    if baseline is None or not baseline.get("html"):
+        # 没有可用的 Round 1 稿（全被截断/熔断）→ 闭环无从下手，保持原样
+        composition["loop_trace"] = {
+            "enabled": True,
+            "rounds": [],
+            "stop_reason": "no-baseline",
+        }
+        return composition
+
+    canvas = pack.get("canvas") or {}
+    width = int(canvas.get("width") or 0)
+    height = int(canvas.get("height") or 0)
+    background = str(canvas.get("background") or "")
+    nav_expected = nav_expectations(pack, _ocr_texts_for(out_dir))
+    print(
+        "[loop] 起点 %s  w30=%.2f  rounds=%d  effort=%s  max_tokens=%d"
+        % (
+            Path(str(baseline["html"])).stem,
+            float((baseline.get("metrics") or {}).get("within30") or 0),
+            int(rounds),
+            effort or "-",
+            int(max_tokens),
+        )
+    )
+    result = loop_mod.run_loop(
+        baseline=baseline,
+        pack=pack,
+        out_dir=out_dir,
+        width=width,
+        height=height,
+        background=background,
+        cfg=cfg,
+        rounds=int(rounds),
+        effort=effort,
+        max_tokens=int(max_tokens),
+        nav_expected=nav_expected,
+        stream=stream,
+    )
+
+    final = result["final"]
+    # 只有最终胜出稿挂 accepted；之前那些 Round 1 attempt 的 accepted 全部清掉，
+    # 否则 `_emit_phase` 会取到第一份（可能已经被闭环淘汰的）渲染图。
+    for entry in composition.get("rounds") or []:
+        entry["accepted"] = False
+    winner_round = max(
+        [int(entry.get("round") or 0) for entry in composition.get("rounds") or []] or [1]
+    ) + 1
+    final = {**final, "round": winner_round, "accepted": True}
+    composition["rounds"].append(final)
+    composition["final_html"] = result["final_html"]
+    composition["winner_round"] = winner_round
+    composition["winner_label"] = Path(str(final.get("html") or "")).stem
+    composition["gate_passed"] = bool((final.get("gate") or {}).get("ok"))
+    composition["structure_degraded"] = not composition["gate_passed"]
+    composition["loop_trace"] = {
+        "enabled": True,
+        "rounds_requested": int(rounds),
+        "rounds": result["rounds"],
+        "accepted_rounds": result["accepted_rounds"],
+        "stop_reason": result["stop_reason"],
+        "baseline": result["baseline"],
+        "final": {
+            "round": winner_round,
+            "metrics": final.get("metrics") or {},
+            "composite": loop_mod.composite_score(final.get("metrics") or {}),
+            "inline_svg": int(final.get("inline_svg") or 0),
+            "gate": {
+                key: (final.get("gate") or {}).get(key)
+                for key in (
+                    "ok",
+                    "reasons",
+                    "warnings",
+                    "absolute_ratio",
+                    "text_coverage",
+                    "canvas_overflow",
+                    "nav_missing",
+                    "asset_reuse",
+                )
+            },
+        },
+        "effort": effort or None,
+        "max_tokens": int(max_tokens),
+    }
+    return composition
+
+
+def _loop_baseline_from_html(
+    html_path: Path,
+    out_dir: Path,
+    pack: dict,
+    cfg,
+) -> dict:
+    """把一份现成 HTML 打成 baseline entry（`--loop-from-html` 用）。
+
+    刻意重渲染一次而不是复用别人的截图：闭环要拿"这份 HTML 现在长什么样"当起点，
+    否则 ROI 的坐标对不上。
+    """
+    from . import loop as loop_mod
+
+    canvas = pack.get("canvas") or {}
+    width = int(canvas.get("width") or 0)
+    height = int(canvas.get("height") or 0)
+    background = str(canvas.get("background") or "")
+    html_text = Path(html_path).read_text(encoding="utf-8")
+    target = Path(out_dir) / "final.html"
+    if Path(html_path).resolve() != target.resolve():
+        target.write_text(html_text, encoding="utf-8")
+    entry = loop_mod.score_html(
+        html_text,
+        out_dir=Path(out_dir),
+        label="loop_base",
+        width=width,
+        height=height,
+        pack=pack,
+        background=background,
+        nav_expected=nav_expectations(pack, _ocr_texts_for(Path(out_dir))),
+        cfg=cfg,
+    )
+    entry["round"] = 1
+    entry["accepted"] = True
+    print(
+        "[loop] 从既有 HTML 起跑 %s  w30=%.2f w15=%.2f  gate=%s"
+        % (
+            Path(html_path).name,
+            entry["metrics"].get("within30", 0),
+            entry["metrics"].get("within15", 0),
+            "ok" if entry["gate"].get("ok") else "/".join(entry["gate"].get("reasons") or []),
+        )
+    )
+    return entry
+
+
 def run_once(
     image_path: Path,
     out_dir: Path,
@@ -3336,9 +3539,25 @@ def run_once(
     resume: bool = False,
     llm_info: dict | None = None,
     axure_twice: bool = True,
+    loop_rounds: int = 0,
+    loop_effort: str = "",
+    loop_max_tokens: int = 0,
+    loop_from_html: str = "",
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
+    loop_rounds = max(0, int(loop_rounds or 0))
+    loop_effort = str(loop_effort or "").strip()
+    loop_max_tokens = int(loop_max_tokens or 0)
+    if loop_rounds and not loop_max_tokens:
+        from . import loop as loop_mod
+
+        loop_max_tokens = loop_mod.LOOP_MAX_TOKENS_DEFAULT
+    if loop_rounds and not loop_effort:
+        from . import loop as loop_mod
+
+        loop_effort = loop_mod.LOOP_EFFORT_DEFAULT
+
     if resume:
         # 复用已产出的 pack + final.html，只补发射与打分：VLM 那几分钟不重跑。
         pack_path = out_dir / "grounding_pack.json"
@@ -3354,11 +3573,75 @@ def run_once(
             # 补发参数单独记在 emit_llm，不污染生成记录。
             if llm_info:
                 previous["emit_llm"] = llm_info
+            if loop_rounds:
+                # `--hybrid-reuse --loop-rounds N`：从既有 final.html 起跑闭环，
+                # 不再调 Round 1 的模型（零噪声单变量测试就用这条）。
+                baseline = _loop_baseline_from_html(final_html_path, out_dir, pack, cfg)
+                composition["rounds"] = [baseline]
+                composition["final_html"] = str(out_dir / "final.html")
+                composition["winner_round"] = 1
+                composition["winner_label"] = Path(str(baseline["html"])).stem
+                composition = _loop_phase(
+                    image_path,
+                    out_dir,
+                    pack,
+                    composition,
+                    cfg,
+                    rounds=loop_rounds,
+                    effort=loop_effort,
+                    max_tokens=loop_max_tokens,
+                    stream=bool(LLM_OPTIONS["stream"]),
+                )
             return _emit_phase(
                 image_path, out_dir, pack, composition, previous, emit, started,
                 axure_twice=axure_twice,
             )
         print("[pack ] resume 失败：缺 pack/final.html，改为完整跑一遍")
+    if loop_from_html:
+        # `--loop-from-html`：跳过 Round 1 生成，直接从一份现成 HTML 起跑。
+        # pack 优先复用输出目录里的（同页面重跑更快），没有就现建。
+        pack_path = out_dir / "grounding_pack.json"
+        if pack_path.is_file():
+            pack = json.loads(pack_path.read_text(encoding="utf-8"))
+            print(f"[pack ] 复用 {pack_path.name}（--loop-from-html）")
+        else:
+            print(f"[pack ] {image_path} -> {out_dir}")
+            pack = build_grounding_pack(image_path, out_dir)
+        baseline = _loop_baseline_from_html(Path(loop_from_html), out_dir, pack, cfg)
+        composition = {
+            "final_html": str(out_dir / "final.html"),
+            "winner_round": 1,
+            "winner_label": Path(str(baseline["html"])).stem,
+            "gate_passed": bool((baseline.get("gate") or {}).get("ok")),
+            "structure_degraded": not bool((baseline.get("gate") or {}).get("ok")),
+            "rounds": [baseline],
+        }
+        composition = _loop_phase(
+            image_path,
+            out_dir,
+            pack,
+            composition,
+            cfg,
+            rounds=loop_rounds or 1,
+            effort=loop_effort,
+            max_tokens=loop_max_tokens,
+            stream=bool(LLM_OPTIONS["stream"]),
+        )
+        result: dict[str, Any] = {
+            "schema_version": "hybrid-prototype/2.0",
+            "image": str(image_path),
+            "out": str(out_dir),
+            "pack": pack["meta"],
+            "pack_schema": pack.get("schema_version"),
+            "llm": llm_info or {},
+            "composition": composition,
+            "total_seconds": round(time.time() - started, 2),
+            "emit": {},
+        }
+        return _emit_phase(
+            image_path, out_dir, pack, composition, result, emit, started,
+            axure_twice=axure_twice,
+        )
     print(f"[pack ] {image_path} -> {out_dir}")
     pack = build_grounding_pack(image_path, out_dir)
     print(
@@ -3373,6 +3656,18 @@ def run_once(
         )
     )
     composition = compose_html(pack, image_path, out_dir, rounds=rounds, cfg=cfg)
+    if loop_rounds:
+        composition = _loop_phase(
+            image_path,
+            out_dir,
+            pack,
+            composition,
+            cfg,
+            rounds=loop_rounds,
+            effort=loop_effort,
+            max_tokens=loop_max_tokens,
+            stream=bool(LLM_OPTIONS["stream"]),
+        )
     result: dict[str, Any] = {
         "schema_version": "hybrid-prototype/2.0",
         "image": str(image_path),
@@ -3447,6 +3742,9 @@ def _emit_phase(
         {"label": Path(entry.get("html") or "").stem, "finish_reason": entry.get("finish_reason")}
         for entry in rounds
     ]
+    if composition.get("loop_trace") is not None:
+        # 闭环留痕单独一块：ROI / Patch / 采纳判定 / 分数轨迹 / token。
+        result["loop_trace"] = composition["loop_trace"]
     result["total_seconds"] = round(time.time() - started, 2)
     (out_dir / "hybrid_report.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
