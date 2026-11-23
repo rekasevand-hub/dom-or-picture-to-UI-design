@@ -267,6 +267,11 @@ def measure(image: np.ndarray, boxes: list[list[int]]) -> dict:
     }
 
 
+def _anchor_text(item: dict) -> str:
+    """锚点文本：REF 侧是 `text`，DOM 侧（STRUCTURE_JS）是 `t`。"""
+    return str((item or {}).get("text") or (item or {}).get("t") or "")
+
+
 def _normalize_anchor(text: str) -> str:
     """锚点归一化：只留字母/数字/汉字，小写。标点与空白不参与匹配。"""
     import re
@@ -291,8 +296,8 @@ def anchor_geometry_diff(
     返回全局指标 + 按漂移降序的 Top N 明细（含方向标签）。
     """
     width, height = int(canvas[0]), int(canvas[1])
-    refs = [r for r in (ref_anchors or []) if _normalize_anchor(r.get("text"))]
-    nows = [r for r in (now_anchors or []) if _normalize_anchor(r.get("text"))]
+    refs = [r for r in (ref_anchors or []) if _normalize_anchor(_anchor_text(r))]
+    nows = [r for r in (now_anchors or []) if _normalize_anchor(_anchor_text(r))]
     if not refs:
         return {
             "anchor_match_rate": 0.0, "median_err_px": 0.0, "p90_err_px": 0.0,
@@ -301,7 +306,7 @@ def anchor_geometry_diff(
 
     buckets: dict[str, list[dict]] = {}
     for item in nows:
-        buckets.setdefault(_normalize_anchor(item.get("text")), []).append(item)
+        buckets.setdefault(_normalize_anchor(_anchor_text(item)), []).append(item)
 
     def centre(box) -> tuple[float, float]:
         return (float(box[0]) + float(box[2]) / 2.0, float(box[1]) + float(box[3]) / 2.0)
@@ -309,7 +314,7 @@ def anchor_geometry_diff(
     used: set[int] = set()
     matched: list[dict] = []
     for ref in refs:
-        key = _normalize_anchor(ref.get("text"))
+        key = _normalize_anchor(_anchor_text(ref))
         candidates = [item for item in buckets.get(key, []) if id(item) not in used]
         if not candidates:
             continue
@@ -333,7 +338,7 @@ def anchor_geometry_diff(
         )
         matched.append(
             {
-                "text": str(ref.get("text") or "")[:24],
+                "text": _anchor_text(ref)[:24],
                 "ref_box": rbox[:4],
                 "now_box": nbox[:4],
                 "dx": int(round(dx)),
