@@ -74,6 +74,10 @@ W15_COLLAPSE_DROP = 15.0
 W15_COLLAPSE_PENALTY = 3.0
 #: 每处 `media-*` 几何问题的扣分（重贴/压字/漂移/出界）。
 MEDIA_ISSUE_PENALTY = 1.5
+#: 锚点几何扣分：出画布每个 -2；匹配率落后最佳 >0.08 或中位误差多 40px 各 -2。
+ANCHOR_OFFSCREEN_PENALTY = 2.0
+ANCHOR_RATE_PENALTY = 2.0
+ANCHOR_ERR_PENALTY = 2.0
 SOFT_REASON_PENALTY = 0.75
 # 关思考档的两个止损阀：默认输出上限收口到 14000，正文超过 36000 字符直接掐流。
 # 依据：`none` 档实测出现过 58,749 字符的失控生成，白烧 229s 还被 max_tokens 截断。
@@ -90,6 +94,8 @@ TABLE_MIN_COLS = 3
 # 拆到两个区块里，模型只能靠猜。小于这个面积占比且只有一行文字的，直接退回
 # 页级桶，按视觉行重新成组。
 MIN_SECTION_AREA_RATIO = 0.02
+
+from . import ruler as _ruler
 
 from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
 
@@ -238,6 +244,17 @@ def _brand_logo_asset(
     w = x1 - x0
     h = y1 - y0
     if w < 72 or h < 20 or w * h > width * height * 0.05:
+        return None, None
+
+    # 纯文字条（页眉工具行 "其他 [切换城市 广州]"）不是品牌：内部几乎全被小字铺满、
+    # 又没有大字号字标或色块时直接放弃，让模型用文字正常排。
+    logo_text_boxes = [[int(v) for v in it["box"]] for it in texts]
+    covered = _text_cover_ratio([x0, y0, w, h], logo_text_boxes)
+    tallest = _max_text_height([x0, y0, w, h], logo_text_boxes)
+    # 细长条（高 ≤56、宽高比 ≥5）+ 有 OCR 小字 = 页眉工具行，不是品牌块
+    if h <= 56 and w / float(max(1, h)) >= 5.0 and covered >= 0.08:
+        return None, None
+    if tallest <= 24 and covered >= 0.08 and _looks_like_text_strip(image[y0:y1, x0:x1]):
         return None, None
 
     assets_dir = out_dir / "assets"
@@ -425,6 +442,7 @@ def _extract_media_assets(
     count, labels, stats, _ = cv2.connectedComponentsWithStats(grid, 8)
 
     skip = list(skip_boxes or [])
+    headline_boxes: list[list[int]] = []
     candidates: list[list[int]] = []
     for index in range(1, count):
         gx, gy, gw, gh, _area = (int(v) for v in stats[index])
@@ -455,10 +473,19 @@ def _extract_media_assets(
         # 大字号常规文本为主的块（吸底文字横幅、大标题卡片）不切：这些字必须由
         # HTML 原生画。判据只看"框内最大的那段 OCR 文本有多高"，与文案无关。
         if text_ratio >= 0.06 and _max_text_height(box, text_boxes or []) >= max(26, int(bh * 0.06)):
+            # 大字横幅：整块不切（文字要可编辑），但里面可能压着二维码/样机/图表，
+            # 掩掉 OCR 文本后再做一次子连通域，把非文本部分单独切出来。
+            headline_boxes.append(box)
             continue
         if _looks_like_rule_grid(crop_edges) and text_ratio > 0.10:
             continue  # 表格：横线为主 + 有文字 → 保持可编辑
         candidates.append(box)
+
+    for parent in headline_boxes[:3]:
+        for child in _sub_regions_after_masking(image, edges, parent, text_boxes or [], canvas_area):
+            if any(_overlap_ratio(child, other) > 0.5 for other in skip):
+                continue
+            candidates.append(child)
 
     candidates.sort(key=lambda b: b[2] * b[3], reverse=True)
     picked: list[list[int]] = []
@@ -507,6 +534,86 @@ def _max_text_height(box: list[int], text_boxes: list[list[int]]) -> int:
             continue
         tallest = max(tallest, int(oh))
     return tallest
+
+
+
+
+def _looks_like_text_strip(patch) -> bool:
+    """这块候选是不是"一串小字"（页眉工具行），而不是一个图形/艺术字品牌块。
+
+    判据：二值化后连通域 ≥5 个、且最大连通域面积占比 <12%——真 Logo（字标/图形）
+    通常只有 1~3 个大连通域。与字号、页面、文案无关。
+    """
+    import cv2
+    import numpy as np
+
+    if patch is None or patch.size == 0:
+        return False
+    gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+    flat = float(np.median(gray))
+    ink = (np.abs(gray.astype(np.float32) - flat) > 30).astype(np.uint8) * 255
+    count, _labels, stats, _c = cv2.connectedComponentsWithStats(ink, 8)
+    blobs = [int(stats[i, 4]) for i in range(1, count) if int(stats[i, 4]) >= 12]
+    if len(blobs) < 5:
+        return False
+    total = float(max(1, ink.shape[0] * ink.shape[1]))
+    if max(blobs) / total >= 0.12:
+        return False
+    # 开运算后还剩多少"粗墨块"：小字笔画会被 7×7 开运算抹掉，图形/艺术字不会
+    opened = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    return float((opened > 0).mean()) < 0.012
+
+
+def _sub_regions_after_masking(
+    image,
+    edges,
+    parent: list[int],
+    text_boxes: list[list[int]],
+    canvas_area: float,
+) -> list[list[int]]:
+    """把父块里的 OCR 文本挖空，再在剩余区域做子连通域（找二维码/样机/图表）。
+
+    只在"整块因大字文本被拒"时调用。子块仍要过面积下限、长宽比 ≤3.5、
+    边缘密度与右缘窄条四道门——避免把横幅的纯底色边角切出来。
+    """
+    import cv2
+    import numpy as np
+
+    px, py, pw, ph = [int(v) for v in parent]
+    if pw < 80 or ph < 60:
+        return []
+    crop = edges[py : py + ph, px : px + pw]
+    mask = (crop > 0).astype(np.uint8) * 255
+    for box in text_boxes:
+        try:
+            bx, by, bw, bh = (int(v) for v in box)
+        except (TypeError, ValueError):
+            continue
+        cv2.rectangle(
+            mask,
+            (bx - px - 4, by - py - 4),
+            (bx - px + bw + 4, by - py + bh + 4),
+            0,
+            -1,
+        )
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+    out: list[list[int]] = []
+    for index in range(1, count):
+        x, y, w, h, _area = (int(v) for v in stats[index])
+        if w < MEDIA_MIN_SIDE or h < MEDIA_MIN_SIDE:
+            continue
+        if max(w / float(h), h / float(w)) > MEDIA_MAX_ASPECT:
+            continue
+        if (w * h) / canvas_area < MEDIA_MIN_AREA_RATIO:
+            continue
+        gx, gy = px + x, py + y
+        if float((crop[y : y + h, x : x + w] > 0).mean()) < MEDIA_EDGE_MIN:
+            continue
+        if gx + w >= image.shape[1] - 24 and w <= MEDIA_EDGE_STRIP_WIDTH:
+            continue
+        out.append([gx, gy, w, h])
+    return out
 
 
 def _text_cover_ratio(box: list[int], text_boxes: list[list[int]]) -> float:
@@ -1657,6 +1764,8 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
     pixel_sidebar_rows = sidebar_rows_pixel(image, canvas, macro)
     # 品牌块先出图（它要按**未掩膜**的原图裁）
     logo_record, logo_box = _brand_logo_asset(image, canvas, macro, texts, out_dir)
+    # 像素标尺：骨架 / 取色 / 主色板（零 Token，纯 NumPy，单页 <30ms）
+    pixel_ruler = _ruler.measure(image, [it["box"] for it in texts])
     # 外置刻度尺参考图（送模型的就是这张，画面本体零遮挡）
     ruler = build_ruler_image(image, out_dir / "reference_ruler.png")
 
@@ -1786,6 +1895,12 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         "block_hints": block_hints,
         "content_outline": outline,
         "assets": assets,
+        "pixel_ruler": {
+            "skeleton": pixel_ruler["skeleton"],
+            "palette": pixel_ruler["palette"],
+            "text_probe": pixel_ruler["text_probe"][:48],
+            "seconds": pixel_ruler["seconds"],
+        },
         "meta": {
             "perception_seconds": round(seconds_perception, 2),
             "containers": report.containers,
@@ -2061,6 +2176,22 @@ def _rules_for(canvas: dict, macro: dict) -> str:
     return rules
 
 
+
+def _ruler_brief(pack: dict) -> str:
+    """把 `pixel_ruler` 压成给 R1 的紧凑摘要（无标尺数据时返回空串）。"""
+    data = pack.get("pixel_ruler") or {}
+    if not data.get("skeleton") and not data.get("palette"):
+        return ""
+    try:
+        return _ruler.compact_brief(
+            data.get("skeleton") or {},
+            data.get("palette") or {},
+            data.get("text_probe") or [],
+        )
+    except Exception:  # noqa: BLE001 - 标尺只是增强，坏了不能拖垮生成
+        return ""
+
+
 def prompt_payload(pack: dict) -> dict:
     """喂给模型的全部事实——**只有四类**，没有任何逐条坐标。"""
     return {
@@ -2076,6 +2207,14 @@ def prompt_payload(pack: dict) -> dict:
 def _user_round1(pack: dict, image_uri: str) -> list[dict]:
     facts = json.dumps(prompt_payload(pack), ensure_ascii=False, indent=1)
     rules = _rules_for(pack["canvas"], pack["macro_layout"])
+    brief = _ruler_brief(pack)
+    if brief:
+        rules += (
+            "\n\n【实测标尺（像素真值，优先于目测）】\n"
+            + brief
+            + "\n落布局时：色带高度、分栏宽度、块底色与文字 Hex 必须与上面一致；"
+            "正文仍用语义化 flex/grid 流式排，不要为对齐把整页写成 absolute。"
+        )
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
@@ -3797,13 +3936,24 @@ def _generate_and_score(messages, out_dir: Path, index: int, width: int, height:
     info = render_html(html_path, render_png, width, height, sidebar_width=sidebar_width)
     metrics = score_pair(ref_path_for(out_dir), render_png)
     coverage = text_coverage(html, pack)
+    structure = info.get("structure") or {}
     gate = structure_gate(
-        info.get("structure") or {},
+        structure,
         coverage,
         canvas={"width": width, "height": height},
         nav_expected=nav_expectations(pack, _ocr_texts_for(out_dir)),
         media_targets=(pack.get("meta") or {}).get("media_assets") or [],
     )
+    # 锚点几何差分：REF 的 OCR 锚点 ↔ NOW 的可见文本块（确定性匹配，零 Token）
+    anchors = _ruler.anchor_geometry_diff(
+        _ocr_texts_for(out_dir),
+        structure.get("media_texts") or [],
+        (width, height),
+    )
+    gate["anchors"] = anchors
+    if anchors.get("offscreen_anchors") or _systematic_drift(anchors):
+        if "layout-drift" not in gate["warnings"]:
+            gate["warnings"].append("layout-drift")
     return {
         "round": index,
         "html": str(html_path),
@@ -3894,6 +4044,22 @@ def _pack_for(out_dir: Path) -> dict:
     return json.loads((out_dir / "grounding_pack.json").read_text(encoding="utf-8"))
 
 
+
+def _systematic_drift(anchors: dict, *, min_count: int = 3, min_px: int = 25) -> bool:
+    """同一方向 ≥3 条锚点偏移 >25px 才算"成片漂移"（单条长文本不算）。"""
+    worst = anchors.get("worst") or []
+    for sign_axis in (0, 1):
+        for sign in (1, -1):
+            hits = 0
+            for item in worst:
+                value = item.get("dx") if sign_axis == 0 else item.get("dy")
+                if value is not None and value * sign > min_px:
+                    hits += 1
+            if hits >= min_count:
+                return True
+    return False
+
+
 def _ocr_texts_for(out_dir: Path) -> list[dict]:
     """导航清单要按坐标挑，只能读 `ocr_truth.json`（这份**永不进 pack**）。"""
     path = out_dir / "ocr_truth.json"
@@ -3938,6 +4104,15 @@ def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
 
     best15 = max((within15(entry) for entry in pool), default=0.0)
 
+    def _anchors(entry: dict) -> dict:
+        return (entry.get("gate") or {}).get("anchors") or {}
+
+    best_rate = max((float(_anchors(e).get("anchor_match_rate") or 0) for e in pool), default=0.0)
+    best_med = min(
+        (float(_anchors(e).get("median_err_px") or 0) for e in pool if _anchors(e)),
+        default=0.0,
+    )
+
     def composite(entry: dict) -> float:
         """与闭环同一把尺子：`0.6*w30 + 0.4*w15`。
 
@@ -3956,7 +4131,19 @@ def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
             score -= W15_COLLAPSE_PENALTY
         # 媒体贴错（重贴/叠字/漂移）是"看得见的假"，一票扣分但不否决
         issues = int(((entry.get("gate") or {}).get("media_issues") or {}).get("count") or 0)
-        return score - MEDIA_ISSUE_PENALTY * issues
+        score -= MEDIA_ISSUE_PENALTY * issues
+        # 锚点几何：把底栏挤出画布、或大批锚点对不上的稿子，不能靠留白拿高分
+        anchors = _anchors(entry)
+        if anchors:
+            offscreen = int(anchors.get("offscreen_anchors") or 0)
+            score -= ANCHOR_OFFSCREEN_PENALTY * offscreen
+            rate = float(anchors.get("anchor_match_rate") or 0)
+            if best_rate and best_rate - rate > 0.08:
+                score -= ANCHOR_RATE_PENALTY
+            med = float(anchors.get("median_err_px") or 0)
+            if best_med and med - best_med > 40:
+                score -= ANCHOR_ERR_PENALTY
+        return score
 
     winner = max(
         pool,

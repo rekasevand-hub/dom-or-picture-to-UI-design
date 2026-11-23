@@ -478,6 +478,69 @@ def media_rois(issues: list[dict], canvas: tuple[int, int]) -> list[dict]:
     return rows
 
 
+
+#: `layout-drift` 的 ROI 优先级：placeholder-icon(950) 与 label-overlap(900) 之间。
+DRIFT_ROI_SCORE = 920
+
+
+def drift_rois(anchors: dict, canvas: tuple[int, int], *, min_px: float = 25.0) -> list[dict]:
+    """把"成片漂移/出画布"的锚点变成 1:1 焦点块（含 px 偏移与两侧坐标）。"""
+    width, height = int(canvas[0]), int(canvas[1])
+    rows: list[dict] = []
+    for item in (anchors.get("worst") or [])[:6]:
+        if not isinstance(item, dict):
+            continue
+        if float(item.get("err") or 0) < min_px and not item.get("offscreen"):
+            continue
+        try:
+            ref_box = [int(v) for v in item.get("ref_box") or []]
+            now_box = [int(v) for v in item.get("now_box") or []]
+        except (TypeError, ValueError):
+            continue
+        if len(ref_box) != 4 or len(now_box) != 4:
+            continue
+        x0 = max(0, min(ref_box[0], now_box[0]) - 12)
+        y0 = max(0, min(ref_box[1], now_box[1]) - 12)
+        x1 = min(width, max(ref_box[0] + ref_box[2], now_box[0] + now_box[2]) + 12)
+        y1 = min(height, max(ref_box[1] + ref_box[3], now_box[1] + now_box[3]) + 12)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            continue
+        rows.append(
+            {
+                "reason": "layout-drift",
+                "box": [x0, y0, x1 - x0, y1 - y0],
+                "score": DRIFT_ROI_SCORE,
+                "text": str(item.get("text") or "")[:20],
+                "dx": int(item.get("dx") or 0),
+                "dy": int(item.get("dy") or 0),
+                "ref_box": ref_box,
+                "now_box": now_box,
+                "offscreen": bool(item.get("offscreen")),
+            }
+        )
+    return rows
+
+
+def _median_hex(png_path, box: list[int]) -> str | None:
+    """ROI 在某个渲染里的中位色（给"REF vs NOW 底色对照"用）。"""
+    try:
+        image = imread_unicode(png_path)
+    except Exception:  # noqa: BLE001
+        return None
+    if image is None or getattr(image, "size", 0) == 0:
+        return None
+    x, y, w, h = [int(v) for v in box]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(image.shape[1], x + max(2, w)), min(image.shape[0], y + max(2, h))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    import numpy as np
+
+    patch = image[y0:y1, x0:x1].reshape(-1, image.shape[2] if image.ndim == 3 else 1)
+    median = np.median(patch, axis=0)[:3]
+    return "#%02x%02x%02x" % tuple(int(max(0, min(255, round(float(v))))) for v in median)
+
+
 def placeholder_rois(items: list[dict], canvas: tuple[int, int]) -> list[dict]:
     """确认后的假图标 → 高优先级故障区（950，仅次于 asset-reuse 的 1000）。"""
     boxes: list[list[int]] = []
@@ -701,6 +764,22 @@ def write_pair_image(
     )
     cv2.putText(canvas, label, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (20, 20, 20), 1, cv2.LINE_AA)
     cv2.putText(canvas, "REF", (6, header_h + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 200), 1)
+    # 跨图连通参考网格：每 100px 一道淡线（横跨左右两图与中缝）+ 边缘坐标数字。
+    # 零 Token，只为让模型和自己都看得出"横向差多少、纵向松几行"。
+    grid = (222, 208, 168)
+    for offset in range(100, w, 100):
+        cv2.line(canvas, (offset, header_h), (offset, header_h + h), grid, 1)
+        cv2.line(canvas, (w + gap + offset, header_h), (w + gap + offset, header_h + h), grid, 1)
+    for offset in range(100, h, 100):
+        cv2.line(canvas, (0, header_h + offset), (canvas.shape[1], header_h + offset), grid, 1)
+    for offset in range(100, w, 100):
+        cv2.putText(canvas, str(offset), (offset + 2, header_h - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (120, 120, 120), 1)
+        cv2.putText(canvas, str(offset), (w + gap + offset + 2, header_h - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (120, 120, 120), 1)
+    for offset in range(100, h, 100):
+        cv2.putText(canvas, str(offset), (w + gap - 30, header_h + offset - 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (120, 120, 120), 1)
     cv2.putText(
         canvas,
         "NOW",
@@ -785,6 +864,7 @@ def build_focus_pack(
             gate_rois(gate, canvas)
             + placeholder_rois(placeholder["items"], canvas)
             + media_rois((gate.get("media_issues") or {}).get("items") or [], canvas)
+            + drift_rois(gate.get("anchors") or {}, canvas)
         )
     ]
     # 按分数定序：asset-reuse(1000) → placeholder-icon(950) → label-overlap(900) → ...
@@ -796,6 +876,10 @@ def build_focus_pack(
         for item in fixed_all
         if roi_category(item.get("reason")) in cooldown
     ]
+    for item in fixed:
+        if item.get("reason") in {"layout-drift"} or str(item.get("reason") or "").startswith("media-"):
+            item["ref_bg"] = _median_hex(ref_path, item["box"])
+            item["now_bg"] = _median_hex(render_path, item["box"])
     dynamic = diff_rois(ref_path, render_path, canvas, limit=ROI_TOP_K)
     merged: list[dict] = []
     for item in fixed:
@@ -881,6 +965,7 @@ def build_focus_pack(
         "cooled": cooled,
         "placeholder": placeholder,
         "media": gate.get("media_issues") or {"count": 0, "kinds": {}, "items": []},
+        "anchors": gate.get("anchors") or {},
         "overview": str(overview) if overview else None,
         "seconds": round(time.time() - started, 2),
     }
@@ -1266,6 +1351,36 @@ def build_loop_messages(
             )
         )
 
+    # 锚点几何：给 px 偏移与出画布明细，让模型按具体位移改 CSS
+    anchors = focus.get("anchors") or {}
+    if anchors.get("worst"):
+        gate_lines.append(
+            "anchor: match=%.3f median=%.1fpx p90=%.1fpx offscreen=%d"
+            % (
+                float(anchors.get("anchor_match_rate") or 0),
+                float(anchors.get("median_err_px") or 0),
+                float(anchors.get("p90_err_px") or 0),
+                int(anchors.get("offscreen_anchors") or 0),
+            )
+        )
+        for item in (anchors.get("worst") or [])[:4]:
+            gate_lines.append(
+                "  drift %s ref=%s now=%s dx=%+d dy=%+d%s"
+                % (
+                    item.get("text"),
+                    item.get("ref_box"),
+                    item.get("now_box"),
+                    int(item.get("dx") or 0),
+                    int(item.get("dy") or 0),
+                    "（出画布）" if item.get("offscreen") else "",
+                )
+            )
+    for item in (focus.get("rois") or [])[:5]:
+        if item.get("ref_bg") or item.get("now_bg"):
+            gate_lines.append(
+                "  bg %s: REF=%s NOW=%s" % (item.get("reason"), item.get("ref_bg"), item.get("now_bg"))
+            )
+
     # 媒体贴错：给出"原图目标框 vs 当前错位框"，让模型按坐标归位、每张只贴一次
     media = focus.get("media") or {}
     md_items = [item for item in (media.get("items") or []) if isinstance(item, dict)]
@@ -1590,6 +1705,7 @@ def decide(
     text_info: dict | None = None,
     placeholder_info: dict | None = None,
     media_info: dict | None = None,
+    anchor_info: dict | None = None,
     structure_info: dict | None = None,
 ) -> dict:
     """单调准入判定。返回 `{accept, reason, detail, deltas}`。
@@ -1802,6 +1918,67 @@ def decide(
                 "deltas": deltas,
             }
 
+    # 2b-2b) 锚点几何守卫：Patch 把整页几何搞坏（更多锚点出画布 / 中位误差暴涨 /
+    #        匹配率骤降）一律回滚——这类退化常常伴随 within30 上涨，不能靠分数放行。
+    if anchor_info:
+        before = anchor_info.get("before") or {}
+        after = anchor_info.get("after") or {}
+        if before and after:
+            if int(after.get("offscreen_anchors") or 0) > int(before.get("offscreen_anchors") or 0):
+                return {
+                    "accept": False,
+                    "reason": "rollback",
+                    "detail": "锚点出画布 %d→%d" % (
+                        int(before.get("offscreen_anchors") or 0),
+                        int(after.get("offscreen_anchors") or 0),
+                    ),
+                    "deltas": deltas,
+                }
+            med_before = float(before.get("median_err_px") or 0)
+            med_after = float(after.get("median_err_px") or 0)
+            if med_after > med_before + 8.0:
+                return {
+                    "accept": False,
+                    "reason": "rollback",
+                    "detail": "锚点中位误差恶化 %.1f→%.1fpx" % (med_before, med_after),
+                    "deltas": deltas,
+                }
+            rate_before = float(before.get("anchor_match_rate") or 0)
+            rate_after = float(after.get("anchor_match_rate") or 0)
+            if rate_before - rate_after > 0.05:
+                return {
+                    "accept": False,
+                    "reason": "rollback",
+                    "detail": "锚点匹配率下跌 %.3f→%.3f" % (rate_before, rate_after),
+                    "deltas": deltas,
+                }
+
+    # 2b-2c) 锚点几何收敛：出画布严格减少，或中位误差降 ≥4px 且相对改善 ≥15%
+    if anchor_info:
+        before = anchor_info.get("before") or {}
+        after = anchor_info.get("after") or {}
+        if before and after:
+            off_before = int(before.get("offscreen_anchors") or 0)
+            off_after = int(after.get("offscreen_anchors") or 0)
+            med_before = float(before.get("median_err_px") or 0)
+            med_after = float(after.get("median_err_px") or 0)
+            converged = (
+                off_after < off_before
+                or (
+                    med_before - med_after >= 4.0
+                    and med_before > 0
+                    and (med_before - med_after) / med_before >= 0.15
+                )
+            )
+            if converged and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+                return {
+                    "accept": True,
+                    "reason": "accept",
+                    "detail": "锚点收敛（出画布 %d→%d，中位误差 %.1f→%.1fpx，within30 %+.2f）"
+                    % (off_before, off_after, med_before, med_after, deltas["within30"]),
+                    "deltas": deltas,
+                }
+
     # 2b-3) `media-*` 几何异常"单调减少"：与 asset-reuse/假图标同构。
     #        重贴/叠字/漂移只要在减少就是真实进展；文案护栏排在它前面，先拦后放。
     if media_info:
@@ -1977,6 +2154,7 @@ def run_loop(
         # 假图标基线：焦点包里的确认数就是"当前最佳稿"的数目（同一张渲染图复核出来的）
         ph_before = int((focus.get("placeholder") or {}).get("confirmed") or 0)
         md_before = int((focus.get("media") or {}).get("count") or 0)
+        anchor_before = (best.get("gate") or {}).get("anchors") or {}
         messages = build_loop_messages(
             round_index=index, pack=pack, focus=focus, best=best, history=history
         )
@@ -2131,6 +2309,10 @@ def run_loop(
             roi_gains=roi_gains,
             text_info=text_info,
             placeholder_info={"before": ph_before, "after": ph_after},
+            anchor_info={
+                "before": anchor_before,
+                "after": (candidate.get("gate") or {}).get("anchors") or {},
+            },
             media_info={
                 "before": md_before,
                 "after": int(((candidate.get("gate") or {}).get("media_issues") or {}).get("count") or 0),
