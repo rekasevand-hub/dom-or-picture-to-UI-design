@@ -185,6 +185,94 @@ def _looks_like_input_box(patch, box: list[int], texts: list[dict]) -> bool:
     return span >= 0.5 * w and inner_std < 30.0
 
 
+#: 品牌块候选的最大字高（OCR 框高）：全框都不超过它就是"纯小字页眉工具条"。
+#: 22px 是 16~17px 正文对应的 OCR 框高（框比字形高约 10%），再大就可能是字标。
+LOGO_PLAIN_TEXT_MAX_H = 22
+#: 框内"明显彩色"像素占比达到它就当成彩色图形标志，即便全是小字也放行。
+LOGO_COLOUR_BLOCK_MIN = 0.03
+
+
+def _colour_block_ratio(patch) -> float:
+    """框内"明显彩色"像素占比（饱和度够高、亮度不贴黑白两端）。"""
+    import cv2
+    import numpy as np
+
+    if patch is None or getattr(patch, "size", 0) == 0:
+        return 0.0
+    if patch.ndim != 3:
+        return 0.0
+    hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+    sat = hsv[..., 1].astype(np.float32)
+    val = hsv[..., 2].astype(np.float32)
+    colourful = (sat >= 70) & (val >= 40) & (val <= 245)
+    return float(colourful.mean())
+
+
+def _ink_runs(flags, *, min_gap: int = 8) -> list[tuple[int, int]]:
+    """一维布尔投影的连续段（段间空隙 ≥min_gap 就断开）。"""
+    segments: list[tuple[int, int]] = []
+    start = -1
+    gap = 0
+    for index in range(len(flags)):
+        if flags[index]:
+            if start < 0:
+                start = index
+            gap = 0
+        elif start >= 0:
+            gap += 1
+            if gap >= min_gap:
+                segments.append((start, index - gap + 1))
+                start = -1
+                gap = 0
+    if start >= 0:
+        segments.append((start, len(flags)))
+    return [seg for seg in segments if seg[1] > seg[0]]
+
+
+def _ink_row_segments(ink, *, min_gap: int = 8) -> list[tuple[int, int]]:
+    """墨迹行投影的连续段。"""
+    return _ink_runs(ink.any(axis=1), min_gap=min_gap)
+
+
+def _ink_col_span(ink, *, min_width: int = 16, join_gap: int = 24) -> tuple[int, int] | None:
+    """墨迹列投影的"主体"左右界。
+
+    先把长横线摘掉再投影：一条横贯整行的浅色分割线会让 `any(axis=0)` 处处为真，
+    把左界拉到 x=0，裁出来的品牌块左边就带上一大片空白。摘线后再丢掉宽度
+    <min_width 的碎段，并把间距 ≤join_gap 的相邻段并起来（同一个品牌锁定组合
+    内部的图形与字标之间不会有更大的缝）。
+    """
+    import cv2
+    import numpy as np
+
+    arr = (np.asarray(ink).astype(np.uint8)) * 255
+    rules = cv2.morphologyEx(arr, cv2.MORPH_OPEN, np.ones((1, 25), np.uint8))
+    clean = (cv2.subtract(arr, rules) > 0) if rules.any() else (arr > 0)
+    runs = [
+        seg
+        for seg in _ink_runs(clean.sum(axis=0) >= 2, min_gap=1)
+        if seg[1] - seg[0] >= min_width
+    ]
+    if not runs:
+        # 实心色块（艺术字底、彩色标）摘掉长横线后只剩两条 1~2px 的竖边，
+        # 过不了宽度门。这时退回"未摘线"的投影：横线污染只可能发生在
+        # 有贯穿线的页面上，而那种页面上面那一步已经能给出结果。
+        runs = [
+            seg
+            for seg in _ink_runs((arr > 0).any(axis=0), min_gap=1)
+            if seg[1] - seg[0] >= min_width
+        ]
+    if not runs:
+        return None
+    left, right = runs[0]
+    for start, end in runs[1:]:
+        if start - right <= join_gap:
+            right = end
+        else:
+            break
+    return int(left), int(right)
+
+
 def _brand_logo_asset(
     image, canvas: tuple[int, int], macro: dict, texts: list[dict], out_dir: Path
 ):
@@ -194,16 +282,29 @@ def _brand_logo_asset(
     剩下的弧形过不了面积门槛，整块 Logo 漏出 assets——模型只好拿 CSS 画两条弧，
     到 Figma 就变成两条平色带。
 
-    这里换成"墨迹裁剪"：在顶栏左上角找有墨的列，遇到第一个 ≥18px 的空白带就截断
-    （品牌锁定组合内部不会有这么宽的缝，菜单分隔才有），再按墨迹行收上下边。
-    图形和字标都在同一张原图里，一起裁下来即可。
+    这里换成"墨迹裁剪"：在顶栏左上角找有墨的行段，取**最高的那一行段**当品牌块
+    （页眉工具行只有 20~30px，品牌字标通常 60~120px），再横向并上紧邻的字标。
+
+    v1.8 修正两处（均为通用规则，不看页面）：
+    1. `plain` 布局没有 topbar，旧代码把头部区域压到 48px，只看得到顶部的
+       "其他【切换城市】"工具行，Logo 根本没进视野；
+    2. 过滤只在候选**打分之后**做，且判据是"细长条 + 有字"——横排艺术字字标
+       也被一起杀了。改成候选阶段逐个过：**仅**剔除"框内所有 OCR 字高 ≤22px
+       且没有彩色图形/多色块"的纯小字工具条，被剔除时由次优候选递补。
     """
     import cv2
     import numpy as np
 
     width, height = canvas
     topbar_h = int((macro.get("topbar") or {}).get("height") or 0)
-    area_h = int(min(height, max(topbar_h + 6, 48), 160))
+    # 没有顶栏（plain 布局）时，品牌块会落到 y≈90~200：窗口必须够高才看得见它，
+    # 否则只截到最上面那行"其他【切换城市】"工具条。有顶栏的页面沿用 v1.7 的窗口
+    # 与裁切范围（顶栏高 + 6，上限 160），已验收页面一像素都不动。
+    plain_shell = topbar_h < 24
+    if plain_shell:
+        area_h = int(min(height, max(topbar_h + 6, 240)))
+    else:
+        area_h = int(min(height, max(topbar_h + 6, 48), 160))
     area_w = int(min(width, 420))
     if area_w < 80 or area_h < 24:
         return None, None
@@ -215,59 +316,99 @@ def _brand_logo_asset(
     if not ink.any():
         return None, None
 
-    # 品牌图形区上限 260px（再宽就不是图标而是整条导航了），先取这块里的墨迹外接框
+    # 品牌图形区上限 260px（再宽就不是图标而是整条导航了）
     icon_zone = min(area_w, 260)
     icon_ink = ink[:, :icon_zone]
     cols = np.where(icon_ink.any(axis=0))[0]
-    rows = np.where(icon_ink.any(axis=1))[0]
-    if cols.size == 0 or rows.size == 0:
+    if cols.size == 0:
         return None, None
     x0, x1 = int(cols.min()), int(cols.max()) + 1
-    y0, y1 = int(rows.min()), int(rows.max()) + 1
 
-    # 只并"紧贴图形右侧"的字标（24px 内）；菜单项离得远，不会被拉进来
-    for item in texts:
-        tb = [int(v) for v in item["box"]]
-        if tb[1] + tb[3] > area_h + 4:
-            continue
-        if tb[0] <= x1 + 24 and tb[0] + tb[2] >= x0 - 8 and tb[1] <= y1 + 10:
-            x0 = min(x0, tb[0])
-            y0 = min(y0, tb[1])
-            x1 = max(x1, tb[0] + tb[2])
-            y1 = max(y1, tb[1] + tb[3])
+    # 行段候选：按高度降序。只有"最高段明显压过其余段"时才改用段边界，
+    # 否则维持原来的全部墨迹外接框（避免把顶栏细线一起算进来时误裁）。
+    segments = _ink_row_segments(ink)
+    spans: list[tuple[int, int]] = []
+    segmented = False
+    # 行段只在 plain 布局启用：那里顶部有一行独立的"其他【切换城市】"工具行；
+    # 有顶栏的页面整条顶栏就是一块品牌区，按段切反而会切掉上下沿。
+    # 所有段都进候选（按高度降序）：最优段若是纯小字工具条被剔除，次优段自动递补，
+    # 不至于因为"最上面那行是工具行"就把品牌块整个置空。
+    if plain_shell and len(segments) >= 2:
+        ordered = sorted(segments, key=lambda seg: -(seg[1] - seg[0]))
+        tallest = ordered[0][1] - ordered[0][0]
+        runner = ordered[1][1] - ordered[1][0]
+        if tallest >= 1.6 * max(1, runner):
+            spans = [tuple(seg) for seg in ordered]
+            segmented = True
+    if not spans:
+        rows = np.where(icon_ink.any(axis=1))[0]
+        if rows.size == 0:
+            return None, None
+        spans = [(int(rows.min()), int(rows.max()) + 1)]
 
-    pad_x, pad_y = 6, 4
-    x0 = max(0, x0 - pad_x)
-    y0 = max(0, y0 - pad_y)
-    x1 = min(width, x1 + pad_x)
-    y1 = min(area_h, y1 + pad_y)
-    w = x1 - x0
-    h = y1 - y0
-    if w < 72 or h < 20 or w * h > width * height * 0.05:
-        return None, None
-
-    # 纯文字条（页眉工具行 "其他 [切换城市 广州]"）不是品牌：内部几乎全被小字铺满、
-    # 又没有大字号字标或色块时直接放弃，让模型用文字正常排。
     logo_text_boxes = [[int(v) for v in it["box"]] for it in texts]
-    covered = _text_cover_ratio([x0, y0, w, h], logo_text_boxes)
-    tallest = _max_text_height([x0, y0, w, h], logo_text_boxes)
-    # 细长条（高 ≤56、宽高比 ≥5）+ 有 OCR 小字 = 页眉工具行，不是品牌块
-    if h <= 56 and w / float(max(1, h)) >= 5.0 and covered >= 0.08:
-        return None, None
-    if tallest <= 24 and covered >= 0.08 and _looks_like_text_strip(image[y0:y1, x0:x1]):
-        return None, None
-
     assets_dir = out_dir / "assets"
-    assets_dir.mkdir(parents=True, exist_ok=True)
-    _write_png(assets_dir / "brand_logo.png", image[y0 : y0 + h, x0 : x0 + w])
-    record = {
-        "path": "assets/brand_logo.png",
-        "width": int(w),
-        "height": int(h),
-        "placement": _placement_label([x0, y0, w, h], canvas),
-        "kind": "logo",
-    }
-    return record, [x0, y0, w, h]
+    for seg_y0, seg_y1 in spans:
+        seg_y0 = max(0, seg_y0)
+        seg_y1 = min(area_h, seg_y1)
+        cy0, cy1 = seg_y0, seg_y1
+        if segmented:
+            # 分段胜出时，列投影也只看这一段：整区域的列投影会被顶栏边框/滚动条
+            # 从 x=0 拉起来，裁出来的品牌块左边带一大片空白。
+            span = _ink_col_span(ink[seg_y0:seg_y1, :icon_zone])
+            if span is None:
+                continue
+            cx0, cx1 = span
+        else:
+            cx0, cx1 = x0, x1
+        # 只并"紧贴图形右侧"的字标（24px 内）；菜单项离得远，不会被拉进来
+        for tb in logo_text_boxes:
+            if tb[1] + tb[3] > cy1 + 10 or tb[1] < cy0 - 10:
+                continue
+            if tb[0] <= cx1 + 24 and tb[0] + tb[2] >= cx0 - 8:
+                cx0 = min(cx0, tb[0])
+                cy0 = min(cy0, tb[1])
+                cx1 = max(cx1, tb[0] + tb[2])
+                cy1 = max(cy1, tb[1] + tb[3])
+
+        pad_x, pad_y = 6, 4
+        bx0 = max(0, cx0 - pad_x)
+        by0 = max(0, cy0 - pad_y)
+        bx1 = min(width, cx1 + pad_x)
+        by1 = min(area_h, cy1 + pad_y)
+        bw = bx1 - bx0
+        bh = by1 - by0
+        if bw < 72 or bh < 20 or bw * bh > width * height * 0.05:
+            continue
+
+        # 纯小字页眉工具条（"其他【切换城市 广州】登录 注册"）不是品牌块：
+        # 框内所有 OCR 字都不高、又没有彩色图形 —— 让模型用文字正常排。
+        # 含大字号品牌艺术字或彩色图形标志的一律放行（横排艺术字不得误杀）。
+        patch = image[by0:by1, bx0:bx1]
+        colour = _colour_block_ratio(patch)
+        inside_heights = [
+            tb[3]
+            for tb in logo_text_boxes
+            if tb[0] >= bx0 - 2
+            and tb[0] + tb[2] <= bx1 + 2
+            and tb[1] >= by0 - 2
+            and tb[1] + tb[3] <= by1 + 2
+        ]
+        plain_text_only = bool(inside_heights) and max(inside_heights) <= LOGO_PLAIN_TEXT_MAX_H
+        if plain_text_only and colour < LOGO_COLOUR_BLOCK_MIN:
+            continue  # 纯小字工具条：换下一个候选（可能是下方的真正品牌块）
+
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        _write_png(assets_dir / "brand_logo.png", patch)
+        record = {
+            "path": "assets/brand_logo.png",
+            "width": int(bw),
+            "height": int(bh),
+            "placement": _placement_label([bx0, by0, bw, bh], canvas),
+            "kind": "logo",
+        }
+        return record, [bx0, by0, bw, bh]
+    return None, None
 
 
 def _extract_asset_crops(
@@ -277,6 +418,7 @@ def _extract_asset_crops(
     canvas: tuple[int, int],
     texts: list[dict] | None = None,
     skip_boxes: list[list[int]] | None = None,
+    boxes_out: list[list[int]] | None = None,
 ) -> list[dict]:
     """从原图里挑"真实位图素材"并裁出来（Logo / 头像 / 插画）。
 
@@ -356,6 +498,8 @@ def _extract_asset_crops(
                 "kind": "illustration" if bw * bh > 4096 else "icon",
             }
         )
+    if boxes_out is not None:
+        boxes_out.extend([list(box) for box in sorted(kept, key=lambda b: (b[1], b[0]))])
     return records
 
 
@@ -481,7 +625,11 @@ def _extract_media_assets(
             continue  # 表格：横线为主 + 有文字 → 保持可编辑
         candidates.append(box)
 
-    for parent in headline_boxes[:3]:
+    # 大字横幅里的非文本块（二维码/样机/图表）要单独切出来。这里必须按**面积降序**
+    # 取前几个：连通域是按扫描顺序返回的，按原顺序截断会把页面下方的大横幅整个漏掉
+    # （t3 底部横幅的二维码就是这么丢的）。
+    headline_boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+    for parent in headline_boxes[:5]:
         for child in _sub_regions_after_masking(image, edges, parent, text_boxes or [], canvas_area):
             if any(_overlap_ratio(child, other) > 0.5 for other in skip):
                 continue
@@ -536,32 +684,6 @@ def _max_text_height(box: list[int], text_boxes: list[list[int]]) -> int:
     return tallest
 
 
-
-
-def _looks_like_text_strip(patch) -> bool:
-    """这块候选是不是"一串小字"（页眉工具行），而不是一个图形/艺术字品牌块。
-
-    判据：二值化后连通域 ≥5 个、且最大连通域面积占比 <12%——真 Logo（字标/图形）
-    通常只有 1~3 个大连通域。与字号、页面、文案无关。
-    """
-    import cv2
-    import numpy as np
-
-    if patch is None or patch.size == 0:
-        return False
-    gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
-    flat = float(np.median(gray))
-    ink = (np.abs(gray.astype(np.float32) - flat) > 30).astype(np.uint8) * 255
-    count, _labels, stats, _c = cv2.connectedComponentsWithStats(ink, 8)
-    blobs = [int(stats[i, 4]) for i in range(1, count) if int(stats[i, 4]) >= 12]
-    if len(blobs) < 5:
-        return False
-    total = float(max(1, ink.shape[0] * ink.shape[1]))
-    if max(blobs) / total >= 0.12:
-        return False
-    # 开运算后还剩多少"粗墨块"：小字笔画会被 7×7 开运算抹掉，图形/艺术字不会
-    opened = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-    return float((opened > 0).mean()) < 0.012
 
 
 def _sub_regions_after_masking(
@@ -679,7 +801,9 @@ def _media_type(patch) -> str:
     if patch.ndim == 3:
         hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
         saturation = float(hsv[..., 1].mean()) / 255.0
-    if density > 0.22 and saturation < 0.18:
+    # 二维码的实际边缘密度只有 0.10~0.13（大片深色底摊薄了），而折线/K 线图
+    # 只有 0.03~0.05。按 0.22 判永远判不到二维码，模型会把它当"图表"去重画。
+    if density > 0.09 and saturation < 0.12:
         return "code-grid"          # 二维码 / 高密度黑白图形
     if saturation > 0.32:
         return "photo"              # 照片 / 插画 / 彩色样机
@@ -1846,15 +1970,24 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         canvas,
         skip_boxes=skip_boxes,
     )
-    assets = _extract_asset_crops(
+    asset_boxes: list[list[int]] = []
+    crop_records = _extract_asset_crops(
         image,
         [it["box"] for it in texts],
         out_dir,
         canvas,
         texts=texts,
         skip_boxes=skip_boxes + media_boxes,
+        boxes_out=asset_boxes,
     )
-    assets = media_assets + ([logo_record] if logo_record else []) + assets
+    assets = media_assets + ([logo_record] if logo_record else []) + crop_records
+    # 图片化资产的框（logo + media + crop）：锚点差分要把落在这些框里的 OCR 文本
+    # 整体剔除——它们是图片像素，被 1:1 嵌图取代不算"文字丢失"。
+    image_asset_boxes: list[list[int]] = []
+    if logo_record and logo_box:
+        image_asset_boxes.append([int(v) for v in logo_box])
+    image_asset_boxes.extend([int(v) for v in box] for box in media_boxes)
+    image_asset_boxes.extend([int(v) for v in box] for box in asset_boxes)
 
     # v2.5：2D 行带 + 块级几何（有空间关系，没有逐字坐标）
     row_bands = build_row_bands(containers, texts, canvas)
@@ -1925,6 +2058,8 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
                 for record, box in zip(media_assets, media_boxes)
             ],
             "brand_logo": bool(logo_record),
+            # 逐框清单（logo / media / crop）：锚点差分与闭环守卫按它剔除"图片里的字"
+            "image_asset_boxes": [[int(v) for v in box] for box in image_asset_boxes],
             "sidebar_rows_pixel": int(pixel_sidebar_rows),
             # 这句是给验收的人看的：v2 的提示词里没有逐条像素坐标。
             "coordinates_in_prompt": False,
@@ -2988,13 +3123,21 @@ STRUCTURE_JS = """(cfg) => {
       box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
     });
   }
-  // 可见文本块（给 media-overlap 判"压住正文"用）
+  // 可见文本块（给 media-overlap 判"压住正文"、给锚点差分当 NOW 侧真值用）
   const mediaTexts = [];
   for (const el of document.querySelectorAll('body *')) {
     const own = Array.from(el.childNodes).filter((n) => n.nodeType === 3 && (n.textContent || '').trim());
     if (!own.length) continue;
     if (Array.from(el.children).some((c) => (c.textContent || '').trim())) continue;
-    const r = el.getBoundingClientRect();
+    // 用 Range 取"文本自身"的矩形：元素盒是块级盒，`width:100%` 的单元格/行容器
+    // 能把 4 个字的文本报成 590px 宽，锚点中心一算就偏出 280px（假漂移）。
+    let r = el.getBoundingClientRect();
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const rr = range.getBoundingClientRect();
+      if (rr.width >= 4 && rr.height >= 4) r = rr;
+    } catch (err) {}
     if (r.width < 8 || r.height < 6) continue;
     const txt = own.map((n) => n.textContent).join('').replace(/\\s+/g, ' ').trim();
     if (!txt) continue;
@@ -3945,10 +4088,12 @@ def _generate_and_score(messages, out_dir: Path, index: int, width: int, height:
         media_targets=(pack.get("meta") or {}).get("media_assets") or [],
     )
     # 锚点几何差分：REF 的 OCR 锚点 ↔ NOW 的可见文本块（确定性匹配，零 Token）
+    # 落在 logo/media/crop 框里的文本整体剔除：它们是图片像素，不是页面文本。
     anchors = _ruler.anchor_geometry_diff(
         _ocr_texts_for(out_dir),
         structure.get("media_texts") or [],
         (width, height),
+        media_boxes=(pack.get("meta") or {}).get("image_asset_boxes") or [],
     )
     gate["anchors"] = anchors
     if anchors.get("offscreen_anchors") or _systematic_drift(anchors):

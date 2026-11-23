@@ -12,6 +12,7 @@ Python 的 Unicode 文件 API。
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
@@ -40,3 +41,31 @@ def imwrite_unicode(path, image, params=None) -> bool:
     target.parent.mkdir(parents=True, exist_ok=True)
     buffer.tofile(str(target))
     return True
+
+
+#: 同一张原图在一轮闭环里会被 ROI 切图/中位色/均值差各读一遍。2544×1336 的 PNG
+#: 单次解码 ~40ms，六块 ROI × 三处调用就是十几次，全是重复劳动。
+#: 缓存键带上 `mtime_ns` 与文件大小：渲染图每轮会被覆盖重写，键随之变化，绝不会
+#: 读到上一轮的旧像素。容量只留 4 张（两张图 × 前后各一版），内存上限 ~80MB。
+_CACHE_MAX = 4
+_CACHE: "OrderedDict[tuple[str, int, int], np.ndarray]" = OrderedDict()
+
+
+def imread_cached(path, flags: int = cv2.IMREAD_COLOR):
+    """带 4 槽 LRU 的 `imread_unicode`。**返回的数组是共享的，调用方不得原地修改。**"""
+    target = Path(path)
+    try:
+        stat = target.stat()
+        key = (str(target.resolve()), int(stat.st_mtime_ns), int(stat.st_size))
+    except (OSError, ValueError):
+        return imread_unicode(path, flags)
+    if key in _CACHE:
+        _CACHE.move_to_end(key)
+        return _CACHE[key]
+    image = imread_unicode(path, flags)
+    if image is None:
+        return None
+    _CACHE[key] = image
+    while len(_CACHE) > _CACHE_MAX:
+        _CACHE.popitem(last=False)
+    return image

@@ -34,15 +34,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
+from src.app.utils.unicode_image import imread_cached, imread_unicode, imwrite_unicode
 
-from . import core
+from . import core, ruler as _ruler
 
 #: 每轮最多 12 条手术指令。v1 用的是 6：18 次重复贴图要 3 轮才清完，把"修红块 /
 #: 叠字 / 空方框"的轮次全占了。放到 12 之后同样的活 2 轮做完。
 LOOP_MAX_PATCHES = 12
 #: 焦点包最多 4 块 ROI；门禁故障区优先，像素热点补位。
-ROI_TOP_K = 4
+#: 每轮最多抓 5 块：v1.8 起 layout-drift 也要进得来。4 块时 t2 的 3 个 media-drift
+#: 加 1 个假图标就把槽占满，锚点漂移永远排不上（雷达只报警、从不驱动修复）。
+ROI_TOP_K = 5
 #: 上下文外扩：太小模型看不出"这块在页面哪"，太大又会让切图糊成整页。
 ROI_CONTEXT_PAD = 32
 ROI_MIN_SIDE = 20
@@ -484,10 +486,15 @@ DRIFT_ROI_SCORE = 920
 
 
 def drift_rois(anchors: dict, canvas: tuple[int, int], *, min_px: float = 25.0) -> list[dict]:
-    """把"成片漂移/出画布"的锚点变成 1:1 焦点块（含 px 偏移与两侧坐标）。"""
+    """把"成片漂移/出画布"的锚点变成 1:1 焦点块（含 px 偏移与两侧坐标）。
+
+    同一片区域里的多个漂移锚点会先聚成一块：一张行情表连续 5 行都上移 260px 时，
+    如果给 5 个独立 ROI，它们会把槽位全吃掉，反而挤掉别的故障区。聚簇后每片只留
+    1 块，文字用最有代表性的那条（偏移最大的）。
+    """
     width, height = int(canvas[0]), int(canvas[1])
     rows: list[dict] = []
-    for item in (anchors.get("worst") or [])[:6]:
+    for item in (anchors.get("worst") or [])[:8]:
         if not isinstance(item, dict):
             continue
         if float(item.get("err") or 0) < min_px and not item.get("offscreen"):
@@ -516,15 +523,34 @@ def drift_rois(anchors: dict, canvas: tuple[int, int], *, min_px: float = 25.0) 
                 "ref_box": ref_box,
                 "now_box": now_box,
                 "offscreen": bool(item.get("offscreen")),
+                "err": float(item.get("err") or 0),
             }
         )
-    return rows
+    if len(rows) <= 2:
+        return rows
+    merged: list[dict] = []
+    for cluster in _cluster_boxes([row["box"] for row in rows], pad=120)[:2]:
+        members = [row for row in rows if row["box"] in cluster]
+        if not members:
+            continue
+        head = max(members, key=lambda row: row["err"])
+        union = _union_box([row["box"] for row in members])
+        if union is None:
+            continue
+        merged.append(
+            {
+                **head,
+                "reason": "layout-drift x%d" % len(members),
+                "box": union,
+            }
+        )
+    return merged
 
 
 def _median_hex(png_path, box: list[int]) -> str | None:
     """ROI 在某个渲染里的中位色（给"REF vs NOW 底色对照"用）。"""
     try:
-        image = imread_unicode(png_path)
+        image = imread_cached(png_path)
     except Exception:  # noqa: BLE001
         return None
     if image is None or getattr(image, "size", 0) == 0:
@@ -593,8 +619,8 @@ def diff_rois(
     import cv2
     import numpy as np
 
-    ref = imread_unicode(ref_path)
-    cur = imread_unicode(render_path)
+    ref = imread_cached(ref_path)
+    cur = imread_cached(render_path)
     if ref is None or cur is None:
         return []
     heat, _ = _diff_heat(ref, cur)
@@ -732,8 +758,8 @@ def write_pair_image(
     import cv2
     import numpy as np
 
-    ref = imread_unicode(ref_path)
-    cur = imread_unicode(render_path)
+    ref = imread_cached(ref_path)
+    cur = imread_cached(render_path)
     if ref is None or cur is None:
         return None
     if ref.shape[:2] != cur.shape[:2]:
@@ -798,7 +824,7 @@ def write_overview(render_path: Path, boxes: list[list[int]], out_path: Path, *,
     """全页定位缩略图：在当前渲染上画编号红框，告诉模型"这几块在页面哪"。"""
     import cv2
 
-    cur = imread_unicode(render_path)
+    cur = imread_cached(render_path)
     if cur is None:
         return None
     height_px, width_px = cur.shape[:2]
@@ -974,8 +1000,8 @@ def build_focus_pack(
 def _roi_mean_diff(ref_path: Path, render_path: Path, box: list[int]) -> float:
     import cv2
 
-    ref = imread_unicode(ref_path)
-    cur = imread_unicode(render_path)
+    ref = imread_cached(ref_path)
+    cur = imread_cached(render_path)
     if ref is None or cur is None:
         return 0.0
     if ref.shape[:2] != cur.shape[:2]:
@@ -1381,6 +1407,18 @@ def build_loop_messages(
                 "  bg %s: REF=%s NOW=%s" % (item.get("reason"), item.get("ref_bg"), item.get("now_bg"))
             )
 
+    # 布局漂移：明确告诉模型"这不是让你重画，是调间距/行高"。锚点明细里已经给了
+    # dx/dy，切图上还有 100px 网格，两条信息对得上就能直接改布局。
+    drift_rois = [
+        item for item in (focus.get("rois") or []) if "layout-drift" in str(item.get("reason") or "")
+    ]
+    if drift_rois:
+        gate_lines.append(
+            "layout_drift=%d 块（文字块坐标与原图差 >25px）：看 ROI %s 的左右对照，"
+            "按上面的 anchor 明细调行高/间距/padding 让文字回到原位置，**不要重画整块**"
+            % (len(drift_rois), ", ".join("#%d" % item["index"] for item in drift_rois))
+        )
+
     # 媒体贴错：给出"原图目标框 vs 当前错位框"，让模型按坐标归位、每张只贴一次
     media = focus.get("media") or {}
     md_items = [item for item in (media.get("items") or []) if isinstance(item, dict)]
@@ -1697,6 +1735,42 @@ def widget_regression(before: dict, after: dict) -> list[str]:
     return losses
 
 
+def _anchor_guard_metrics(before: dict, after: dict) -> dict:
+    """锚点守卫的"同一批锚点"口径。
+
+    直接比 `median_err_px` 会把**正确的替换**判成塌陷：一张走势图被 1:1 嵌图取代后，
+    图里那些散落数字（成交额、涨跌幅）本来就不再是 DOM 文本，after 的池子里没有它们；
+    用全页中位数比，等于拿"图内数字"给"页面文字"记过。
+
+    这里改成只在**两轮都匹配成功的合规锚点**上比中位误差，并给出共同锚点相对基线的
+    覆盖率。共同锚点不足 4 个时退回全局口径（小样本的相对比较没有意义）。
+    """
+    pool_before = before.get("pool") or {}
+    pool_after = after.get("pool") or {}
+    shared = [key for key in pool_before if key in pool_after]
+    base = len(pool_before)
+    if len(shared) >= 4:
+        med_before = _ruler.pool_median(before, set(shared))
+        med_after = _ruler.pool_median(after, set(shared))
+        if med_before is not None and med_after is not None:
+            return {
+                "relative": True,
+                "shared": len(shared),
+                "base": base,
+                "median_before": float(med_before),
+                "median_after": float(med_after),
+                "coverage": round(len(shared) / float(max(1, base)), 3),
+            }
+    return {
+        "relative": False,
+        "shared": len(shared),
+        "base": base,
+        "median_before": float(before.get("median_err_px") or 0),
+        "median_after": float(after.get("median_err_px") or 0),
+        "coverage": 1.0,
+    }
+
+
 def decide(
     best: dict,
     candidate: dict,
@@ -1920,6 +1994,8 @@ def decide(
 
     # 2b-2b) 锚点几何守卫：Patch 把整页几何搞坏（更多锚点出画布 / 中位误差暴涨 /
     #        匹配率骤降）一律回滚——这类退化常常伴随 within30 上涨，不能靠分数放行。
+    #        v1.8：一律在"非媒体区、两轮都匹配成功的同一批锚点"上比较；媒体区里的
+    #        OCR 数字（图表刻度/样机截图）不算文字资产，嵌图取代它们是正确行为。
     if anchor_info:
         before = anchor_info.get("before") or {}
         after = anchor_info.get("after") or {}
@@ -1934,34 +2010,42 @@ def decide(
                     ),
                     "deltas": deltas,
                 }
-            med_before = float(before.get("median_err_px") or 0)
-            med_after = float(after.get("median_err_px") or 0)
+            guard = _anchor_guard_metrics(before, after)
+            med_before = guard["median_before"]
+            med_after = guard["median_after"]
             if med_after > med_before + 8.0:
+                detail = "锚点中位误差恶化 %.1f→%.1fpx" % (med_before, med_after)
+                if guard["relative"]:
+                    detail += "（同批 %d 个锚点）" % guard["shared"]
                 return {
                     "accept": False,
                     "reason": "rollback",
-                    "detail": "锚点中位误差恶化 %.1f→%.1fpx" % (med_before, med_after),
+                    "detail": detail,
                     "deltas": deltas,
                 }
-            rate_before = float(before.get("anchor_match_rate") or 0)
-            rate_after = float(after.get("anchor_match_rate") or 0)
-            if rate_before - rate_after > 0.05:
-                return {
-                    "accept": False,
-                    "reason": "rollback",
-                    "detail": "锚点匹配率下跌 %.3f→%.3f" % (rate_before, rate_after),
-                    "deltas": deltas,
-                }
+            if not guard["relative"]:
+                # 小样本（共同锚点 <4）时才退回全局匹配率：那一档没有同批可比性。
+                rate_before = float(before.get("anchor_match_rate") or 0)
+                rate_after = float(after.get("anchor_match_rate") or 0)
+                if rate_before - rate_after > 0.05:
+                    return {
+                        "accept": False,
+                        "reason": "rollback",
+                        "detail": "锚点匹配率下跌 %.3f→%.3f" % (rate_before, rate_after),
+                        "deltas": deltas,
+                    }
 
     # 2b-2c) 锚点几何收敛：出画布严格减少，或中位误差降 ≥4px 且相对改善 ≥15%
+    #        与守卫同口径：只在"同一批锚点"上判，避免媒体区数字进出造成假收敛。
     if anchor_info:
         before = anchor_info.get("before") or {}
         after = anchor_info.get("after") or {}
         if before and after:
             off_before = int(before.get("offscreen_anchors") or 0)
             off_after = int(after.get("offscreen_anchors") or 0)
-            med_before = float(before.get("median_err_px") or 0)
-            med_after = float(after.get("median_err_px") or 0)
+            guard = _anchor_guard_metrics(before, after)
+            med_before = guard["median_before"]
+            med_after = guard["median_after"]
             converged = (
                 off_after < off_before
                 or (

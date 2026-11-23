@@ -279,30 +279,102 @@ def _normalize_anchor(text: str) -> str:
     return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", str(text or "")).lower()
 
 
+def _inside_media(box: list[int], media_boxes: list[list[int]]) -> bool:
+    """这个文本框是否属于媒体区（中心点在内，或 50% 以上面积被覆盖）。
+
+    媒体区里的字（图表刻度、样机里的界面截图、二维码中央的 58）本来就是**图片的
+    像素**，不是页面的可编辑文本。一旦这块被 1:1 嵌图取代，DOM 里当然找不到它们；
+    把它们算进锚点池，只会把"正确的替换"记成"整片文字塌陷"。
+    """
+    if not media_boxes:
+        return False
+    x, y, w, h = (float(v) for v in box[:4])
+    if w <= 0 or h <= 0:
+        return False
+    cx, cy = x + w / 2.0, y + h / 2.0
+    area = w * h
+    for mb in media_boxes:
+        try:
+            mx, my, mw, mh = (float(v) for v in mb[:4])
+        except (TypeError, ValueError):
+            continue
+        if mw <= 0 or mh <= 0:
+            continue
+        if mx <= cx <= mx + mw and my <= cy <= my + mh:
+            return True
+        left, top = max(x, mx), max(y, my)
+        right, bottom = min(x + w, mx + mw), min(y + h, my + mh)
+        if right > left and bottom > top:
+            if (right - left) * (bottom - top) / area >= 0.5:
+                return True
+    return False
+
+
 def anchor_geometry_diff(
     ref_anchors: list[dict],
     now_anchors: list[dict],
     canvas: tuple[int, int],
     *,
     top: int = 10,
+    media_boxes: list[list[int]] | None = None,
+    max_px: float = 280.0,
+    repeat_limit: int = 3,
 ) -> dict:
     """REF(OCR) ↔ NOW(DOM 可见文本) 的确定性锚点差分。
 
     匹配规则（顺序固定，不看分数）：
     1. 归一化文本完全相同；
     2. 同一文本多条时用"中心距离最近"一对一贪心；
-    3. 一条 now 只能用一次。
+    3. 一条 now 只能用一次；**距离超过 `max_px` 的不认**（记未匹配，不制造假误差）。
+
+    口径（v1.8 收紧，都是通用规则）：
+    - 落在 `media_*` / `brand_logo` / `crop_*` 框内的 OCR / DOM 文本**整体剔除**：
+      它们属于图片像素，被 1:1 嵌图取代是正确行为，不该记成"文字丢了"；
+    - 单字符与全页出现 >`repeat_limit` 次的高重复词仍算匹配，但**不参与**
+      `median_err_px` / `p90_err_px` / `worst`：这类词在任何卡片里都有，
+      最近邻贪心必然跨卡错配（"热门"从第 3 行配到第 7 行能造出 600px 假误差）；
+    - 额外输出 `pool`（`{归一化文本: 该文本的中位误差}`），供下一轮做
+      "同一批锚点相对基线"的守卫比较。
 
     返回全局指标 + 按漂移降序的 Top N 明细（含方向标签）。
     """
     width, height = int(canvas[0]), int(canvas[1])
-    refs = [r for r in (ref_anchors or []) if _normalize_anchor(_anchor_text(r))]
-    nows = [r for r in (now_anchors or []) if _normalize_anchor(_anchor_text(r))]
+    media_boxes = [[int(v) for v in box[:4]] for box in (media_boxes or []) if len(box) >= 4]
+
+    def _valid(items: list[dict]) -> list[dict]:
+        kept: list[dict] = []
+        for item in items or []:
+            if not _normalize_anchor(_anchor_text(item)):
+                continue
+            try:
+                box = [int(v) for v in (item.get("box") or [])][:4]
+            except (TypeError, ValueError):
+                continue
+            if len(box) != 4:
+                continue
+            if _inside_media(box, media_boxes):
+                continue
+            kept.append(item)
+        return kept
+
+    raw_refs = [r for r in (ref_anchors or []) if _normalize_anchor(_anchor_text(r))]
+    raw_nows = [r for r in (now_anchors or []) if _normalize_anchor(_anchor_text(r))]
+    refs = _valid(raw_refs)
+    nows = _valid(raw_nows)
+    media_excluded = (len(raw_refs) - len(refs)) + (len(raw_nows) - len(nows))
     if not refs:
         return {
             "anchor_match_rate": 0.0, "median_err_px": 0.0, "p90_err_px": 0.0,
             "matched": 0, "offscreen_anchors": 0, "offscreen": [], "worst": [],
+            "media_excluded": media_excluded, "pool": {}, "err_anchors": 0,
         }
+
+    # 高重复词 / 单字：认匹配，但不参与误差统计（跨卡错配的主要来源）
+    from collections import Counter
+
+    freq: Counter[str] = Counter()
+    for item in refs + nows:
+        freq[_normalize_anchor(_anchor_text(item))] += 1
 
     buckets: dict[str, list[dict]] = {}
     for item in nows:
@@ -313,6 +385,7 @@ def anchor_geometry_diff(
 
     used: set[int] = set()
     matched: list[dict] = []
+    pool: dict[str, list[float]] = {}
     for ref in refs:
         key = _normalize_anchor(_anchor_text(ref))
         candidates = [item for item in buckets.get(key, []) if id(item) not in used]
@@ -327,15 +400,24 @@ def anchor_geometry_diff(
             candidates,
             key=lambda item: abs(centre(item.get("box"))[0] - rx) + abs(centre(item.get("box"))[1] - ry),
         )
-        used.add(id(best))
         nbox = [int(v) for v in (best.get("box") or [])]
         nx, ny = centre(nbox)
-        dx, dy = nx - rx, ny - ry
-        err = (dx * dx + dy * dy) ** 0.5
         offscreen = (
             nbox[0] + nbox[2] <= 0 or nbox[1] + nbox[3] <= 0
             or nbox[0] >= width or nbox[1] >= height
         )
+        # 距离上限：超出就当作没配上，绝不产出一个"跨卡 600px"的假漂移。
+        # 出画布的锚点例外——它必须被报出来，否则整块内容飞出画布反而"看不见"。
+        if not offscreen and abs(nx - rx) + abs(ny - ry) > max_px * 1.42:
+            continue
+        used.add(id(best))
+        dx, dy = nx - rx, ny - ry
+        err = (dx * dx + dy * dy) ** 0.5
+        # 误差统计口径：单字与高重复词跨卡错配概率太高，不参与中位数；
+        # 超出距离上限的虽然记了匹配，同样不进统计（它已经在上面被拦掉了，
+        # 只有"出画布"会带着大误差进来——那种必须留在 worst 里被看到）。
+        noisy_text = len(key) <= 1 or freq.get(key, 0) > repeat_limit
+        stat_excluded = noisy_text or err > max_px
         matched.append(
             {
                 "text": _anchor_text(ref)[:24],
@@ -345,12 +427,21 @@ def anchor_geometry_diff(
                 "dy": int(round(dy)),
                 "err": round(err, 1),
                 "offscreen": offscreen,
+                "excluded": stat_excluded,
+                "repeated": noisy_text,
             }
         )
+        if not stat_excluded:
+            pool.setdefault(key, []).append(err)
 
-    errs = np.array([item["err"] for item in matched], dtype=np.float32) if matched else np.zeros(1, np.float32)
+    errs = np.array([item["err"] for item in matched if not item["excluded"]], dtype=np.float32)
     offscreen_items = [item for item in matched if item["offscreen"]]
-    worst = sorted(matched, key=lambda item: -item["err"])[: max(1, int(top))]
+    # 单字/高重复词不进 worst：layout-drift 的 ROI 与"系统性漂移"判定都读它，
+    # 一个"热门"从第 3 行配到第 7 行就能把整页拖进假的漂移。
+    worst = sorted(
+        [item for item in matched if not item["repeated"]],
+        key=lambda item: -item["err"],
+    )[: max(1, int(top))]
     for item in worst:
         label = []
         if abs(item["dy"]) >= 4:
@@ -362,10 +453,30 @@ def anchor_geometry_diff(
         item["label"] = " / ".join(label) or "对齐"
     return {
         "anchor_match_rate": round(len(matched) / float(len(refs)), 3),
-        "median_err_px": round(float(np.median(errs)), 1),
-        "p90_err_px": round(float(np.percentile(errs, 90)), 1),
+        "median_err_px": round(float(np.median(errs)), 1) if errs.size else 0.0,
+        "p90_err_px": round(float(np.percentile(errs, 90)), 1) if errs.size else 0.0,
         "matched": len(matched),
         "offscreen_anchors": len(offscreen_items),
         "offscreen": offscreen_items[:top],
         "worst": worst,
+        "media_excluded": media_excluded,
+        "err_anchors": int(errs.size),
+        "pool": {key: round(float(np.median(values)), 1) for key, values in pool.items()},
     }
+
+
+def pool_median(anchors: dict, keys: set[str] | None = None) -> float | None:
+    """按给定锚点集合（默认全部合规锚点）算中位误差，供"相对基线"守卫使用。"""
+    pool = (anchors or {}).get("pool") or {}
+    values = [
+        float(value)
+        for key, value in pool.items()
+        if isinstance(value, (int, float)) and (keys is None or key in keys)
+    ]
+    if not values:
+        return None
+    values.sort()
+    middle = len(values) // 2
+    if len(values) % 2:
+        return values[middle]
+    return (values[middle - 1] + values[middle]) / 2.0
