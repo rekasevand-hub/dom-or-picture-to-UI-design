@@ -351,6 +351,11 @@ MEDIA_MAX_COUNT = 6
 MEDIA_EDGE_MIN = 0.025
 MEDIA_TEXT_MAX_RATIO = 0.35
 MEDIA_MIN_SIDE = 56
+#: 长宽比上限：`max(w/h, h/w)` 超过它的都是细长边条（右侧工具栏/滚动条/分隔带），
+#: 不是图表也不是配图——整条贴进去只会把一排图标压成一条。
+MEDIA_MAX_ASPECT = 3.5
+#: 贴住画布右缘、且窄于这个宽度的条带按滚动条/贴边工具条处理，不切。
+MEDIA_EDGE_STRIP_WIDTH = 96
 
 
 def _extract_media_assets(
@@ -430,8 +435,10 @@ def _extract_media_assets(
         ratio = (bw * bh) / canvas_area
         if ratio < MEDIA_MIN_AREA_RATIO or ratio > MEDIA_MAX_AREA_RATIO:
             continue
-        if bw / float(bh) > 8.0 or bh / float(bw) > 6.0:
+        if max(bw / float(bh), bh / float(bw)) > MEDIA_MAX_ASPECT:
             continue
+        if x + bw >= width - 24 and bw <= MEDIA_EDGE_STRIP_WIDTH:
+            continue  # 贴右边极窄条：滚动条 / 贴边工具条
         if bw > w * 0.92 and bh > h * 0.92:
             continue
         box = [x, y, bw, bh]
@@ -1930,6 +1937,10 @@ __COLUMNS_RULE__
     - **严禁**用 CSS/SVG 手绘折线、柱状、四宫格、假二维码去"示意"——曲线和二维码画不出来；
     - 图表**外层**的卡片边框、标题、KPI 大数字、坐标轴文字标签仍用原生 HTML 写，
       只把内部绘图区交给这张图；不要把整张卡片塞成一张图（可编辑性优先）。
+    - **一张图只能回到它自己那张卡片**：按 `placement` 与记录里的 `width/height` 一一对应，
+      严禁把 A 卡的图贴到 B 卡（张冠李戴比不贴更糟）。
+    - 切片里**已经带着坐标刻度/数字**的，不要再在它上面叠一层 HTML 刻度文字——
+      双层数字会糊成一片；刻度只在切片没有自带时才补。
     - `media` 图与其它素材一样：全页只用一次，`width/height` 按记录值，不拉伸。
 15. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
     `'Noto Sans SC','Open Sans','Microsoft YaHei',sans-serif`。

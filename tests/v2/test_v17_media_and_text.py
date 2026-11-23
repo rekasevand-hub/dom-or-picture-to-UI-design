@@ -256,3 +256,25 @@ def test_pick_best_hard_failure_still_vetoes() -> None:
     winner, clean = core._pick_best([broken, ok])
     assert winner is ok
     assert clean is True
+
+
+def test_media_rejects_a_tall_thin_rail(tmp_path: Path) -> None:
+    """224×1328 的右侧图标竖栏：长宽比 5.9 > 3.5，不是图表也不是配图，不切。"""
+    image = np.full((1336, 2544, 3), 255, np.uint8)
+    rail = image[4:1332, 2320:2544]
+    rail[:] = (30, 60, 200)
+    for y in range(20, 1320, 60):
+        cv2.circle(image, (2432, y), 22, (240, 240, 240), -1)
+    records, boxes = core._extract_media_assets(image, [], tmp_path, (2544, 1336))
+    assert records == [] and boxes == []
+
+
+def test_media_rejects_a_narrow_edge_strip(tmp_path: Path) -> None:
+    """贴住右缘、宽 ≤96 的窄条按滚动条/贴边工具条处理，不切。"""
+    image = np.full((600, 900, 3), 255, np.uint8)
+    strip = image[100:400, 812:892]           # 80×300，贴右缘
+    strip[:] = (40, 40, 40)
+    records, boxes = core._extract_media_assets(image, [], tmp_path, (900, 600))
+    assert all(box[0] + box[2] < 812 for box in boxes)
+
+    assert records == [] and boxes == []
