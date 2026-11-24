@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import ssl
+import sys
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
@@ -15,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from src.app.services.bridge_config import load_bridge_config
+from src.app.services.rendering.bridge_guard import ensure_bridge_running
 from src.app.services.job_namespace import (
     JOB_NAMESPACE_PREFIX,
     JobNamespaceError,
@@ -31,6 +34,18 @@ from src.app.services.structure.image_contract import audit_native_reconstructio
 from src.config.settings import Config
 
 logger = logging.getLogger(__name__)
+
+
+def _looks_like_connection_refused(exc: BaseException) -> bool:
+    """只有"端口没人听"才触发自愈：其它错误（鉴权/协议）拉起服务也没用。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    text = "%s %s" % (type(exc).__name__, exc)
+    lowered = text.lower()
+    return any(
+        key in lowered
+        for key in ("10061", "connection refused", "actively refused", "econnrefused")
+    )
 SEMANTIC_FIGMA_COMPONENTS_FILENAME = "21_semantic_components_figma.json"
 
 
@@ -509,7 +524,7 @@ class FigmaBridgeAdapter(PrototypeAdapter):
                 "websocket-client 未安装，请执行 pip install websocket-client"
             ) from exc
 
-    def connect(self) -> None:
+    def _open_connection(self) -> None:
         if self.ws is not None:
             return
         url = self.bridge_url.rstrip("/") + "/command"
@@ -540,6 +555,28 @@ class FigmaBridgeAdapter(PrototypeAdapter):
             options["sslopt"] = sslopt
         self.ws = self._websocket.create_connection(url, **options)
         logger.info(f"已连接到 Figma 桥接服务器: {url}")
+
+    def connect(self) -> None:
+        """连接桥接服务。端口被拒（WinError 10061）时自动拉起服务再试一次（v1.9）。
+
+        实机踩过：桥接被手工重启或被 OOM 杀掉后，发射端直接整页失败，只能人工去开服务。
+        这里把"发现不通 → 后台拉起 → 等插件重连 → 重试一次"收进连接层。
+        """
+        if self.ws is not None:
+            return
+        try:
+            self._open_connection()
+            return
+        except Exception as exc:  # noqa: BLE001
+            if not _looks_like_connection_refused(exc):
+                raise
+            logger.warning("Figma 桥接连接被拒（%s），尝试自愈拉起 bridge_server", exc)
+            guard = ensure_bridge_running(self.bridge_url)
+            logger.warning("桥接自愈结果：%s", guard)
+            if not guard.get("available"):
+                raise
+            time.sleep(1.5)   # 端口通了之后再给插件 1~2s 重连
+            self._open_connection()
 
     def disconnect(self) -> None:
         if self.ws is not None:

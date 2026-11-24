@@ -31,6 +31,7 @@ import json
 import re
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -2176,6 +2177,18 @@ def score_html(
     }
 
 
+def _call_patch(messages, cfg, route, max_tokens, effort, stream):
+    """跑一次 patch 生成。`route` 给定时按 route 的模型/思考档发，否则沿用旧全局开关。"""
+    if route:
+        return core.call_vision(messages, cfg, max_tokens=max_tokens, stream=stream, route=route)
+    # 闭环必须真思考：R1 的 fast 档把全局 disable_thinking 置了 True，
+    # 不临时恢复的话 `reasoning_effort` 会被 thinking=disabled 压掉。
+    with thinking_enabled(str(effort or "").strip().lower() != "none"):
+        return core.call_vision(
+            messages, cfg, max_tokens=max_tokens, reasoning_effort=effort, stream=stream
+        )
+
+
 # ── 编排 ───────────────────────────────────────────────────────────────────
 
 
@@ -2193,6 +2206,8 @@ def run_loop(
     max_tokens: int = LOOP_MAX_TOKENS_DEFAULT,
     nav_expected: dict | None = None,
     stream: bool = True,
+    loop_routes: list[dict] | None = None,
+    escalation_route: dict | None = None,
 ) -> dict:
     """从一份已打分的 Round 1 稿出发，跑 N 轮"诊断 → 手术 → 验收"。
 
@@ -2243,17 +2258,36 @@ def run_loop(
             round_index=index, pack=pack, focus=focus, best=best, history=history
         )
         vlm_started = time.time()
+        alt_route = None
+        if loop_routes and len(loop_routes) > 1:
+            alt_route = loop_routes[1]
+            # flagship 破局升档：连续两轮没进展、或本轮还在报顽固漂移，就把第二路换成 opus-medium
+            if escalation_route and (
+                patience >= 2
+                or any("drift" in str(r.get("reason") or "") for r in (focus.get("rois") or []))
+            ):
+                alt_route = escalation_route
         try:
-            # 闭环必须真思考：R1 的 fast 档把全局 disable_thinking 置了 True，
-            # 不临时恢复的话 `reasoning_effort` 会被 thinking=disabled 压掉。
-            with thinking_enabled(str(effort or "").strip().lower() != "none"):
-                raw, usage, call_info = core.call_vision(
-                    messages,
-                    cfg,
-                    max_tokens=max_tokens,
-                    reasoning_effort=effort,
-                    stream=stream,
+            if alt_route is not None:
+                # 双路并发：两个线程各发一次，互不等待（主路仍沿用全局 thinking 开关，
+                # 第二路走 route 显式参数，不会被全局态污染）
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_main = pool.submit(
+                        _call_patch, messages, cfg, None, max_tokens, effort, stream
+                    )
+                    fut_alt = pool.submit(
+                        _call_patch, messages, cfg, alt_route, max_tokens, effort, stream
+                    )
+                    raw, usage, call_info = fut_main.result()
+                    try:
+                        alt_payload = fut_alt.result()
+                    except Exception:  # noqa: BLE001 - 第二路失败就只走主路
+                        alt_payload = None
+            else:
+                raw, usage, call_info = _call_patch(
+                    messages, cfg, None, max_tokens, effort, stream
                 )
+                alt_payload = None
         except Exception as exc:  # noqa: BLE001 - 单轮失败不该让整页报废
             trace.append(
                 {
@@ -2266,7 +2300,30 @@ def run_loop(
             )
             stop_reason = "model-error"
             break
-        ops, parse_error = parse_patches(raw)
+        # 双路并发拿 patch（v1.9）：第二路用另一个模型/思考档，两份里先用
+        # "能落地的手术条数 + 解析是否成功"择优，再走一次渲染评分——省掉一次截图，
+        # 也避免两份候选同时进 Playwright 把显存顶满。
+        if alt_payload:
+            scored = []
+            for payload in ((raw, usage, call_info), alt_payload):
+                r, u, i = payload[0], payload[1], payload[2]
+                o, pe = parse_patches(r)
+                ah = (
+                    apply_patches(best["html_text"], o)
+                    if o
+                    else {"applied": [], "rejected": [], "unit_fixes": 0}
+                )
+                scored.append(((0 if pe else 1), len(ah["applied"]), r, u, i, o, pe, ah))
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            _, _, raw, usage, call_info, ops, parse_error, applied_html = scored[0]
+            entry_alt = {
+                "alt_model": (alt_payload[2] or {}).get("model"),
+                "alt_route": (alt_route or {}).get("role"),
+            }
+        else:
+            entry_alt = None
+            ops, parse_error = parse_patches(raw)
+            applied_html = apply_patches(best["html_text"], ops)
         # 空输出自动重试一次：模型偶发"0 条 patch + 空 content"，那是接口抽风，
         # 不是"这页没救了"——直接算进 patience 会提前早停，把后面几轮机会赔掉。
         empty_retries = 0
@@ -2291,7 +2348,8 @@ def run_loop(
         empty_round = is_empty_output(raw, ops, parse_error)
         vlm_seconds = round(time.time() - vlm_started, 2)
         diagnosis = parse_diagnosis(raw)
-        applied_html = apply_patches(best["html_text"], ops)
+        if not applied_html.get("applied"):
+            applied_html = apply_patches(best["html_text"], ops)
 
         entry: dict[str, Any] = {
             "round": index,

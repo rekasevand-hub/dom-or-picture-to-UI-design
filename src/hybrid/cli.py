@@ -167,8 +167,13 @@ def run_hybrid(
     loop_max_tokens: int | None = None,
     loop_from_html: str = "",
     cfg: Any = None,
+    tier: str = "",
 ) -> dict:
-    """程序化入口：`src.main --route hybrid` 与 CLI 共用这一条路径。"""
+    """程序化入口：`src.main --route hybrid` 与 CLI 共用这一条路径。
+
+    `tier` 非空时按商业三档整包覆盖：R1 并发路数、Loop 双路与升档、闭环轮次、
+    max_tokens。显式 `--hybrid-model` / `--reasoning-effort` 仍然优先（向后兼容）。
+    """
     from src.config import load_config
 
     options = resolve_options(
@@ -189,6 +194,47 @@ def run_hybrid(
         cfg, model=model, base_url=base_url, api_key_env=api_key_env
     )
     core.LLM_OPTIONS["stream"] = bool(stream)
+
+    r1_routes: list[dict] | None = None
+    loop_routes: list[dict] | None = None
+    escalation_route: dict | None = None
+    tier_info: dict | None = None
+    if tier:
+        import os as _os
+
+        from . import tiers as _tiers
+
+        conf = _tiers.get_tier(tier)
+        r1_routes = _tiers.build_routes(tier, "r1", dict(_os.environ))
+        loop_routes = _tiers.build_routes(tier, "loop", dict(_os.environ))
+        esc = _tiers.build_routes(tier, "escalation", dict(_os.environ))
+        escalation_route = esc[0] if esc else None
+        # 档位自带的轮次/预算只在用户没显式覆盖时生效
+        if not any(
+            flag is not None
+            for flag in (loop_rounds, loop_effort, loop_max_tokens)
+        ):
+            options["loop_rounds"] = conf["loop_rounds"]
+            options["loop_effort"] = conf["loop_effort"]
+        llm_info["max_tokens"] = int(conf["max_tokens"])
+        tier_info = {
+            "tier": tier,
+            "price_usd": conf["price_usd"],
+            "note": conf["note"],
+            "r1_routes": [
+                {"model": r["model"], "effort": r["effort"], "channel": r["channel"]}
+                for r in r1_routes
+            ],
+            "loop_routes": [
+                {"model": r["model"], "effort": r["effort"], "channel": r["channel"]}
+                for r in loop_routes
+            ],
+            "escalation": (
+                {"model": escalation_route["model"], "effort": escalation_route["effort"]}
+                if escalation_route
+                else None
+            ),
+        }
     llm_info.update(apply_options(cfg, options))
     llm_info["model_source"] = model_source
     if tool:
@@ -207,6 +253,11 @@ def run_hybrid(
         loop_effort=str(options.get("loop_effort") or ""),
         loop_max_tokens=int(options.get("loop_max_tokens") or 0),
         loop_from_html=str(loop_from_html or ""),
+        tier=tier,
+        r1_routes=r1_routes,
+        loop_routes=loop_routes,
+        escalation_route=escalation_route,
+        tier_info=tier_info,
     )
 
 
@@ -263,6 +314,7 @@ def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
             attempts=int(getattr(args, "hybrid_attempts", 0) or 0) or None,
             max_tokens=int(getattr(args, "hybrid_max_tokens", 0) or 0) or None,
             reasoning_effort=getattr(args, "hybrid_reasoning_effort", "") or None,
+            tier=str(getattr(args, "tier", "") or ""),
             no_thinking=True if getattr(args, "hybrid_no_thinking", False) else None,
             resume=bool(getattr(args, "hybrid_reuse", False)),
             loop_rounds=loop_rounds_from_args(args),

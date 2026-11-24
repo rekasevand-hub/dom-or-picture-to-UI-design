@@ -97,6 +97,7 @@ TABLE_MIN_COLS = 3
 # 页级桶，按视觉行重新成组。
 MIN_SECTION_AREA_RATIO = 0.02
 
+from . import protocol as _protocol
 from . import ruler as _ruler
 
 from src.app.utils.unicode_image import imread_unicode, imwrite_unicode
@@ -2558,14 +2559,33 @@ def strip_think(text: str) -> tuple[str, int]:
     return cleaned, max(0, len(source) - len(cleaned))
 
 
-def _stream_call(client, payload: dict) -> tuple[str, str, Any, str, bool]:
-    """流式请求。返回 `(正文, 思考文本, usage, finish_reason, aborted)`。
+#: 空烧熔断：正文 0 字且连续这么久只收到思考/静默，就主动断开这条流。
+#: 依据：v1.8 实测 t1 的 R2 烧 409.6s（reasoning 56582 字符、content 0 字），
+#: t2 的 R1 烧 389.3s；两页合计白烧 13 分钟。deepseek 默认 `reasoning_effort=high`，
+#: 一旦"关思考"参数变体被网关忽略，就会退回这个黑洞。
+EMPTY_BURN_SECONDS = 80.0
+
+
+def _stream_call(
+    client,
+    payload: dict,
+    *,
+    empty_burn_seconds: float = EMPTY_BURN_SECONDS,
+    sink: dict | None = None,
+) -> tuple[str, str, Any, str, bool]:
+    """流式请求。返回 `(正文, 思考文本, usage, finish_reason, aborted)`（五元组不变）。
+
+    空烧标志走 `sink`（可变 dict）而不是扩签名：现有调用方与 mock 单测按五元组
+    解包，扩元组会把它们全弄挂（v1.9 第一版就踩过）。
 
     `reasoning_content` 与 `content` 严格分流：只有 `content` 参与 HTML 合成，
     思考只用于记账（字数/耗时），避免推理文本污染页面。
 
     `aborted=True` 表示正文超过 `RUNAWAY_CHARS` 被**主动掐断**：关思考档实测出现过
     5.8 万字符的失控生成，白烧 229s 还被 max_tokens 截断，这种 attempt 必须尽早止损。
+
+    `empty_burn=True` 表示**只思考不落笔**：正文仍是 0 字、已过 `empty_burn_seconds`，
+    主动断开。调用方据此降档到 `none` 重发一次（见 `call_vision`）。
     """
     chunks: list[str] = []
     thoughts: list[str] = []
@@ -2573,6 +2593,8 @@ def _stream_call(client, payload: dict) -> tuple[str, str, Any, str, bool]:
     finish = ""
     total_chars = 0
     aborted = False
+    empty_burn = False
+    started = time.time()
     stream = client.chat.completions.create(**payload)
     for event in stream:
         used = getattr(event, "usage", None)
@@ -2596,8 +2618,16 @@ def _stream_call(client, payload: dict) -> tuple[str, str, Any, str, bool]:
                     break
         if aborted:
             break
+        # 只在"一个字正文都没出"时才判空烧：已经开始落笔的流不掐，交给 RUNAWAY_CHARS
+        if not chunks and empty_burn_seconds > 0 and (time.time() - started) > empty_burn_seconds:
+            empty_burn = True
+            break
     if aborted:
         finish = "aborted_runaway"
+    elif empty_burn:
+        finish = "aborted_empty_burn"
+    if sink is not None:
+        sink["empty_burn"] = bool(empty_burn)
     return "".join(chunks), "".join(thoughts), usage, finish, aborted
 
 
@@ -2609,8 +2639,15 @@ def call_vision(
     stream: bool | None = None,
     thinking_budget: int | None = None,
     reasoning_effort: str | None = None,
+    route: dict | None = None,
 ) -> tuple[str, dict, dict]:
-    """调一次视觉模型，返回 `(text, usage, call_info)`。"""
+    """调一次视觉模型，返回 `(text, usage, call_info)`。
+
+    `route` 是 `protocol.route_spec()` 的产物（并发池的最小执行单元）：
+    给它就**完全按 route 的模型 ID 与参数发**，不再走 `_param_variants` 的试探链
+    （Claude 5.5 系靠模型名后缀切档，多传 `reasoning_effort` 会被中转静默丢弃）。
+    不给则维持 v1.8 的旧行为，mock 单测与老调用零改动。
+    """
     import openai
 
     if not getattr(cfg, "vision_api_key", None):
@@ -2639,49 +2676,103 @@ def call_vision(
         "temperature": float(getattr(cfg, "vision_temperature", 0.1)),
         "max_tokens": tokens,
     }
+    if route:
+        core["model"] = str(route.get("model") or core["model"])
+        no_think = str(route.get("effort") or "") == "none"
+        effort = str(route.get("effort") or "")
+        base_variants = [dict(route.get("params") or {})] or [{}]
+    else:
+        base_variants = _param_variants(budget, effort, no_think)
 
     errors: list[str] = []
+    empty_burn_hits = 0
+    downgraded_none = False
+    burn_seconds = float(LLM_OPTIONS.get("empty_burn_seconds") or EMPTY_BURN_SECONDS)
     # 注：本环境 openai==1.3.5 不认 `stream_options` 这个 kwarg，但服务端流式响应
     # 自带 usage（实测 p/c/total 都在），所以不需要额外注入。
-    for variant in _param_variants(budget, effort, no_think):
-        for mode in (("stream",) if use_stream else ()) + ("plain",):
-            payload = {**core, **variant}
-            if mode == "stream":
-                payload["stream"] = True
-            try:
-                started = time.time()
-                aborted = False
-                if payload.get("stream"):
-                    raw_text, thinking, usage, finish, aborted = _stream_call(client, payload)
-                else:
-                    response = client.chat.completions.create(**payload)
-                    message = response.choices[0].message
-                    raw_text = message.content or ""
-                    thinking = str(getattr(message, "reasoning_content", "") or "")
-                    usage = response.usage
-                    finish = str(response.choices[0].finish_reason or "")
-                elapsed = time.time() - started
-                text, inline_think = strip_think(raw_text)
-                return text, _usage_dict(usage), {
-                    "max_tokens": tokens,
-                    "stream": bool(payload.get("stream")),
-                    "thinking_budget": budget or None,
-                    "reasoning_effort": effort or None,
-                    "disable_thinking": no_think or None,
-                    "mode": mode,
-                    "params": sorted(k for k in payload if k not in {"messages"}),
-                    "finish_reason": finish,
-                    "aborted_runaway": bool(aborted),
-                    # 思考记账：分离字段的字数 + 正文里剥离出的 `<think>` 字数
-                    "reasoning_chars": len(thinking or ""),
-                    "inline_think_chars": int(inline_think),
-                    "thinking_chars": len(thinking or "") + int(inline_think),
-                    "content_chars": len(text),
-                    "request_seconds": round(elapsed, 2),
-                }
-            except Exception as exc:  # noqa: BLE001 - 逐个组合降级重试
-                errors.append(f"{mode}/{','.join(sorted(variant)) or 'none'}: {type(exc).__name__}: {exc}")
+    for variant in base_variants:
+        pending: list[dict] = [variant]
+        while pending:
+            current = pending.pop(0)
+            retry_after_burn = False
+            for mode in (("stream",) if use_stream else ()) + ("plain",):
+                payload = {**core, **current}
+                if mode == "stream":
+                    payload["stream"] = True
+                try:
+                    started = time.time()
+                    aborted = False
+                    burn_sink: dict = {}
+                    if payload.get("stream"):
+                        raw_text, thinking, usage, finish, aborted = _stream_call(
+                            client, payload, empty_burn_seconds=burn_seconds, sink=burn_sink
+                        )
+                        empty_burn = bool(burn_sink.get("empty_burn"))
+                    else:
+                        response = client.chat.completions.create(**payload)
+                        message = response.choices[0].message
+                        raw_text = message.content or ""
+                        thinking = str(getattr(message, "reasoning_content", "") or "")
+                        usage = response.usage
+                        finish = str(response.choices[0].finish_reason or "")
+                    elapsed = time.time() - started
+                    if empty_burn:
+                        # 只思考不落笔：降档到 none 重发一次（只降一次，避免死循环）
+                        empty_burn_hits += 1
+                        if not downgraded_none and burn_seconds > 0:
+                            downgraded_none = True
+                            retry_after_burn = True
+                            down_model, down_params = _protocol.downgrade_to_none(core["model"])
+                            core["model"] = down_model
+                            pending.insert(0, dict(down_params))
+                            break
+                    text, inline_think = strip_think(raw_text)
+                    return text, _usage_dict(usage), {
+                        "max_tokens": tokens,
+                        "stream": bool(payload.get("stream")),
+                        "thinking_budget": budget or None,
+                        "reasoning_effort": effort or None,
+                        "disable_thinking": no_think or None,
+                        "mode": mode,
+                        "model": str(payload.get("model") or ""),
+                        "route": (
+                            {
+                                "model": route.get("model"),
+                                "effort": route.get("effort"),
+                                "family": route.get("family"),
+                                "role": route.get("role"),
+                            }
+                            if route
+                            else None
+                        ),
+                        "params": sorted(k for k in payload if k not in {"messages"}),
+                        "finish_reason": finish,
+                        "aborted_runaway": bool(aborted),
+                        # 空烧熔断遥测：本条 attempt 是否被掐、本次调用累计掐了几次
+                        "aborted_empty_burn": bool(empty_burn) or None,
+                        "empty_burn_hits": empty_burn_hits or None,
+                        "empty_burn_seconds": burn_seconds if empty_burn_hits else None,
+                        # 思考记账：分离字段的字数 + 正文里剥离出的 `<think>` 字数
+                        "reasoning_chars": len(thinking or ""),
+                        "inline_think_chars": int(inline_think),
+                        "thinking_chars": len(thinking or "") + int(inline_think),
+                        "content_chars": len(text),
+                        "request_seconds": round(elapsed, 2),
+                    }
+                except Exception as exc:  # noqa: BLE001 - 逐个组合降级重试
+                    errors.append(
+                        "%s/%s: %s: %s"
+                        % (
+                            mode,
+                            ",".join(sorted(current)) or "none",
+                            type(exc).__name__,
+                            exc,
+                        )
+                    )
+                    continue
+            if retry_after_burn:
                 continue
+
     raise RuntimeError("视觉模型调用失败（已尝试全部参数组合）：\n" + "\n".join(errors[-4:]))
 
 
@@ -4091,14 +4182,25 @@ def _outline_texts(pack: dict) -> list[str]:
     return [text for text in raw if len(text.strip()) >= 2]
 
 
-def _generate_and_score(messages, out_dir: Path, index: int, width: int, height: int, cfg, *, label: str, background: str = "") -> dict:
+def _generate_and_score(
+    messages,
+    out_dir: Path,
+    index: int,
+    width: int,
+    height: int,
+    cfg,
+    *,
+    label: str,
+    background: str = "",
+    route: dict | None = None,
+) -> dict:
     """一次 VLM 生成 + 渲染 + 打分 + 结构门禁（Round 1/2 共用）。
 
     截断 / 失控的 attempt **不进 Playwright**：页面必然是残的，渲染+截图+打分只是
     白烧 20~40s，还可能把"看起来很完整"的残页送进择优。
     """
     started = time.time()
-    raw, usage, call_info = call_vision(messages, cfg)
+    raw, usage, call_info = call_vision(messages, cfg, route=route)
     vlm_seconds = time.time() - started
     finish = str(call_info.get("finish_reason") or "")
     if finish == "length":
@@ -4381,7 +4483,160 @@ def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
     return winner, bool(clean)
 
 
-def compose_html(pack: dict, ref_path: Path, out_dir: Path, *, rounds: int, cfg) -> dict:
+#: R1 长尾软超时：已有 ≥2 路有效结果后，最慢一路再多等这么多秒就放弃等待。
+R1_TAIL_SLACK_SECONDS = 90.0
+
+
+def _cfg_for_route(cfg, route: dict):
+    """按 route 复制一份 cfg（模型/base_url/key 三家可能完全不同）。"""
+    from dataclasses import replace
+
+    updates: dict[str, Any] = {"vision_model": route["model"]}
+    if route.get("base_url"):
+        updates["vision_base_url"] = route["base_url"]
+    if route.get("api_key"):
+        updates["vision_api_key"] = route["api_key"]
+    try:
+        return replace(cfg, **updates)
+    except TypeError:  # 老配置对象不是 dataclass 时退回逐字段赋值
+        for name, value in updates.items():
+            setattr(cfg, name, value)
+        return cfg
+
+
+def _fallback_route(env: dict[str, str] | None = None) -> dict:
+    """兜底路由：`deepseek-v4.1-flash` + 无思考（最便宜、最稳）。"""
+    from . import tiers as _tiers
+
+    conf = _tiers.channel_config("deepseek", env or os.environ)
+    model_id, params = _protocol.resolve_model_thinking(conf["model"], "none")
+    return {
+        "channel": "deepseek",
+        "model": model_id,
+        "requested_model": conf["model"],
+        "effort": "none",
+        "family": "deepseek",
+        "params": params,
+        "base_url": conf["base_url"],
+        "api_key": conf["api_key"],
+        "role": "fallback:deepseek",
+    }
+
+
+def _generate_round1_parallel(
+    pack: dict,
+    image_uri: str,
+    out_dir: Path,
+    width: int,
+    height: int,
+    cfg,
+    routes: list[dict],
+    *,
+    background: str = "",
+    tail_slack: float = R1_TAIL_SLACK_SECONDS,
+    log_prefix: str = "r1",
+) -> tuple[list[dict], dict]:
+    """R1 多路并发 + 长尾软超时 + 单路异常兜底。
+
+    长尾规则：已有 **≥2 路**拿到有效稿后，最慢的那路再多等 `tail_slack` 秒就放弃，
+    直接带着已完成候选进闭环。`ThreadPoolExecutor` 的线程杀不掉，所以这里只"不等"，
+    剩余线程用 `shutdown(wait=False)` 放生（它们的结果会被丢弃）。
+    """
+    import concurrent.futures as _fut
+
+    messages = _user_round1(pack, image_uri)
+    results: list[dict] = []
+    errors: list[str] = []
+    started = time.time()
+    pool = _fut.ThreadPoolExecutor(max_workers=max(1, len(routes)))
+    futures: dict[Any, dict] = {}
+    for index, route in enumerate(routes, start=1):
+        cfg_i = _cfg_for_route(cfg, route)
+        fut = pool.submit(
+            _generate_and_score,
+            messages,
+            out_dir,
+            1,
+            width,
+            height,
+            cfg_i,
+            label="%s%d" % (log_prefix, index),
+            background=background,
+            route=route,
+        )
+        futures[fut] = route
+    pending = set(futures)
+    valid = 0
+    first_valid_at: float | None = None
+    abandoned: list[dict] = []
+    while pending:
+        timeout = None
+        if valid >= 2 and first_valid_at is not None:
+            timeout = max(0.0, (first_valid_at + tail_slack) - time.time())
+        ready, pending = _fut.wait(pending, timeout=timeout, return_when=_fut.FIRST_COMPLETED)
+        if not ready:
+            for fut in pending:
+                route = futures[fut]
+                if fut.cancel():
+                    abandoned.append({"route": route.get("role"), "reason": "tail-timeout"})
+                else:
+                    abandoned.append({"route": route.get("role"), "reason": "tail-timeout(running)"})
+            break
+        for fut in ready:
+            route = futures[fut]
+            try:
+                entry = fut.result()
+            except Exception as exc:  # noqa: BLE001 - 单路失败不拖垮整页
+                errors.append("%s: %s: %s" % (route.get("role"), type(exc).__name__, exc))
+                print("[conc] 单路失败 %s: %s: %s" % (route.get("role"), type(exc).__name__, exc))
+                continue
+            if (entry.get("metrics") or {}).get("within30"):
+                valid += 1
+                if first_valid_at is None:
+                    first_valid_at = time.time()
+            results.append(entry)
+
+    # 单路异常兜底：有效结果不足 2 份时，用 deepseek(none) 补一路
+    if errors and len(results) < 2:
+        try:
+            route = _fallback_route()
+            cfg_i = _cfg_for_route(cfg, route)
+            entry = _generate_and_score(
+                messages,
+                out_dir,
+                1,
+                width,
+                height,
+                cfg_i,
+                label="%s_fb" % log_prefix,
+                background=background,
+                route=route,
+            )
+            results.append(entry)
+        except Exception as exc:  # noqa: BLE001
+            errors.append("fallback: %s: %s" % (type(exc).__name__, exc))
+
+    pool.shutdown(wait=False, cancel_futures=True)
+    telemetry = {
+        "routes": len(routes),
+        "completed": len(results),
+        "errors": errors[:4],
+        "abandoned": abandoned,
+        "wall_seconds": round(time.time() - started, 2),
+        "tail_slack_seconds": tail_slack,
+    }
+    return results, telemetry
+
+
+def compose_html(
+    pack: dict,
+    ref_path: Path,
+    out_dir: Path,
+    *,
+    rounds: int,
+    cfg,
+    routes: list[dict] | None = None,
+) -> dict:
     """跑 1~2 轮合成；返回胜出稿与逐轮成绩。
 
     Round 2 默认关（`--rounds 1`）：三轮实测下来"整篇重写"是稳定负收益
@@ -4394,7 +4649,37 @@ def compose_html(pack: dict, ref_path: Path, out_dir: Path, *, rounds: int, cfg)
     image_uri = _data_uri(ref_path, PROMPT_IMAGE_MAX_EDGE)
     rounds_report: list[dict] = []
 
-    attempts = max(1, int(ROUND1_ATTEMPTS))
+    concurrent_telemetry: dict = {}
+    if routes and len(routes) > 1:
+        entries, concurrent_telemetry = _generate_round1_parallel(
+            pack, image_uri, out_dir, width, height, cfg, routes, background=background
+        )
+        for entry in entries:
+            rounds_report.append(entry)
+            print(
+                "[vlm ] %s  chars=%d  vlm=%.1fs  w30=%.2f w15=%.2f mean=%.3f  gate=%s model=%s"
+                % (
+                    Path(str(entry.get("html") or "?")).stem,
+                    entry["html_chars"],
+                    entry["vlm_seconds"],
+                    entry["metrics"].get("within30", 0),
+                    entry["metrics"].get("within15", 0),
+                    entry["metrics"].get("mean", 0),
+                    "ok" if entry["gate"]["ok"] else "/".join(entry["gate"]["reasons"]),
+                    (entry.get("call") or {}).get("model") or "-",
+                )
+            )
+        print(
+            "[conc] r1 routes=%d completed=%d wall=%.1fs errors=%d abandoned=%s"
+            % (
+                concurrent_telemetry.get("routes", 0),
+                concurrent_telemetry.get("completed", 0),
+                concurrent_telemetry.get("wall_seconds", 0.0),
+                len(concurrent_telemetry.get("errors") or []),
+                [a.get("reason") for a in concurrent_telemetry.get("abandoned") or []],
+            )
+        )
+    attempts = 0 if (routes and len(routes) > 1) else max(1, int(ROUND1_ATTEMPTS))
     for attempt in range(1, attempts + 1):
         # Round 1 允许重试：同一个 prompt 上模型偶尔会把深色页面写成浅色（实测
         # marketplace 一轮 95.69、下一轮 57.82，整页亮底）。重试一次取较好的那份。
@@ -4480,6 +4765,7 @@ def compose_html(pack: dict, ref_path: Path, out_dir: Path, *, rounds: int, cfg)
         "gate_passed": gate_passed,
         "structure_degraded": not gate_passed,
         "rounds": rounds_report,
+        "concurrency": concurrent_telemetry or None,
     }
 
 
@@ -4654,6 +4940,8 @@ def _loop_phase(
     effort: str,
     max_tokens: int,
     stream: bool = True,
+    loop_routes: list[dict] | None = None,
+    escalation_route: dict | None = None,
 ) -> dict:
     """把 Round 1 胜出稿交给多轮自主闭环，并把结果并回 composition。
 
@@ -4702,6 +4990,8 @@ def _loop_phase(
         max_tokens=int(max_tokens),
         nav_expected=nav_expected,
         stream=stream,
+        loop_routes=loop_routes,
+        escalation_route=escalation_route,
     )
 
     final = result["final"]
@@ -4798,6 +5088,49 @@ def _loop_baseline_from_html(
     return entry
 
 
+def _cost_ledger(composition: dict, tier_info: dict | None) -> dict:
+    """把每轮 token 收敛成成本账本（按模型分行，含空烧熔断计数）。"""
+    from . import tiers as _tiers
+
+    rows: list[dict] = []
+    empty_burn = 0
+
+    def _collect(entries: list[dict]) -> None:
+        nonlocal empty_burn
+        for entry in entries or []:
+            tokens = entry.get("tokens") or {}
+            call = entry.get("call") or {}
+            model = str(
+                (call.get("route") or {}).get("model")
+                or call.get("model")
+                or (tier_info or {}).get("tier")
+                or ""
+            )
+            empty_burn += int(call.get("empty_burn_hits") or 0) + (
+                1 if call.get("aborted_empty_burn") else 0
+            )
+            rows.append(
+                {
+                    "model": model,
+                    "prompt_tokens": int(tokens.get("prompt_tokens") or 0),
+                    "completion_tokens": int(tokens.get("completion_tokens") or 0),
+                    "reasoning_tokens": int(tokens.get("reasoning_tokens") or 0),
+                    "reasoning_chars": int(call.get("reasoning_chars") or 0),
+                    "seconds": float(entry.get("vlm_seconds") or 0),
+                    "round": entry.get("round"),
+                }
+            )
+
+    _collect(composition.get("rounds") or [])
+    _collect((composition.get("loop_trace") or {}).get("rounds") or [])
+    ledger = _tiers.estimate_cost(rows)
+    ledger["aborted_empty_burn"] = empty_burn
+    ledger["vlm_seconds_total"] = round(sum(r["seconds"] for r in rows), 1)
+    ledger["calls"] = len(rows)
+    ledger["tier_price_usd"] = float((tier_info or {}).get("price_usd") or 0.0)
+    return ledger
+
+
 def run_once(
     image_path: Path,
     out_dir: Path,
@@ -4812,6 +5145,11 @@ def run_once(
     loop_effort: str = "",
     loop_max_tokens: int = 0,
     loop_from_html: str = "",
+    tier: str = "",
+    r1_routes: list[dict] | None = None,
+    loop_routes: list[dict] | None = None,
+    escalation_route: dict | None = None,
+    tier_info: dict | None = None,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
@@ -4860,6 +5198,8 @@ def run_once(
                     effort=loop_effort,
                     max_tokens=loop_max_tokens,
                     stream=bool(LLM_OPTIONS["stream"]),
+                    loop_routes=loop_routes,
+                    escalation_route=escalation_route,
                 )
             return _emit_phase(
                 image_path, out_dir, pack, composition, previous, emit, started,
@@ -4895,6 +5235,8 @@ def run_once(
             effort=loop_effort,
             max_tokens=loop_max_tokens,
             stream=bool(LLM_OPTIONS["stream"]),
+            loop_routes=loop_routes,
+            escalation_route=escalation_route,
         )
         result: dict[str, Any] = {
             "schema_version": "hybrid-prototype/2.0",
@@ -4924,7 +5266,9 @@ def run_once(
             pack["meta"]["coordinates_in_prompt"],
         )
     )
-    composition = compose_html(pack, image_path, out_dir, rounds=rounds, cfg=cfg)
+    composition = compose_html(
+        pack, image_path, out_dir, rounds=rounds, cfg=cfg, routes=r1_routes
+    )
     if loop_rounds:
         composition = _loop_phase(
             image_path,
@@ -4944,6 +5288,8 @@ def run_once(
         "pack": pack["meta"],
         "pack_schema": pack.get("schema_version"),
         "llm": llm_info or {},
+        "tier": tier_info or None,
+        "cost": _cost_ledger(composition, tier_info) if tier_info else None,
         "composition": composition,
         "total_seconds": round(time.time() - started, 2),
         "emit": {},

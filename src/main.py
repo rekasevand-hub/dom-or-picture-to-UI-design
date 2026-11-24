@@ -87,6 +87,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     # ── hybrid 路线（截图 → 真值包 → VLM 出 HTML → 复用 dom 发射）────────────
     parser.add_argument(
+        "--tier",
+        default="",
+        choices=["", "economy", "medium", "flagship"],
+        help="商业三档（v1.9）：economy=$0.20 / medium=$0.50 / flagship=$0.70。"
+             "给了 --tier 就按档位整包覆盖路线/模型/并发/轮次；显式 --route / "
+             "--hybrid-model 仍优先（向后兼容）",
+    )
+    parser.add_argument(
         "--hybrid-preset",
         default="fast",
         choices=["fast", "quality", "refine"],
@@ -190,6 +198,20 @@ def main(argv: list[str] | None = None) -> int:
 
     tool = args.tool or config.prototype_tool
     ocr_engine = args.ocr_engine or config.ocr_engine
+
+    # ── v1.9 商业三档：只决定"默认走哪条路线"，显式 --route 永远优先 ──────────
+    tier = str(getattr(args, "tier", "") or "").strip().lower()
+    if tier:
+        from src.hybrid import tiers as _tiers
+
+        conf = _tiers.get_tier(tier)
+        want = conf["figma_route"] if tool != "axure" else conf["axure_route"]
+        if args.route is None:
+            args.route = want
+        print(
+            "[tier] %s  $%.2f  tool=%s  route=%s  %s"
+            % (tier, conf["price_usd"], tool, args.route, conf["note"])
+        )
 
     if args.fast or args.enrich:
         logger.warning("--fast / --enrich 已废弃且被忽略（DOM 路线恒定直出；视觉补充未实现），可从脚本里删掉")

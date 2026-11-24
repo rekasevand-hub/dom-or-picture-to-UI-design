@@ -213,12 +213,17 @@ class TransactionRecord:
     readback_at: float | None = None
 
 
+#: 写降级锁的自动过期时间：插件其实还活着、只是丢了那一次响应时，
+#: 60s 后自动恢复，不必人工重启服务。
+WRITE_DEGRADED_TTL_SECONDS = 60.0
+
+
 class BridgeHub:
     """Correlate one Figma plugin socket with concurrent command clients."""
 
     def __init__(
         self,
-        timeout: float = 30.0,
+        timeout: float = 90.0,
         idempotency_ttl: float = 60.0,
         *,
         max_inflight: int = 64,
@@ -336,6 +341,7 @@ class BridgeHub:
         self._client_write_refilled_at: dict[str, float] = {}
         self._write_not_before = 0.0
         self._write_degraded_reason: str | None = None
+        self._write_degraded_at: float = 0.0
         self._journal_intents: dict[tuple[str, str], dict[str, Any]] = {}
         self._journal_event_count = 0
         self._reconcile_task: asyncio.Task[None] | None = None
@@ -376,6 +382,7 @@ class BridgeHub:
                 self.plugin_token,
             )
             self._write_degraded_reason = None
+            self._write_degraded_at = 0.0
             self._write_not_before = 0.0
             logger.info("Figma 插件已连接")
             self._reconcile_task = asyncio.create_task(
@@ -721,6 +728,7 @@ class BridgeHub:
                     "previous write timed out; reconnect the Figma plugin "
                     "before issuing more writes"
                 )
+                self._write_degraded_at = time.monotonic()
             error = ProtocolError(
                 "PLUGIN_TIMEOUT",
                 "Figma plugin response timeout; write outcome is unknown",
@@ -955,6 +963,16 @@ class BridgeHub:
 
     def _raise_if_write_degraded(self) -> None:
         if self._write_degraded_reason is None:
+            return
+        # 降级锁有 TTL：一次 32s 卡顿不该让后续所有写入永久报废（只能人工重启服务）。
+        # 插件重连时（`_on_plugin_connect`）会立即清；这里兜"插件其实还活着、
+        # 只是那一次响应丢了"的情况。
+        if self._write_degraded_at and (
+            time.monotonic() - self._write_degraded_at
+        ) > WRITE_DEGRADED_TTL_SECONDS:
+            self._write_degraded_reason = None
+            self._write_degraded_at = 0.0
+            logger.info("写降级锁已过期，自动恢复写入")
             return
         raise ProtocolError(
             "BRIDGE_WRITE_BACKPRESSURE",
