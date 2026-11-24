@@ -73,6 +73,36 @@ def _median_rows(small: np.ndarray) -> np.ndarray:
     return np.median(small.reshape(small.shape[0], small.shape[1], -1), axis=1)
 
 
+#: 行主导色采样的列数：24 列足以覆盖"全宽色带 + 局部图块"，又不至于把 16px 的文字
+#: 当成一条色带。中位数在"半宽色块"上会漂到中间色，主导色不会。
+_ROW_SAMPLES = 24
+
+
+def _dominant_rows(small: np.ndarray, samples: int = _ROW_SAMPLES) -> np.ndarray:
+    """每行的**主导色**：在等距 24 列上取样、量化后取众数桶内的均值。
+
+    为什么不用中位数：一条横跨半页的深色横幅，中位数会被另半页的白底拉回浅灰，
+    整条色带就测不出准确 Hex（t3 底部深灰吸底横幅就是这么丢的）。主导色看的是
+    "这一行最多像素是什么颜色"，局部文字/图块只占少数采样点。
+    """
+    height, width = small.shape[:2]
+    if height == 0 or width == 0:
+        return np.zeros((max(1, height), 3), np.float32)
+    count = int(min(max(2, samples), width))
+    xs = np.linspace(0, width - 1, count).astype(int)
+    picked = small[:, xs, :3].astype(np.int16)
+    quantised = picked // 32
+    code = quantised[..., 0] * 64 + quantised[..., 1] * 8 + quantised[..., 2]
+    out = np.zeros((height, 3), np.float32)
+    for y in range(height):
+        codes = code[y]
+        counts = np.bincount(codes, minlength=512)
+        winner = int(counts.argmax())
+        mask = codes == winner
+        out[y] = picked[y][mask].mean(axis=0) if mask.any() else picked[y].mean(axis=0)
+    return out
+
+
 def _median_cols(small: np.ndarray) -> np.ndarray:
     return np.median(small.reshape(small.shape[0], small.shape[1], -1), axis=0)
 
@@ -103,7 +133,7 @@ def layout_skeleton(image: np.ndarray, canvas: tuple[int, int] | None = None) ->
     small, scale = _shrink(image)
     inv = 1.0 / scale if scale > 0 else 1.0
 
-    rows = _median_rows(small)
+    rows = _dominant_rows(small)
     row_runs = _merge_short(_runs(_label_by_delta(rows)), max(1, int(_MIN_BAND_PX * scale)))
     bands = []
     for start, end in row_runs[:10]:

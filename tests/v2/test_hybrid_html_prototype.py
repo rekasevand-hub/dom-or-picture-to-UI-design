@@ -907,8 +907,8 @@ def test_hybrid_presets_fast_and_quality():
 
     fast = resolve_options("fast")
     assert fast["disable_thinking"] is True
-    # 10000 → 14000：密集页（58同城类）在 R1 正常写完前就被截断，见 v1.6 报告 §1.4
-    assert fast["max_tokens"] == 14000
+    # 10000 → 14000 → 20000：密集页（58同城类）在 R1 正常写完前就被截断
+    assert fast["max_tokens"] == 20000
     assert fast["attempts"] == 3
 
     quality = resolve_options("quality")

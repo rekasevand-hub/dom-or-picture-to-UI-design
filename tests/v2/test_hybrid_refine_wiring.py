@@ -41,11 +41,11 @@ def test_negative_loop_rounds_is_clamped() -> None:
     assert loop_rounds_from_args(args) == 0
 
 
-def test_no_thinking_budget_is_fourteen_thousand() -> None:
-    """密集页 R1 的预算：10000 会把 58同城 那种页面正常写完前就截断。"""
+def test_no_thinking_budget_is_twenty_thousand() -> None:
+    """密集页 R1 的预算：10000/14000 都会把 58同城 那种页面正常写完前就截断。"""
     from src.hybrid import core
 
-    assert core.NO_THINKING_MAX_TOKENS == 14000
+    assert core.NO_THINKING_MAX_TOKENS == 20000
     assert core.RUNAWAY_CHARS == 36000  # 失控早停阀不动
-    assert resolve_options("fast")["max_tokens"] == 14000
-    assert resolve_options("refine")["max_tokens"] == 14000
+    assert resolve_options("fast")["max_tokens"] == 20000
+    assert resolve_options("refine")["max_tokens"] == 20000

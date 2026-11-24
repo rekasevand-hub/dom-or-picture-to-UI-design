@@ -2,7 +2,7 @@
 """Hybrid 路线的命令行入口与主链接线。
 
 两档预设（产品语义）：
-- `fast`：关思考 + max_tokens=14000 + attempts=3，靠确定性门禁择优（~1.5-2min/页）
+- `fast`：关思考 + max_tokens=20000 + attempts=3，靠确定性门禁择优（~1.5-2min/页）
 - `quality`：reasoning_effort=low + max_tokens=32768 + attempts=2（~7-9min/页）
 
 显式参数永远覆盖预设：`--max-tokens` / `--attempts` / `--reasoning-effort` / `--no-thinking`。
@@ -112,7 +112,7 @@ def resolve_options(
     if loop_max_tokens:
         options["loop_max_tokens"] = int(loop_max_tokens)
     if options["disable_thinking"] and not options["max_tokens"]:
-        # 关思考但没给上限：收口到 14000（防失控写满 32768）
+        # 关思考但没给上限：收口到 NO_THINKING_MAX_TOKENS（防失控写满 32768）
         options["max_tokens"] = core.NO_THINKING_MAX_TOKENS
     options["attempts"] = max(1, int(options["attempts"]))
     return options
@@ -341,7 +341,7 @@ def _parser() -> argparse.ArgumentParser:
         "--preset",
         default="",
         choices=["", "fast", "quality", "refine"],
-        help="三档预设：fast=关思考+14000+3次；quality=low+32768+2次；"
+        help="三档预设：fast=关思考+20000+3次；quality=low+32768+2次；"
         "refine=R1 fast + 4 轮自主闭环（默认按显式参数）",
     )
     # Round 2 是"整篇重写"，三轮实测稳定负收益（93.80 / 86.34 / 76.50）且耗时翻倍，
@@ -365,7 +365,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Key 来源：变量名（VISION_API_KEY）或 `.env 文件路径 变量名`；只记录来源，不记录值",
     )
     parser.add_argument(
-        "--max-tokens", type=int, default=0, help="覆盖总输出上限（默认按预设：fast=14000）"
+        "--max-tokens", type=int, default=0, help="覆盖总输出上限（默认按预设：fast=20000）"
     )
     parser.add_argument(
         "--thinking-budget",

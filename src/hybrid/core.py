@@ -73,17 +73,19 @@ SOFT_REASONS = {"canvas-overflow", "nav-missing"}
 W15_COLLAPSE_DROP = 15.0
 W15_COLLAPSE_PENALTY = 3.0
 #: 每处 `media-*` 几何问题的扣分（重贴/压字/漂移/出界）。
-MEDIA_ISSUE_PENALTY = 1.5
+#: 媒体贴错（重贴/叠字/漂移/出界）每条扣 3 分：4 张图全贴串就是 -12，
+#: 足以压过"别处多修了两个像素"的噪声，让归位正确的稿子在 _pick_best 里必胜。
+MEDIA_ISSUE_PENALTY = 3.0
 #: 锚点几何扣分：出画布每个 -2；匹配率落后最佳 >0.08 或中位误差多 40px 各 -2。
 ANCHOR_OFFSCREEN_PENALTY = 2.0
 ANCHOR_RATE_PENALTY = 2.0
 ANCHOR_ERR_PENALTY = 2.0
 SOFT_REASON_PENALTY = 0.75
-# 关思考档的两个止损阀：默认输出上限收口到 14000，正文超过 36000 字符直接掐流。
+# 关思考档的两个止损阀：默认输出上限收口到 20000，正文超过 36000 字符直接掐流。
 # 依据：`none` 档实测出现过 58,749 字符的失控生成，白烧 229s 还被 max_tokens 截断。
-# 10000 → 14000：冷启动盲测里 58同城 那种密集门户在 R1 正常写完前就被截断（finish=length，
-# 整份作废）；14000 仍远小于 36000 的失控阀，只是把"正常长稿"和"跑飞"分开。
-NO_THINKING_MAX_TOKENS = 14000
+# 10000 → 14000 → 20000：58同城那类密集门户的 R1 正文在 14000 上仍会被截断
+# （finish=length，整份作废、白烧 106s）；20000 仍远小于 36000 的失控阀。
+NO_THINKING_MAX_TOKENS = 20000
 RUNAWAY_CHARS = 36000
 # 表格识别：连续多少行同列数才当表；列数下限刻意取 3——两列且每行两格，多半是
 # "标签 | 取值"的表单行，不是数据表（FluxWeaver 的表单正是这个形状）。
@@ -526,6 +528,7 @@ def _extract_media_assets(
     canvas: tuple[int, int],
     *,
     skip_boxes: list[list[int]] | None = None,
+    texts: list[dict] | None = None,
 ) -> tuple[list[dict], list[list[int]]]:
     """切出"必须嵌原图才不失真"的中大型视觉区（零 Token、纯确定性）。
 
@@ -646,8 +649,12 @@ def _extract_media_assets(
 
     assets_dir = out_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
+    # 编号必须按**阅读顺序**（行带 → 从左到右），不能按面积也不能按 (y, x) 硬排：
+    # 同一行卡片的 y 会因为标题多一行差出几十像素，硬排会把最左边那张排到最后，
+    # 模型按 media_0/1/2 顺序填图时就系统性错位（t2 三张分时图循环贴串就是这么来的）。
+    ordered = _reading_order_boxes(picked)
     records: list[dict] = []
-    for order, box in enumerate(sorted(picked, key=lambda b: (b[1], b[0]))):
+    for order, box in enumerate(ordered):
         x, y, bw, bh = box
         crop = image[y : y + bh, x : x + bw]
         name = f"media_{order}.png"
@@ -657,12 +664,73 @@ def _extract_media_assets(
                 "path": f"assets/{name}",
                 "width": int(bw),
                 "height": int(bh),
+                # 精确目标坐标：多图并列卡片靠它绝对定位，不再靠 placement 猜
+                "box": [int(x), int(y), int(bw), int(bh)],
+                # 最近的一条 OCR 标题：给模型"这张图属于哪个卡片"的对号入座依据
+                "near": _nearby_title(box, texts or [{"box": b} for b in (text_boxes or [])]),
                 "placement": _placement_label(box, canvas),
                 "kind": "media",
                 "media_type": _media_type(crop),
             }
         )
-    return records, picked
+    return records, ordered
+
+
+def _reading_order_boxes(boxes: list[list[int]]) -> list[list[int]]:
+    """按「行带 → 同行从左到右」排；同一视觉行的卡片允许几十像素的 y 抖动。"""
+    ordered = sorted(boxes, key=lambda b: (b[1], b[0]))
+    rows: list[dict] = []
+    for box in ordered:
+        centre_y = float(box[1]) + float(box[3]) / 2.0
+        half = float(box[3]) / 2.0
+        if rows:
+            last = rows[-1]
+            tol = max(48.0, 0.6 * max(half, last["half"]))
+            if abs(centre_y - last["cy"]) <= tol:
+                last["items"].append(box)
+                last["cy"] = sum(float(b[1]) + float(b[3]) / 2.0 for b in last["items"]) / len(
+                    last["items"]
+                )
+                last["half"] = max(last["half"], half)
+                continue
+        rows.append({"cy": centre_y, "half": half, "items": [box]})
+    out: list[list[int]] = []
+    for row in rows:
+        out.extend(sorted(row["items"], key=lambda b: b[0]))
+    return out
+
+
+def _nearby_title(box: list[int], texts: list[dict]) -> str:
+    """media 框上方（或框内上部）最近的一条 OCR 文字，当作"它属于哪个卡片"的锚。
+
+    优先级：**含汉字** > 在框上方 > 更靠上 > 字号更大。卡片标题永远是中文短句，
+    而紧贴框顶的那行是 `7554.37 -1.77% -135.97` 这种数字串——只按字号或距离排，
+    数字串会赢（它的 OCR 框反而更高），模型就会拿数值当标题。
+    """
+    import re
+
+    bx, by, bw, bh = (int(v) for v in box[:4])
+    best: tuple[int, int, int, int, str] | None = None
+    for item in texts or []:
+        try:
+            tx, ty, tw, th = (int(v) for v in item.get("box") or [])
+        except (TypeError, ValueError):
+            continue
+        text = str(item.get("text") or "").strip()
+        if len(text) < 2:
+            continue  # 单字多半是图标旁的碎字，不是标题
+        overlap = min(bx + bw, tx + tw) - max(bx, tx)
+        if overlap < min(24, 0.25 * bw):
+            continue
+        above = by - 160 <= ty + th <= by + 2
+        inside = by - 4 <= ty and ty + th <= by + 0.8 * bh
+        if not (above or inside):
+            continue
+        cjk = 1 if re.search(r"[\u4e00-\u9fff]", text) else 0
+        candidate = (cjk, 1 if above else 0, -ty, th, text)
+        if best is None or candidate[:4] > best[:4]:
+            best = candidate
+    return (best[4][:24] if best else "")
 
 
 def _max_text_height(box: list[int], text_boxes: list[list[int]]) -> int:
@@ -1969,6 +2037,7 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         out_dir,
         canvas,
         skip_boxes=skip_boxes,
+        texts=texts,
     )
     asset_boxes: list[list[int]] = []
     crop_records = _extract_asset_crops(
@@ -2183,14 +2252,21 @@ __COLUMNS_RULE__
     **禁止**用色块或假 SVG 替代真实素材，更**禁止**把素材拉伸成整页背景。
 14b. `kind:"media"` 是**只能 1:1 嵌原图**的中大型视觉区（`media_type`: `chart` 折线/
     K 线/柱状/仪表盘、`code-grid` 二维码/高密度黑白图形、`photo` 照片/手机样机/插画）：
-    - 用 `<img src="assets/media_0.png" style="width:…;height:…">` 铺回它原来的位置与尺寸；
+    - **按记录里的 `box:[x,y,w,h]` 绝对定位**：媒体一律
+      `position:absolute; left:x px; top:y px; width:w px; height:h px`（父级要
+      `position:relative` 且不能有 padding/transform），**不要**用 flex/文档流估位置。
+      这是全篇唯一允许用坐标的字段，多图并列时必须逐张对号入座；
+    - 记录里的 `near` 是**它自己那张卡片最近的标题文字**：`near` 不同的两张图
+      **绝不能互换**——恒生/国企/红筹这类并列卡片，图放错卡片比不贴更糟；
     - **严禁**用 CSS/SVG 手绘折线、柱状、四宫格、假二维码去"示意"——曲线和二维码画不出来；
     - 图表**外层**的卡片边框、标题、KPI 大数字、坐标轴文字标签仍用原生 HTML 写，
       只把内部绘图区交给这张图；不要把整张卡片塞成一张图（可编辑性优先）。
-    - **一张图只能回到它自己那张卡片**：按 `placement` 与记录里的 `width/height` 一一对应，
-      严禁把 A 卡的图贴到 B 卡（张冠李戴比不贴更糟）。
     - 切片里**已经带着坐标刻度/数字**的，不要再在它上面叠一层 HTML 刻度文字——
       双层数字会糊成一片；刻度只在切片没有自带时才补。
+    - **层叠顺序**：`position:absolute` 的媒体若落在吸底横幅 / 浮层区域内，必须
+      （a）把它写进那个容器的 DOM 里（横幅底色在下、图在上），或（b）给它
+      `z-index` 高于横幅底色。否则不透明的横幅底色会把整张图整块盖掉——
+      页面上只剩文字、二维码"凭空消失"，而 HTML 里其实还在。
     - `media` 图与其它素材一样：全页只用一次，`width/height` 按记录值，不拉伸。
 15. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
     `'Noto Sans SC','Open Sans','Microsoft YaHei',sans-serif`。
@@ -2347,7 +2423,9 @@ def _user_round1(pack: dict, image_uri: str) -> list[dict]:
         rules += (
             "\n\n【实测标尺（像素真值，优先于目测）】\n"
             + brief
-            + "\n落布局时：色带高度、分栏宽度、块底色与文字 Hex 必须与上面一致；"
+            + "\n落布局时，**每条色带的起止 Y 与底色都要逐条还原**：`y0..y1` 是绝对像素位置，"
+            "顶栏、彩色导航条、底部吸底横幅的上下边界必须卡在这些整数上，"
+            "不允许整体上缩、也不允许把色带压矮或丢掉；分栏宽度、块底色与文字 Hex 同理；"
             "正文仍用语义化 flex/grid 流式排，不要为对齐把整页写成 absolute。"
         )
     return [
