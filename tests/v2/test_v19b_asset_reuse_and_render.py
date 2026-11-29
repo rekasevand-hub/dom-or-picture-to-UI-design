@@ -278,3 +278,14 @@ def test_cost_prices_suffixed_models_and_skips_synthetic_final() -> None:
     }
     cost = core._cost_ledger(composition, {"tier": "flagship", "price_usd": 0.7})
     assert cost["calls"] == 1, "final 复制条目不能重复计费"
+
+
+def test_resume_dedupe_drops_final_copy_and_duplicate_calls() -> None:
+    rounds = [
+        {"html": "r11.html", "call": {"model": "x", "request_seconds": 1}, "tokens": {"prompt_tokens": 1, "completion_tokens": 1}},
+        {"html": "final.html", "call": {"model": "x", "request_seconds": 1}, "tokens": {"prompt_tokens": 1, "completion_tokens": 1}},
+        {"html": "r12.html", "call": {"model": "x", "request_seconds": 1}, "tokens": {"prompt_tokens": 1, "completion_tokens": 1}},
+        {"html": "r13.html", "synthetic": True, "call": {"model": "y"}, "tokens": {}},
+    ]
+    kept = core._dedupe_rounds(rounds)
+    assert [Path(e["html"]).name for e in kept] == ["r11.html"]

@@ -5306,7 +5306,10 @@ def run_once(
                 # `--hybrid-reuse --loop-rounds N`：从既有 final.html 起跑闭环，
                 # 不再调 Round 1 的模型（零噪声单变量测试就用这条）。
                 baseline = _loop_baseline_from_html(final_html_path, out_dir, pack, cfg)
-                composition["rounds"] = [baseline]
+                # 保留旧的 R1 条目（只去掉 final 复制件）：它们是真实花过的调用，
+                # 丢掉会让复用跑的成本只剩 Loop 那几轮，审计时少算一大截。
+                kept = _dedupe_rounds(composition.get("rounds") or [])
+                composition["rounds"] = [baseline] + kept
                 composition["final_html"] = str(out_dir / "final.html")
                 composition["winner_round"] = 1
                 composition["winner_label"] = Path(str(baseline["html"])).stem
@@ -5431,6 +5434,33 @@ def _ensure_clip(html_path: Path, width: int, height: int) -> Path:
     html_path.write_text(clip_body(html, width, height), encoding="utf-8")
     return html_path
 
+def _dedupe_rounds(rounds: list[dict]) -> list[dict]:
+    """复用旧报告时剔除"胜出稿复制件"与重复调用，避免成本重复计。
+
+    早期报告没有 `synthetic` 标记，只能靠 `html=final.html` 与调用指纹识别。
+    """
+    kept: list[dict] = []
+    seen: set[tuple] = set()
+    for entry in rounds or []:
+        if entry.get("synthetic"):
+            continue
+        if str(entry.get("html") or "").endswith("final.html"):
+            continue
+        call = entry.get("call") or {}
+        tokens = entry.get("tokens") or {}
+        fingerprint = (
+            call.get("model"),
+            tokens.get("prompt_tokens"),
+            tokens.get("completion_tokens"),
+            call.get("request_seconds"),
+        )
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        kept.append(entry)
+    return kept
+
+
 def _emit_phase(
     image_path: Path,
     out_dir: Path,
@@ -5444,6 +5474,11 @@ def _emit_phase(
 ) -> dict:
     final_html = Path(composition["final_html"])
     result.setdefault("emit", {})
+    # 成本必须在发射前按**最终 composition** 重算：`--hybrid-reuse --loop-rounds`
+    # 会沿用旧报告的 cost 块，新增的 Loop 调用不进账（v1.9 实测 t3 复用跑 2 轮后
+    # 仍显示旧成本）。tier 信息沿用报告里的。
+    if result.get("tier"):
+        result["cost"] = _cost_ledger(composition, result.get("tier"))
     canvas = pack.get("canvas") or {}
     viewport = (int(canvas.get("width") or 0), int(canvas.get("height") or 0))
     if viewport[0] and viewport[1]:
