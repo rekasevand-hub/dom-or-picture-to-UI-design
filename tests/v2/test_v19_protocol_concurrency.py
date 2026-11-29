@@ -199,13 +199,13 @@ def test_tiers_expand_to_expected_routes() -> None:
     assert [r["params"].get("temperature") for r in med_loop] == [0.2, 0.75]
 
     flag = tiers.build_routes("flagship", "r1", env)
-    # Claude 5.5 裸 ID 等价 -high：R1 必须显式 -low
+    # Claude 5.5 裸 ID 等价 -high：R1 的 opus 用 -medium、sonnet 用 -low，禁裸/禁 high
     assert [r["model"] for r in flag] == [
-        "claude-opus-5-5-low",
+        "claude-opus-5-5-medium",
         "claude-sonnet-5-5-low",
         "deepseek-v4.1-flash",
     ]
-    assert [r["effort"] for r in flag] == ["low", "low", "none"]
+    assert [r["effort"] for r in flag] == ["medium", "low", "none"]
     flag_loop = tiers.build_routes("flagship", "loop", env)
     assert [r["model"] for r in flag_loop] == ["claude-sonnet-5-5-low", "deepseek-v4.1-flash"]
     assert [r["effort"] for r in flag_loop] == ["low", "low"]
@@ -370,3 +370,19 @@ def test_claude_medium_burn_chain_medium_low_deepseek(monkeypatch) -> None:
     assert info["empty_burn_hits"] == 2
     assert info["model"] == "deepseek-v4.1-flash"
     assert len(made) == 2 and "8045" not in made[1]["base_url"]
+
+
+def test_flagship_routes_never_emit_bare_or_high() -> None:
+    """商业预设的 Claude 路由只能是 -low / -medium，裸 ID 与 -high 一律禁止。"""
+    env = {
+        "VISION_BASE_URL": "https://www.acctoken.com/v1",
+        "VISION_API_KEY": "x",
+        "VISION_BASE_URL_ANTHROPIC": "http://127.0.0.1:8045/v1",
+        "VISION_API_KEY_ANTHROPIC": "y",
+    }
+    for stage in ("r1", "loop", "escalation"):
+        for route in tiers.build_routes("flagship", stage, env):
+            model = route["model"]
+            if "claude" in model:
+                assert model.endswith(("-low", "-medium")), model
+                assert model not in ("claude-opus-5-5", "claude-sonnet-5-5")
