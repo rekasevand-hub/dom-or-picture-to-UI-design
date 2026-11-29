@@ -163,9 +163,12 @@ def test_tiers_expand_to_expected_routes() -> None:
     assert tiers.build_routes("economy", "loop", env) == []
 
     med = tiers.build_routes("medium", "r1", env)
-    assert len(med) == 3 and {r["effort"] for r in med} == {"none"}
+    # 4 路：flash 单页成本 ~$0.0016，多一路墙钟几乎不增，但能压 t3 的下限方差
+    assert len(med) == 4 and {r["effort"] for r in med} == {"none"}
     med_loop = tiers.build_routes("medium", "loop", env)
-    assert [r["effort"] for r in med_loop] == ["none", "low"]
+    # 双 none + 温度异构：low 档在长上下文里会先烧思考（v1.9 首测 15 次空烧）
+    assert [r["effort"] for r in med_loop] == ["none", "none"]
+    assert [r["params"].get("temperature") for r in med_loop] == [0.2, 0.75]
 
     flag = tiers.build_routes("flagship", "r1", env)
     assert [r["model"] for r in flag] == [
@@ -175,6 +178,7 @@ def test_tiers_expand_to_expected_routes() -> None:
     ]
     flag_loop = tiers.build_routes("flagship", "loop", env)
     assert [r["model"] for r in flag_loop] == ["claude-sonnet-5-5-low", "deepseek-v4.1-flash"]
+    assert [r["effort"] for r in flag_loop] == ["low", "none"], "flash 在长上下文里只跑 none"
     esc = tiers.build_routes("flagship", "escalation", env)
     assert esc and esc[0]["model"] == "claude-opus-5-5-medium"
 

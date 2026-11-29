@@ -497,6 +497,7 @@ def _extract_asset_crops(
                 "path": f"assets/{name}",
                 "width": int(bw),
                 "height": int(bh),
+                "box": [int(box[0]), int(box[1]), int(bw), int(bh)],
                 "placement": _placement_label(box, canvas),
                 "kind": "illustration" if bw * bh > 4096 else "icon",
             }
@@ -2250,6 +2251,10 @@ __COLUMNS_RULE__
     徽章/折扣章**不要**贴图，用 CSS 画；按钮里的箭头直接用文本 `→`，不要用素材图。
     **带数字/文案的彩色胶囊（如 `19 个新会话`、`推广`、`置顶`）必须用文字 + 背景色实现，
     严禁退化成无字实心色块**；抠图没覆盖到的小图标，宁可画 CSS 形状或省略，也不要拿碎图画纯色方块。
+    **`kind:"icon"` / `"illustration"` 的切片是原图 1:1 像素**（多色图标、艺术字、照片级小图）：
+    对应位置的图标**必须**用 `<img src="assets/crop_N.png" width=… height=…>` 贴回，尺寸按记录值；
+    **严禁**用 `<div>`/`<i>` 配纯色或 `linear-gradient` 圆角块冒充图标——那是肉眼可见的假，
+    本轮会按"弃用素材"直接扣分（同批别人用了 8 张、你一稿一张没用，扣满 6 分）。
     **禁止**用色块或假 SVG 替代真实素材，更**禁止**把素材拉伸成整页背景。
 14b. `kind:"media"` 是**只能 1:1 嵌原图**的中大型视觉区（`media_type`: `chart` 折线/
     K 线/柱状/仪表盘、`code-grid` 二维码/高密度黑白图形、`photo` 照片/手机样机/插画）：
@@ -2563,7 +2568,7 @@ def strip_think(text: str) -> tuple[str, int]:
 #: 依据：v1.8 实测 t1 的 R2 烧 409.6s（reasoning 56582 字符、content 0 字），
 #: t2 的 R1 烧 389.3s；两页合计白烧 13 分钟。deepseek 默认 `reasoning_effort=high`，
 #: 一旦"关思考"参数变体被网关忽略，就会退回这个黑洞。
-EMPTY_BURN_SECONDS = 80.0
+EMPTY_BURN_SECONDS = 45.0
 
 
 def _stream_call(
@@ -3366,7 +3371,9 @@ STRUCTURE_JS = """(cfg) => {
     if (el.closest('input[type="checkbox"],input[type="radio"]')) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 12 || rect.height < 12) continue;   // 极小圆点（状态点、分隔点）
-    if (rect.width > 48 || rect.height > 48) continue;   // 大容器、面板、图片位
+    // 110 而不是 48：多色/带笔画的图标常被画成 52~80px 的圆角块（`.ic{76px}`），
+    // 48 的上限让它们整批漏网；更大的面板/图片位由下面的"无字无子元素"判据挡掉。
+    if (rect.width > 110 || rect.height > 110) continue;
     if (rect.right <= 0 || rect.bottom <= 0) continue;
     const style = window.getComputedStyle(el);
     const box = [Math.round(rect.x), Math.round(rect.y),
@@ -3388,7 +3395,9 @@ STRUCTURE_JS = """(cfg) => {
     // 在 Figma 导出里会整段消失，只留一个空方框——那正是这一层要抓的东西。
     if (el.children.length) continue;
     const bgImage = String(style.backgroundImage || 'none');
-    if (bgImage && bgImage !== 'none') continue;          // 背景图/渐变是"画了东西"
+    // 只有 `url(...)` 才算"画了东西"；`linear-gradient` 只是**纯色块的另一种写法**，
+    // 恰恰是模型偷懒画图标最常用的形态（`<i style="background:linear-gradient(...)">`）。
+    if (bgImage && bgImage.indexOf('url(') >= 0) continue;
     // 「实心底色」或「闭合边框」。**四边必须等宽同色且有 alpha**：
     // CSS 三角（`border-top:12px solid;border-left:9px transparent`）四边不等宽、
     // 颜色也不一致，那是一个画好的下拉箭头，不是空壳。
@@ -3400,7 +3409,12 @@ STRUCTURE_JS = """(cfg) => {
       && bcSides.every((c) => String(c) === String(bcSides[0]))
       && bwSides[0] >= 1 && pAlpha(bcSides[0]) >= 0.1;
     const solidFill = pAlpha(style.backgroundColor) >= 0.05;
-    if (!uniformFrame && !solidFill) continue;
+    const gradientFill = bgImage.indexOf('gradient') >= 0;
+    // 大尺寸（48~110px）只抓**实心/渐变填充**：80px 的 1px 边框空框通常是图片位/
+    // 面板占位，不是"画不出来的图标"；而 `<i style="background:…#…">` 那种必须抓。
+    const bigBlock = rect.width > 48 || rect.height > 48;
+    if (bigBlock && !solidFill && !gradientFill) continue;
+    if (!uniformFrame && !solidFill && !gradientFill) continue;
     const ratio = rect.width / Math.max(1, rect.height);
     if (ratio < 0.5 || ratio > 2.0) continue;
     pPush({
@@ -3921,6 +3935,13 @@ def media_placement_issues(
     kinds: dict[str, int] = {}
     for issue in issues:
         kinds[issue["kind"]] = kinds.get(issue["kind"], 0) + 1
+    # 漏贴：包里给了真值框的 media，可见 DOM 里一张都找不到。
+    # 这是 v1.9 实测最贵的缺陷——t3 medium 把手机样机整张漏了，像素分只掉 6 分，
+    # 旧口径（只看已贴的）完全看不见。
+    for src, target in targets.items():
+        if src not in seen:
+            issues.append({"kind": "media-missing", "src": src, "target": target[:4]})
+
     return {"count": len(issues), "kinds": kinds, "items": issues[:12]}
 
 
@@ -4403,7 +4424,31 @@ def ref_path_for(out_dir: Path) -> Path:
     return Path(pack["image"])
 
 
-def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
+#: 弃用真实切片（`crop_*.png`）改用纯色块的扣分：每条 1.2 分、封顶 6 分。
+#: 依据：t3 flagship 弃了 8 张 crop 全画实心方块，像素分仍有 84.46——不扣分它会一直赢。
+ICON_REUSE_PENALTY = 1.2
+ICON_REUSE_PENALTY_CAP = 6.0
+
+
+def _icon_reuse(entry: dict, assets: list[dict]) -> tuple[int, int]:
+    """(用到的图标切片数, 提供的图标切片数)。只读一次 HTML，纯统计。"""
+    names = [
+        str(item.get("path") or "")
+        for item in assets
+        if str(item.get("kind") or "") in ("icon", "illustration") and item.get("path")
+    ]
+    if not names:
+        return (0, 0)
+    html = str(entry.get("html_text") or "")
+    if not html:
+        path = Path(str(entry.get("html") or ""))
+        if path.is_file():
+            html = path.read_text(encoding="utf-8")
+    used = sum(1 for name in names if Path(name).name in html)
+    return (used, len(names))
+
+
+def _pick_best(entries: list[dict], assets: list[dict] | None = None) -> tuple[dict, bool]:
     """硬失败一票否决；软失败只扣分，不再无条件压倒分数更高的候选。
 
     旧策略是"只要有稿子过门禁，就只在过门禁的里面挑"。OOD 实测这条会主动降分：
@@ -4432,6 +4477,8 @@ def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
     def _anchors(entry: dict) -> dict:
         return (entry.get("gate") or {}).get("anchors") or {}
 
+    best_icons = max((_icon_reuse(e, assets or [])[0] for e in pool), default=0)
+
     best_rate = max((float(_anchors(e).get("anchor_match_rate") or 0) for e in pool), default=0.0)
     best_med = min(
         (float(_anchors(e).get("median_err_px") or 0) for e in pool if _anchors(e)),
@@ -4457,6 +4504,12 @@ def _pick_best(entries: list[dict]) -> tuple[dict, bool]:
         # 媒体贴错（重贴/叠字/漂移）是"看得见的假"，一票扣分但不否决
         issues = int(((entry.get("gate") or {}).get("media_issues") or {}).get("count") or 0)
         score -= MEDIA_ISSUE_PENALTY * issues
+        # 弃用真实切片：同批里别人用了 8 张、这一稿一张没用 → 说明它在画纯色方块。
+        if assets and best_icons:
+            used, _total = _icon_reuse(entry, assets)
+            missing = max(0, best_icons - used)
+            if missing >= 2:
+                score -= min(ICON_REUSE_PENALTY_CAP, ICON_REUSE_PENALTY * missing)
         # 锚点几何：把底栏挤出画布、或大批锚点对不上的稿子，不能靠留白拿高分
         anchors = _anchors(entry)
         if anchors:
@@ -4650,7 +4703,7 @@ def compose_html(
     rounds_report: list[dict] = []
 
     concurrent_telemetry: dict = {}
-    if routes and len(routes) > 1:
+    if routes:
         entries, concurrent_telemetry = _generate_round1_parallel(
             pack, image_uri, out_dir, width, height, cfg, routes, background=background
         )
@@ -4679,7 +4732,7 @@ def compose_html(
                 [a.get("reason") for a in concurrent_telemetry.get("abandoned") or []],
             )
         )
-    attempts = 0 if (routes and len(routes) > 1) else max(1, int(ROUND1_ATTEMPTS))
+    attempts = 0 if routes else max(1, int(ROUND1_ATTEMPTS))
     for attempt in range(1, attempts + 1):
         # Round 1 允许重试：同一个 prompt 上模型偶尔会把深色页面写成浅色（实测
         # marketplace 一轮 95.69、下一轮 57.82，整页亮底）。重试一次取较好的那份。
@@ -4713,7 +4766,7 @@ def compose_html(
             )
         )
 
-    best, gate_passed = _pick_best(rounds_report)
+    best, gate_passed = _pick_best(rounds_report, pack.get("assets") or [])
 
     if rounds > 1:
         previous_png = Path(best["browser_png"])
@@ -4839,6 +4892,26 @@ def _screen_name(image_path: Path) -> str:
     """
     stem = Path(image_path).stem or "page"
     return f"Hybrid {stem}"
+
+
+def reuse_dom_figma_export(run_dir: Path) -> dict | None:
+    """`emit_dom --tool figma` 已经导出的 PNG 直接复用，不再跑第二遍 replay。
+
+    v1.9 实测：`dom_figma exit=0` 且 `figma/export.png` 已经产出，紧接着的
+    `export_figma()`（replay 重新导入 + 再导出）撞上插件仍在忙 → `figma=2`。
+    那张图与 replay 的产物同一来源，复用它既省 20~40s，也消除这个竞态。
+    """
+    png = run_dir / "figma" / "export.png"
+    if not png.is_file() or png.stat().st_size < 4096:
+        return None
+    return {
+        "exit": 0,
+        "seconds": 0.0,
+        "export_png": str(png),
+        "reused_dom_export": True,
+        "stdout_tail": ["reused figma/export.png produced by dom_figma"],
+        "stderr_tail": [],
+    }
 
 
 def export_figma(run_dir: Path, *, timeout: int = 300, screen_name: str = "") -> dict:
@@ -5280,6 +5353,8 @@ def run_once(
             effort=loop_effort,
             max_tokens=loop_max_tokens,
             stream=bool(LLM_OPTIONS["stream"]),
+            loop_routes=loop_routes,
+            escalation_route=escalation_route,
         )
     result: dict[str, Any] = {
         "schema_version": "hybrid-prototype/2.0",
@@ -5326,10 +5401,17 @@ def _emit_phase(
         final_html = _ensure_clip(final_html, viewport[0], viewport[1])
     if "figma" in emit:
         run_dir = out_dir / "run_figma"
+        stale = run_dir / "figma" / "export.png"
+        try:
+            stale.unlink()   # 防止把上一次跑的同名旧图当成这次的产物
+        except FileNotFoundError:
+            pass
         result["emit"]["dom_figma"] = emit_dom(
             final_html, run_dir, tool="figma", viewport=viewport
         )
-        export = export_figma(run_dir, screen_name=_screen_name(image_path))
+        export = reuse_dom_figma_export(run_dir) or export_figma(
+            run_dir, screen_name=_screen_name(image_path)
+        )
         result["emit"]["figma_export"] = export
         result["emit"]["figma_screen_name"] = _screen_name(image_path)
         # 胜出稿的渲染图必须从记录里取：Round 1 有重试时文件名是 r1a1/r1a2，

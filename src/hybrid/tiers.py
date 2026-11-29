@@ -59,16 +59,20 @@ TIERS: dict[str, dict[str, Any]] = {
         "label": "medium",
         "figma_route": "hybrid",
         "axure_route": "hybrid",
-        "r1_routes": [{"channel": "deepseek", "effort": "none"} for _ in range(3)],
+        # 4 路而不是 3 路：flash 单页成本只有 ~$0.0016，多一路墙钟几乎不增（并发），
+        # 但能把 t3 这类密集页"漏贴媒体"的下限方差压下来。
+        "r1_routes": [{"channel": "deepseek", "effort": "none"} for _ in range(4)],
+        # Loop 双路都用 none + 不同 temperature：低思考档在长上下文里会先烧思考
+        # （v1.9 首测 15 次空烧），用温度差制造多样性比用思考档稳定得多。
         "loop_routes": [
-            {"channel": "deepseek", "effort": "none"},
-            {"channel": "deepseek", "effort": "low"},
+            {"channel": "deepseek", "effort": "none", "temperature": 0.2},
+            {"channel": "deepseek", "effort": "none", "temperature": 0.75},
         ],
         "escalation": None,
         "loop_rounds": 4,
         "loop_effort": "low",
         "max_tokens": 20000,
-        "note": "满血 deepseek-v4.1-flash：R1 三路无思考 + Loop 双路（none/low）",
+        "note": "满血 deepseek-v4.1-flash：R1 四路无思考 + Loop 双路（none×2，温度异构）",
     },
     "flagship": {
         "price_usd": 0.70,
@@ -82,13 +86,13 @@ TIERS: dict[str, dict[str, Any]] = {
         ],
         "loop_routes": [
             {"channel": "sonnet", "effort": "low"},
-            {"channel": "deepseek", "effort": "low"},
+            {"channel": "deepseek", "effort": "none"},
         ],
         "escalation": {"channel": "opus", "effort": "medium"},
         "loop_rounds": 5,
         "loop_effort": "low",
         "max_tokens": 20000,
-        "note": "三模型异构：opus+sonnet+deepseek 并发 R1；Loop 双路 low，顽固漂移升档 opus-medium",
+        "note": "三模型异构：opus+sonnet+deepseek 并发 R1；Loop sonnet-low + flash-none，顽固漂移升档 opus-medium",
     },
 }
 
@@ -143,6 +147,8 @@ def build_routes(tier: str, stage: str, env: dict[str, str]) -> list[dict[str, A
             raise ValueError("未知渠道 %r" % channel)
         chan = channel_config(channel, env)
         model_id, params = resolve_model_thinking(chan["model"], item.get("effort", ""))
+        if item.get("temperature") is not None:
+            params = {**params, "temperature": float(item["temperature"])}
         routes.append(
             {
                 "channel": channel,

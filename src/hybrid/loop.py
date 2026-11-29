@@ -1254,11 +1254,16 @@ _LOOP_RULES = """\
 - 不许新增 `position:absolute` 堆砌（`absolute_ratio` 上限 0.15）；
 - 不许丢掉已有的语义控件：`<button>` / `<input>` / `<table>` 一个都不能少；
 - 不许减少文案覆盖率（低于 0.60 或骤降 5 个点直接回滚）；
-- 图标类视觉**优先用 inline `<svg>`**（必须带 `viewBox`、`width`、`height`，
-  描边图加 `fill="none" stroke="currentColor"`）。空方框 `□`、纯色占位块、
-  被重复贴了多次的小 `<img>` 都属于这一类。
-- **假图标**（空方框 `□`、纯色方块、`▣ ○ ●` 这类占位字形）必须按原图换成形态与颜色
-  贴合的 inline `<svg>`。但**真正的复选框一个都不许动**——邮件列表勾选列在原图里
+- 图标修复的**第一优先是嵌回现成的真实切片**：`assets/crop_*.png` / `assets/media_*.png`
+  里已经有原图 1:1 像素，能用就必须用 `<img src="assets/crop_N.png" width=… height=…>`
+  贴回原位（按记录里的尺寸，不拉伸）。
+- 只有**切片没覆盖到**、且图标是单色描边/几何形时，才用 inline `<svg>`（必须带
+  `viewBox`、`width`、`height`，描边图加 `fill="none" stroke="currentColor"`）。
+- **严禁**用纯色/渐变圆角 `<div>`/`<i>`（如 `<i style="background:#28c848"></i>`）冒充图标：
+  那在 Figma 里就是一块实心方块，像素分可能不降，但肉眼一眼假，本轮会按"弃用素材"扣分。
+  空方框 `□`、纯色占位块、被重复贴了多次的小 `<img>` 都属于必须修的一类。
+- **假图标**（空方框 `□`、纯色方块、`▣ ○ ●` 这类占位字形）必须按原图换成真实切片或
+  形态与颜色贴合的 inline `<svg>`。但**真正的复选框一个都不许动**——邮件列表勾选列在原图里
   本来就是空框，把空框换成 svg 对勾会让"已读/未读"语义整个反掉。
 - 同一个 `assets/…` 图片路径全页只许用一次。
 - `media_issues` 里的每一张 `media_*.png` 都要回到"原图目标框"的位置与尺寸，
@@ -1452,6 +1457,36 @@ def build_loop_messages(
     )
     prompt += "\n\n## 当前状态\n" + "\n".join(gate_lines)
     prompt += "\n\n## 本轮焦点区（共 %d 块）\n" % len(rois) + ("\n".join(roi_lines) or "- 无")
+    icon_assets = [
+        item
+        for item in (pack.get("assets") or [])
+        if str(item.get("kind") or "") in ("icon", "illustration") and item.get("path")
+    ]
+    if icon_assets:
+        icon_lines = []
+        for item in icon_assets[:12]:
+            box = item.get("box") or []
+            where = (
+                "  box=(%d,%d)" % (int(box[0]), int(box[1]))
+                if isinstance(box, list) and len(box) == 4
+                else "  " + str(item.get("placement") or "")
+            )
+            icon_lines.append(
+                "- `%s`  %d×%d%s"
+                % (
+                    item["path"],
+                    int(item.get("width") or 0),
+                    int(item.get("height") or 0),
+                    where,
+                )
+            )
+        prompt += (
+            "\n\n## 可用的图标切片（原图 1:1 切出来的真像素）\n"
+            + "\n".join(icon_lines)
+            + "\n修复图标时**先用这些 `<img>`**，不要重画；`src` 写全 `assets/…` 路径，"
+            "尺寸按上面的宽高。"
+        )
+
     if ph_items:
         ph_lines = []
         for item in ph_items[:6]:
@@ -1473,8 +1508,9 @@ def build_loop_messages(
             "\n\n## 已确认的假图标（共 %d 处，必须换真）\n" % len(ph_items)
             + "\n".join(ph_lines)
             + "\n这些坐标在原图里是**有内容的图标**（放大镜/刷新/文件夹/彩色图形），"
-            "当前渲染只画了空方框或纯色块。请对照 1:1 `REF | NOW` 切图，把它们换成"
-            "贴合原图形态与颜色的简洁 inline `<svg>`。\n"
+            "当前渲染只画了空方框或纯色块。请对照 1:1 `REF | NOW` 切图，"
+            "**优先嵌回上面列出的 `assets/crop_*.png`**，切片没覆盖的再用 "
+            "inline `<svg>` 画贴合形态与颜色的简洁图形。\n"
             "**例外**：邮件列表勾选列那种原图里本来就是空框的真复选框，不要动。"
         )
         if len(ph_items) > 6:
@@ -2177,6 +2213,30 @@ def score_html(
     }
 
 
+def _choose_plan(plans: list[dict]) -> dict:
+    """两路候选里择优：过护栏的优先，其次综合分高，最后才看手术条数。
+
+    两路都渲染过、都过了 `decide`，这里只做排序，不再产生任何副作用。
+    """
+    rendered = [plan for plan in plans if plan.get("candidate")]
+    if not rendered:
+        return max(plans, key=lambda p: len((p.get("applied") or {}).get("applied") or []))
+    no_hard = [p for p in rendered if not ((p["candidate"].get("gate") or {}).get("hard_reasons") or [])]
+    pool = no_hard or rendered
+
+    def rank(plan: dict) -> tuple:
+        cand = plan["candidate"]
+        gate = cand.get("gate") or {}
+        media = int((gate.get("media_issues") or {}).get("count") or 0)
+        ph = int(plan.get("ph_after") or 0)
+        accept = 1 if (plan.get("decision") or {}).get("accept") else 0
+        comp = float(cand.get("composite") or composite_score(cand.get("metrics") or {}))
+        # 媒体贴错/假图标各扣一点，避免"像素对了但图贴串"的稿子赢
+        return (accept, comp - 3.0 * media - 1.0 * ph, len((plan.get("applied") or {}).get("applied") or []))
+
+    return max(pool, key=rank)
+
+
 def _call_patch(messages, cfg, route, max_tokens, effort, stream):
     """跑一次 patch 生成。`route` 给定时按 route 的模型/思考档发，否则沿用旧全局开关。"""
     if route:
@@ -2258,6 +2318,7 @@ def run_loop(
             round_index=index, pack=pack, focus=focus, best=best, history=history
         )
         vlm_started = time.time()
+        main_route = loop_routes[0] if loop_routes else None
         alt_route = None
         if loop_routes and len(loop_routes) > 1:
             alt_route = loop_routes[1]
@@ -2273,7 +2334,7 @@ def run_loop(
                 # 第二路走 route 显式参数，不会被全局态污染）
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_main = pool.submit(
-                        _call_patch, messages, cfg, None, max_tokens, effort, stream
+                        _call_patch, messages, cfg, main_route, max_tokens, effort, stream
                     )
                     fut_alt = pool.submit(
                         _call_patch, messages, cfg, alt_route, max_tokens, effort, stream
@@ -2285,7 +2346,7 @@ def run_loop(
                         alt_payload = None
             else:
                 raw, usage, call_info = _call_patch(
-                    messages, cfg, None, max_tokens, effort, stream
+                    messages, cfg, main_route, max_tokens, effort, stream
                 )
                 alt_payload = None
         except Exception as exc:  # noqa: BLE001 - 单轮失败不该让整页报废
@@ -2300,30 +2361,116 @@ def run_loop(
             )
             stop_reason = "model-error"
             break
-        # 双路并发拿 patch（v1.9）：第二路用另一个模型/思考档，两份里先用
-        # "能落地的手术条数 + 解析是否成功"择优，再走一次渲染评分——省掉一次截图，
-        # 也避免两份候选同时进 Playwright 把显存顶满。
-        if alt_payload:
-            scored = []
-            for payload in ((raw, usage, call_info), alt_payload):
-                r, u, i = payload[0], payload[1], payload[2]
-                o, pe = parse_patches(r)
-                ah = (
-                    apply_patches(best["html_text"], o)
-                    if o
-                    else {"applied": [], "rejected": [], "unit_fixes": 0}
+        vlm_seconds_main = round(time.time() - vlm_started, 2)
+        # 双路并发拿 patch（v1.9）：两份候选**各自真渲染**再过四重护栏——
+        # 只按"手术条数"盲选会挑到撞护栏回滚的那一份（v1.9 首测踩过）。
+        plans: list[dict] = []
+        for tag, payload in (("p0", (raw, usage, call_info)), ("p1", alt_payload)):
+            if not payload:
+                continue
+            r, u, i = payload[0], payload[1], payload[2]
+            o, pe = parse_patches(r)
+            ah = (
+                apply_patches(best["html_text"], o)
+                if o
+                else {"applied": [], "rejected": [], "unit_fixes": 0}
+            )
+            plans.append(
+                {
+                    "tag": tag,
+                    "raw": r,
+                    "usage": u,
+                    "call": i,
+                    "ops": o,
+                    "parse_error": pe,
+                    "applied": ah,
+                    "candidate": None,
+                }
+            )
+        if len(plans) > 1:
+            for plan in plans:
+                if not plan["applied"]["applied"]:
+                    continue
+                cand = score_html(
+                    plan["applied"]["html"],
+                    out_dir=out_dir,
+                    label="loop_r%d_%s" % (index, plan["tag"]),
+                    width=width,
+                    height=height,
+                    pack=pack,
+                    background=background,
+                    nav_expected=nav_expected,
+                    cfg=cfg,
                 )
-                scored.append(((0 if pe else 1), len(ah["applied"]), r, u, i, o, pe, ah))
-            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            _, _, raw, usage, call_info, ops, parse_error, applied_html = scored[0]
+                cand["round"] = index
+                cand["html_text"] = plan["applied"]["html"]
+                cand["inline_svg"] = inline_svg_count(plan["applied"]["html"])
+                cand["vlm_seconds"] = vlm_seconds_main
+                cand["tokens"] = plan["usage"]
+                cand["call"] = plan["call"]
+                cand["finish_reason"] = (plan["call"] or {}).get("finish_reason")
+                cand["patch"] = plan["applied"]
+                cand["rois"] = focus.get("rois")
+                plan["candidate"] = cand
+                plan["roi"] = measure_roi_gains(
+                    ref_path, Path(str(cand["browser_png"])), focus.get("rois") or []
+                )
+                plan["text"] = text_delta(
+                    best["html_text"],
+                    plan["applied"]["html"],
+                    pack,
+                    best_structure=best.get("structure") or {},
+                    cand_structure=cand.get("structure") or {},
+                )
+                plan["structure"] = {
+                    "fragments": plan["text"].get("fragments")
+                    or {"lost": [], "lost_count": 0},
+                    "wrap": text_wrap_regress(
+                        best.get("structure") or {}, cand.get("structure") or {}
+                    ),
+                }
+                plan["ph_after"] = int(
+                    placeholder_stats(
+                        cand["gate"], ref_path, Path(str(cand["browser_png"]))
+                    ).get("confirmed")
+                    or 0
+                )
+                plan["decision"] = decide(
+                    best,
+                    cand,
+                    roi_gains=plan["roi"],
+                    text_info=plan["text"],
+                    placeholder_info={"before": ph_before, "after": plan["ph_after"]},
+                    anchor_info={
+                        "before": anchor_before,
+                        "after": (cand.get("gate") or {}).get("anchors") or {},
+                    },
+                    media_info={
+                        "before": md_before,
+                        "after": int(
+                            ((cand.get("gate") or {}).get("media_issues") or {}).get("count")
+                            or 0
+                        ),
+                    },
+                    structure_info=plan["structure"],
+                )
+            chosen = _choose_plan(plans)
             entry_alt = {
-                "alt_model": (alt_payload[2] or {}).get("model"),
+                "picked": chosen["tag"],
+                "main_model": (call_info or {}).get("model"),
+                "alt_model": (alt_payload[2] or {}).get("model") if alt_payload else None,
                 "alt_route": (alt_route or {}).get("role"),
             }
         else:
+            chosen = plans[0]
             entry_alt = None
-            ops, parse_error = parse_patches(raw)
-            applied_html = apply_patches(best["html_text"], ops)
+        raw = chosen["raw"]
+        usage = chosen["usage"]
+        call_info = chosen["call"]
+        ops = chosen["ops"]
+        parse_error = chosen["parse_error"]
+        applied_html = chosen["applied"]
+        prebuilt = chosen.get("candidate")
         # 空输出自动重试一次：模型偶发"0 条 patch + 空 content"，那是接口抽风，
         # 不是"这页没救了"——直接算进 patience 会提前早停，把后面几轮机会赔掉。
         empty_retries = 0
@@ -2373,6 +2520,24 @@ def run_loop(
                 "confirmed_before": ph_before,
             },
         }
+        if entry_alt:
+            entry["concurrency"] = {
+                **entry_alt,
+                "plans": [
+                    {
+                        "tag": plan["tag"],
+                        "model": (plan.get("call") or {}).get("model"),
+                        "applied": len((plan.get("applied") or {}).get("applied") or []),
+                        "w30": (
+                            ((plan.get("candidate") or {}).get("metrics") or {}).get("within30")
+                            if plan.get("candidate")
+                            else None
+                        ),
+                        "accept": bool((plan.get("decision") or {}).get("accept")),
+                    }
+                    for plan in plans
+                ],
+            }
         if empty_retries:
             entry["empty_retries"] = int(empty_retries)
 
@@ -2404,17 +2569,20 @@ def run_loop(
                 break
             continue
 
-        candidate = score_html(
-            applied_html["html"],
-            out_dir=out_dir,
-            label="loop_r%d" % index,
-            width=width,
-            height=height,
-            pack=pack,
-            background=background,
-            nav_expected=nav_expected,
-            cfg=cfg,
-        )
+        if prebuilt:
+            candidate = prebuilt
+        else:
+            candidate = score_html(
+                applied_html["html"],
+                out_dir=out_dir,
+                label="loop_r%d" % index,
+                width=width,
+                height=height,
+                pack=pack,
+                background=background,
+                nav_expected=nav_expected,
+                cfg=cfg,
+            )
         candidate["round"] = index
         candidate["html_text"] = applied_html["html"]
         candidate["inline_svg"] = inline_svg_count(applied_html["html"])
@@ -2425,27 +2593,34 @@ def run_loop(
         candidate["patch"] = entry["patch"]
         candidate["rois"] = entry["rois"]
 
-        roi_gains = measure_roi_gains(
-            ref_path, Path(str(candidate["browser_png"])), focus.get("rois") or []
-        )
-        text_info = text_delta(
-            best["html_text"],
-            applied_html["html"],
-            pack,
-            best_structure=best.get("structure") or {},
-            cand_structure=candidate.get("structure") or {},
-        )
-        structure_info = {
-            "fragments": text_info.get("fragments") or {"lost": [], "lost_count": 0},
-            "wrap": text_wrap_regress(
-                best.get("structure") or {}, candidate.get("structure") or {}
-            ),
-        }
-        ph_stats = placeholder_stats(
-            candidate["gate"], ref_path, Path(str(candidate["browser_png"]))
-        )
-        ph_after = int(ph_stats.get("confirmed") or 0)
-        decision = decide(
+        if prebuilt:
+            roi_gains = chosen.get("roi") or []
+            text_info = chosen.get("text") or {}
+            structure_info = chosen.get("structure") or {}
+            ph_after = int(chosen.get("ph_after") or 0)
+            decision = chosen["decision"]
+        else:
+            roi_gains = measure_roi_gains(
+                ref_path, Path(str(candidate["browser_png"])), focus.get("rois") or []
+            )
+            text_info = text_delta(
+                best["html_text"],
+                applied_html["html"],
+                pack,
+                best_structure=best.get("structure") or {},
+                cand_structure=candidate.get("structure") or {},
+            )
+            structure_info = {
+                "fragments": text_info.get("fragments") or {"lost": [], "lost_count": 0},
+                "wrap": text_wrap_regress(
+                    best.get("structure") or {}, candidate.get("structure") or {}
+                ),
+            }
+            ph_stats = placeholder_stats(
+                candidate["gate"], ref_path, Path(str(candidate["browser_png"]))
+            )
+            ph_after = int(ph_stats.get("confirmed") or 0)
+            decision = decide(
             best,
             candidate,
             roi_gains=roi_gains,
