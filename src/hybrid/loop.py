@@ -110,6 +110,11 @@ TEXT_CLIP_TOLERANCE_PX = 8
 #: 连续多少轮没有有效采纳就停。
 EARLY_STOP_PATIENCE = 2
 
+
+def should_escalate(patience: int, has_route: bool, done: bool) -> bool:
+    """连续回滚触顶时，是否把本轮让给 opus-medium 破局（只给一次）。"""
+    return patience >= EARLY_STOP_PATIENCE and bool(has_route) and not done
+
 LOOP_EFFORT_DEFAULT = "low"
 LOOP_MAX_TOKENS_DEFAULT = 16384
 
@@ -2346,6 +2351,10 @@ def run_loop(
     trace: list[dict] = []
     accepted_rounds = 0
     patience = 0
+    # 破局升档只给一次机会：连续回滚触顶时不能让早停和 escalation 抢同一轮，
+    # 否则 `opus-medium` 永远轮不到（v1.9 实机 t3 两轮回滚直接 no-progress 就是这个）。
+    escalated_once = False
+    escalate_next = False
     stop_reason = "rounds-exhausted"
     history: list[dict] = []
     # 上一轮把分拉低的门禁类别：下一轮让位（只让一轮，之后自动恢复）
@@ -2387,10 +2396,12 @@ def run_loop(
             alt_route = loop_routes[1]
             # flagship 破局升档：连续两轮没进展、或本轮还在报顽固漂移，就把第二路换成 opus-medium
             if escalation_route and (
-                patience >= 2
+                escalate_next
+                or patience >= 2
                 or any("drift" in str(r.get("reason") or "") for r in (focus.get("rois") or []))
             ):
                 alt_route = escalation_route
+            escalate_next = False
         try:
             if alt_route is not None:
                 main_payload, alt_payload, route_errors = _dual_patch(
@@ -2620,6 +2631,15 @@ def run_loop(
                 continue
             patience += 1
             if patience >= EARLY_STOP_PATIENCE:
+                if should_escalate(patience, bool(escalation_route), escalated_once):
+                    escalated_once = True
+                    escalate_next = True
+                    patience = 0
+                    history.append(
+                        {"round": index, "decision": "升档",
+                         "detail": "连续回滚，下一轮换 opus-medium 破局"}
+                    )
+                    continue
                 stop_reason = "no-progress"
                 break
             continue
@@ -2819,6 +2839,14 @@ def run_loop(
             )
         else:
             patience += 1
+            if should_escalate(patience, bool(escalation_route), escalated_once):
+                escalated_once = True
+                escalate_next = True
+                patience = 0
+                history.append(
+                    {"round": index, "decision": "升档",
+                     "detail": "连续回滚，下一轮换 opus-medium 破局"}
+                )
             # 这一轮看过的门禁类别下一轮让位（像素热点不参与，否则会无 ROI 可用）
             cooldown = {
                 roi_category(roi.get("reason"))

@@ -309,3 +309,12 @@ def test_cost_prices_actual_model_after_downgrade() -> None:
     cost = core._cost_ledger(composition, {"tier": "flagship", "price_usd": 0.7})
     assert cost["rows"][0]["priced_as"] == "deepseek-v4.1-flash"
     assert cost["raw_usd"] < 0.01, "不能按 opus 价格计费"
+
+
+def test_escalation_gets_a_round_before_early_stop() -> None:
+    from src.hybrid import loop
+
+    # 连续两轮回滚 → 先给一次 opus-medium 破局，而不是直接 no-progress
+    assert loop.should_escalate(2, True, False) is True
+    assert loop.should_escalate(2, False, False) is False
+    assert loop.should_escalate(2, True, True) is False, "升档只给一次"

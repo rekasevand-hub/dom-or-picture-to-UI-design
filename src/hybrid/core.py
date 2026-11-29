@@ -4512,7 +4512,12 @@ def _icon_reuse(entry: dict, assets: list[dict]) -> tuple[int, int]:
     names = [
         str(item.get("path") or "")
         for item in assets
-        if str(item.get("kind") or "") in ("icon", "illustration") and item.get("path")
+        if str(item.get("kind") or "") in ("icon", "illustration")
+        and item.get("path")
+        # 细长条（分隔线、色带、16px 高的装饰条）不算图标：t2 里那条 428×16
+        # 会把"没用它"的稿子白扣 6 分，反而选到低分稿。
+        and int(item.get("width") or 0) >= 40
+        and int(item.get("height") or 0) >= 40
     ]
     if not names:
         return (0, 0)
