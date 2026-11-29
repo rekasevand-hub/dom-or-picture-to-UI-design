@@ -5,7 +5,7 @@
     "auth_token": "",
     "client_id": "",
     "client_token": "",
-    "timeout": 30,
+    "timeout": 120,
     "tls": {
       "ca_file": "",
       "certfile": "",
@@ -49,7 +49,7 @@
     "plugin_token": "",
     "plugin_token_recheck_seconds": 0.5,
     "port": 8765,
-    "timeout": 30,
+    "timeout": 90,
     "tls": {
       "ca_file": "",
       "certfile": "",

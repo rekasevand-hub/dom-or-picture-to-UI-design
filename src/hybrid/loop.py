@@ -331,7 +331,7 @@ def filter_placeholder_icons(items, ref_img, cur_img) -> list[dict]:
         diff = local_ref_diff(ref, cur, clean_box)
         if diff < PLACEHOLDER_CLEAN_DIFF:
             continue
-        if str(item.get("kind") or "") == "empty-box":
+        if str(item.get("kind") or "") in ("empty-box", "letter-tile"):
             at = hollow_frame_near(ref, clean_box)
             if at is not None:
                 continue
@@ -1262,7 +1262,8 @@ _LOOP_RULES = """\
 - **严禁**用纯色/渐变圆角 `<div>`/`<i>`（如 `<i style="background:#28c848"></i>`）冒充图标：
   那在 Figma 里就是一块实心方块，像素分可能不降，但肉眼一眼假，本轮会按"弃用素材"扣分。
   空方框 `□`、纯色占位块、被重复贴了多次的小 `<img>` 都属于必须修的一类。
-- **假图标**（空方框 `□`、纯色方块、`▣ ○ ●` 这类占位字形）必须按原图换成真实切片或
+- **假图标**（空方框 `□`、纯色方块、彩色方块里塞一个汉字/字母、`▣ ○ ●` 这类占位字形）
+  必须按原图换成真实切片或
   形态与颜色贴合的 inline `<svg>`。但**真正的复选框一个都不许动**——邮件列表勾选列在原图里
   本来就是空框，把空框换成 svg 对勾会让"已读/未读"语义整个反掉。
 - 同一个 `assets/…` 图片路径全页只许用一次。
@@ -2238,9 +2239,23 @@ def _choose_plan(plans: list[dict]) -> dict:
 
 
 def _call_patch(messages, cfg, route, max_tokens, effort, stream):
-    """跑一次 patch 生成。`route` 给定时按 route 的模型/思考档发，否则沿用旧全局开关。"""
+    """跑一次 patch 生成。`route` 给定时按 route 的模型/思考档发，否则沿用旧全局开关。
+
+    route 失败（典型：中转没同步 `-low/-medium` 后缀，直接 404）时，**降档到裸 ID 重试
+    一次**——这一路本来就是"低思考"，裸 ID 只是少一点思考预算，不该让整轮直接 model-error。
+    """
     if route:
-        return core.call_vision(messages, cfg, max_tokens=max_tokens, stream=stream, route=route)
+        try:
+            return core.call_vision(messages, cfg, max_tokens=max_tokens, stream=stream, route=route)
+        except Exception:
+            model, params = core._protocol.downgrade_to_none(str(route.get("model") or ""))
+            return core.call_vision(
+                messages,
+                cfg,
+                max_tokens=max_tokens,
+                stream=stream,
+                route={**route, "model": model, "params": params, "effort": "none"},
+            )
     # 闭环必须真思考：R1 的 fast 档把全局 disable_thinking 置了 True，
     # 不临时恢复的话 `reasoning_effort` 会被 thinking=disabled 压掉。
     with thinking_enabled(str(effort or "").strip().lower() != "none"):

@@ -47,6 +47,9 @@ SCHEMA_VERSION = "hybrid-grounding-pack/2.5"
 PROMPT_IMAGE_MAX_EDGE = 2560
 # 素材候选：面积与"非平坦度"双门槛，用来挑 Logo / 头像 / 插画这类真实位图。
 ASSET_MIN_AREA = 900
+#: 一页最多切多少张小素材。原来 8 张：58同城 这种"22 个服务图标"的页面只够切到
+#: 前 8 个（按面积降序），剩下的模型只能画纯色块/字母占位（v1.9 实测两轮都栽在这）。
+ASSET_MAX_COUNT = 18
 ASSET_MAX_AREA_RATIO = 0.08
 ASSET_VARIANCE_MIN = 26.0
 # Round 1 的重试次数：同一 prompt 上模型偶尔会把深色页写成浅色，重试一次取较好的那份。
@@ -482,7 +485,7 @@ def _extract_asset_crops(
         if _contains_readable_text(box, texts or []):
             continue  # 纯色红底 `充值` / `议价` 这类含字按钮：贴进侧栏当图标就废了
         kept.append(box)
-        if len(kept) >= 8:
+        if len(kept) >= ASSET_MAX_COUNT:
             break
     assets_dir = out_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -2245,6 +2248,13 @@ __COLUMNS_RULE__
 
 【文案与素材】
 13. 文案逐字取自 `content_outline`，不得改写、不得编造；同一段文案**只出现一次**。
+    **同一行内的"标签+数值"必须用嵌套 `<span>` 串成一句**
+    （`<span>上涨：<span class="u">328</span></span>`），不要给每个数值单独建 flex 子项，
+    也不要用 `<b>`/`<strong>` 当 flex 的直接子项——发射端会把这行转成固定高度 auto-layout，
+    30px 的字塞进 32px 行高时**数字会整段丢失**（浏览器看得见、Figma 里没有）。
+    同理，任何一行的高度不得小于行内最大字号的 1.6 倍。
+    整行必须 `white-space:nowrap` 且**总宽度 ≤ 容器宽度**：先收窄左右 margin，再把字号
+    降到放得下（最小 24px），**绝不允许折行或被裁掉**——`平盘：640` 掉到第二行就是错。
 14. `assets` 里的真实素材必须用 `<img src="assets/…">`（路径原样）：`kind:"logo"` 的
     放左上角、按 `width/height` 原尺寸，别拉伸；其余按 `placement` 摆位。
     **每个 `assets` 路径全页最多使用一次**（同一张图贴两处＝错）；
@@ -2569,6 +2579,15 @@ def strip_think(text: str) -> tuple[str, int]:
 #: t2 的 R1 烧 389.3s；两页合计白烧 13 分钟。deepseek 默认 `reasoning_effort=high`，
 #: 一旦"关思考"参数变体被网关忽略，就会退回这个黑洞。
 EMPTY_BURN_SECONDS = 45.0
+#: Claude 5.5 系在长上下文里会先流 3~6k 字 reasoning 再落笔，45s 会把它正常思考掐死
+#: （v1.9 实测：opus/sonnet 在 45s 时 reasoning 已 3.4k/5.2k 字、正文 0）。
+#: 100s 仍能拦住"烧满 32768 / 400s"的黑洞。
+EMPTY_BURN_SECONDS_CLAUDE = 100.0
+
+
+def _empty_burn_for(model: str) -> float:
+    """按模型族给空烧阈值：Claude 慢热，DeepSeek/未知 45s。"""
+    return EMPTY_BURN_SECONDS_CLAUDE if "claude" in str(model or "").lower() else EMPTY_BURN_SECONDS
 
 
 def _stream_call(
@@ -2670,9 +2689,11 @@ def call_vision(
     ).strip()
     no_think = bool(LLM_OPTIONS.get("disable_thinking"))
 
+    # route 自带渠道信息时必须用它建客户端：Claude 在 127.0.0.1:8045、DeepSeek 在
+    # acctoken，只换 model 名会把 Claude 的请求发到 DeepSeek 网关（404 model_not_found）。
     client = openai.OpenAI(
-        base_url=cfg.vision_base_url,
-        api_key=cfg.vision_api_key,
+        base_url=str((route or {}).get("base_url") or cfg.vision_base_url),
+        api_key=str((route or {}).get("api_key") or cfg.vision_api_key),
         timeout=cfg.vision_timeout,
     )
     core = {
@@ -2692,7 +2713,9 @@ def call_vision(
     errors: list[str] = []
     empty_burn_hits = 0
     downgraded_none = False
-    burn_seconds = float(LLM_OPTIONS.get("empty_burn_seconds") or EMPTY_BURN_SECONDS)
+    burn_seconds = float(
+        LLM_OPTIONS.get("empty_burn_seconds") or _empty_burn_for(core["model"])
+    )
     # 注：本环境 openai==1.3.5 不认 `stream_options` 这个 kwarg，但服务端流式响应
     # 自带 usage（实测 p/c/total 都在），所以不需要额外注入。
     for variant in base_variants:
@@ -2708,6 +2731,7 @@ def call_vision(
                     started = time.time()
                     aborted = False
                     burn_sink: dict = {}
+                    empty_burn = False
                     if payload.get("stream"):
                         raw_text, thinking, usage, finish, aborted = _stream_call(
                             client, payload, empty_burn_seconds=burn_seconds, sink=burn_sink
@@ -2729,6 +2753,8 @@ def call_vision(
                             retry_after_burn = True
                             down_model, down_params = _protocol.downgrade_to_none(core["model"])
                             core["model"] = down_model
+                            if not LLM_OPTIONS.get("empty_burn_seconds"):
+                                burn_seconds = _empty_burn_for(down_model)
                             pending.insert(0, dict(down_params))
                             break
                     text, inline_think = strip_think(raw_text)
@@ -3387,6 +3413,22 @@ STRUCTURE_JS = """(cfg) => {
         style: 'font-size:' + style.fontSize + ';color:' + style.color,
       });
       continue;
+    }
+    // 彩色方块里塞一个汉字/字母当图标（`<i class="ic">保</i>`）：这是"纯色块"的变体，
+    // 只是为了躲过"无字实心块"的判据。原图那里是多色插画时，ref_diff 会确认它是假的。
+    const solidish = pAlpha(style.backgroundColor) >= 0.05
+      || String(style.backgroundImage || '').indexOf('gradient') >= 0;
+    if (raw.length === 1 && solidish && rect.width >= 28 && rect.width <= 110) {
+      const tileRatio = rect.width / Math.max(1, rect.height);
+      if (tileRatio >= 0.6 && tileRatio <= 1.7) {
+        pPush({
+          kind: 'letter-tile',
+          text: raw,
+          box: box,
+          style: 'bg:' + style.backgroundColor + ';radius:' + style.borderTopLeftRadius,
+        });
+        continue;
+      }
     }
     if (raw) continue;                                   // 有可见文字的不是占位块
     if (el.querySelector('img,svg')) continue;            // 里面有真图/真 svg

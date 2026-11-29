@@ -133,6 +133,10 @@ def test_choose_plan_treats_hard_failed_as_last_resort() -> None:
 
 def test_empty_burn_threshold_is_45s() -> None:
     assert core.EMPTY_BURN_SECONDS == 45.0
+    # Claude 慢热：45s 时还在流 reasoning（实测 3.4k/5.2k 字），给它 100s
+    assert core._empty_burn_for("claude-opus-5-5") == 100.0
+    assert core._empty_burn_for("claude-sonnet-5-5-low") == 100.0
+    assert core._empty_burn_for("deepseek-v4.1-flash") == 45.0
 
 
 def test_placeholder_radar_covers_large_solid_blocks() -> None:
@@ -156,3 +160,52 @@ def test_reuse_dom_figma_export(tmp_path) -> None:
 
     png.write_bytes(b"tiny")
     assert core.reuse_dom_figma_export(run_dir) is None, "太小的文件不算有效导出"
+
+
+def test_call_vision_builds_client_from_route_channel(monkeypatch) -> None:
+    """route 的 base_url/api_key 必须真正生效：否则 Claude 会被发到 DeepSeek 网关 404。"""
+    import types
+
+    import openai
+
+    seen: dict = {}
+
+    class _Completions:
+        @staticmethod
+        def create(**payload):
+            element = types.SimpleNamespace(content="<html>ok</html>", reasoning_content="")
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=element, finish_reason="stop")],
+                usage=None,
+            )
+
+    def fake_openai(**kwargs):
+        seen.update(kwargs)
+        return types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=_Completions())
+        )
+
+    monkeypatch.setattr(openai, "OpenAI", fake_openai)
+    cfg = types.SimpleNamespace(
+        vision_api_key="k1",
+        vision_base_url="https://acctoken.example/v1",
+        vision_model="deepseek-v4.1-flash",
+        vision_timeout=5,
+        vision_temperature=0.1,
+        vision_max_tokens=2000,
+    )
+    route = {
+        "model": "claude-sonnet-5-5",
+        "params": {"extra_body": {}},
+        "base_url": "http://127.0.0.1:8045/v1",
+        "api_key": "k2",
+        "effort": "none",
+        "family": "claude",
+        "role": "flagship:loop:sonnet",
+    }
+    text, _usage, _info = core.call_vision(
+        [{"role": "user", "content": "hi"}], cfg, stream=False, route=route
+    )
+    assert seen["base_url"] == "http://127.0.0.1:8045/v1"
+    assert seen["api_key"] == "k2"
+    assert "<html>" in text
