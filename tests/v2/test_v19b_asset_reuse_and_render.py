@@ -209,3 +209,72 @@ def test_call_vision_builds_client_from_route_channel(monkeypatch) -> None:
     assert seen["base_url"] == "http://127.0.0.1:8045/v1"
     assert seen["api_key"] == "k2"
     assert "<html>" in text
+
+
+def test_dual_patch_survives_main_route_429(monkeypatch) -> None:
+    """Claude 路 429/502 时，另一路 deepseek 必须照常产出（不能整轮 model-error）。"""
+    from src.hybrid import loop
+
+    def fake_call(messages, cfg, route, max_tokens, effort, stream):
+        if route and route.get("role") == "main":
+            raise RuntimeError("429 rate limited")
+        return ("<html>alt-patch</html>", {}, {"model": "deepseek-v4.1-flash"})
+
+    monkeypatch.setattr(loop, "_call_patch", fake_call)
+    main, alt, errors = loop._dual_patch(
+        [], None, {"role": "main"}, {"role": "alt"}, 100, "low", True
+    )
+    assert main[0] == "<html>alt-patch</html>"
+    assert alt is None and errors
+
+
+def test_dual_patch_falls_back_to_deepseek_when_both_fail(monkeypatch) -> None:
+    """两路全挂：用 deepseek(none) 补位一次；仍失败才向上抛。"""
+    from src.hybrid import loop
+
+    seen: list[str] = []
+
+    def fake_call(messages, cfg, route, max_tokens, effort, stream):
+        role = (route or {}).get("role") or "none"
+        seen.append(str(role))
+        if role != "fallback":
+            raise RuntimeError("502 quota exhausted")
+        return ("<html>fallback</html>", {}, {"model": "deepseek-v4.1-flash"})
+
+    monkeypatch.setattr(loop, "_call_patch", fake_call)
+    monkeypatch.setattr(
+        loop.core,
+        "_fallback_route",
+        lambda env=None: {"role": "fallback", "model": "deepseek-v4.1-flash", "params": {}},
+    )
+    main, alt, errors = loop._dual_patch(
+        [], None, {"role": "main"}, {"role": "alt"}, 100, "low", True
+    )
+    assert main[0] == "<html>fallback</html>"
+    assert alt is None and "fallback" in " ".join(seen)
+
+
+def test_cost_prices_suffixed_models_and_skips_synthetic_final() -> None:
+    from src.hybrid import tiers
+
+    rows = [
+        {"model": "claude-opus-5-5-medium", "prompt_tokens": 1000, "completion_tokens": 1000},
+        {"model": "claude-sonnet-5-5-low", "prompt_tokens": 1000, "completion_tokens": 1000},
+    ]
+    ledger = tiers.estimate_cost(rows)
+    assert len(ledger["rows"]) == 2, "带思考后缀的模型不能被跳过"
+    assert [r["priced_as"] for r in ledger["rows"]] == ["claude-opus-5-5", "claude-sonnet-5-5"]
+
+    composition = {
+        "rounds": [
+            {"tokens": {"prompt_tokens": 100, "completion_tokens": 100}, "call": {"model": "deepseek-v4.1-flash"}},
+            {
+                "synthetic": True,
+                "tokens": {"prompt_tokens": 100, "completion_tokens": 100},
+                "call": {"model": "deepseek-v4.1-flash"},
+            },
+        ],
+        "loop_trace": {"rounds": []},
+    }
+    cost = core._cost_ledger(composition, {"tier": "flagship", "price_usd": 0.7})
+    assert cost["calls"] == 1, "final 复制条目不能重复计费"

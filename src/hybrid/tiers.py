@@ -165,6 +165,19 @@ def build_routes(tier: str, stage: str, env: dict[str, str]) -> list[dict[str, A
     return routes
 
 
+#: 思考档后缀：计价时按裸模型名匹配（`claude-opus-5-5-medium` 与裸 ID 同价）
+_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-max", "-none")
+
+
+def price_key(model: str) -> str:
+    name = str(model or "").strip().lower()
+    for suffix in _EFFORT_SUFFIXES:
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name
+
+
 def estimate_cost(usage_rows: list[dict]) -> dict[str, Any]:
     """按 `usage_rows`（每条形如 `{model, prompt_tokens, completion_tokens, reasoning_chars}`）算成本。
 
@@ -176,7 +189,8 @@ def estimate_cost(usage_rows: list[dict]) -> dict[str, Any]:
     estimated = False
     for row in usage_rows or []:
         model = str(row.get("model") or "")
-        price = CHANNEL_PRICES.get(model)
+        key = price_key(model)
+        price = CHANNEL_PRICES.get(key)
         if not price:
             continue
         prompt = int(row.get("prompt_tokens") or 0)
@@ -195,6 +209,7 @@ def estimate_cost(usage_rows: list[dict]) -> dict[str, Any]:
         detail.append(
             {
                 "model": model,
+                "priced_as": key,
                 "prompt_tokens": prompt,
                 "completion_tokens": output,
                 "reasoning_tokens": reasoning_tokens,

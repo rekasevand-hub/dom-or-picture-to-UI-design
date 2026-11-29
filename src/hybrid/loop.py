@@ -2264,6 +2264,45 @@ def _call_patch(messages, cfg, route, max_tokens, effort, stream):
         )
 
 
+def _dual_patch(messages, cfg, main_route, alt_route, max_tokens, effort, stream):
+    """双路并发生成 patch，**单路失败完全隔离**。
+
+    实机踩过：flagship 的 sonnet 路 429/502 时，`fut_main.result()` 直接把整轮
+    抛出 `model-error`，另一路 deepseek 明明已经成功也没人用。这里改成：
+    - 任一路失败只记 errors，不打断另一路；
+    - 主路挂了就用第二路的结果顶上；
+    - 两路全挂才用 `deepseek(none)` 补位一次（仍失败才向上抛）。
+    """
+    main_payload = alt_payload = None
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_main = pool.submit(
+            _call_patch, messages, cfg, main_route, max_tokens, effort, stream
+        )
+        fut_alt = (
+            pool.submit(_call_patch, messages, cfg, alt_route, max_tokens, effort, stream)
+            if alt_route
+            else None
+        )
+        try:
+            main_payload = fut_main.result()
+        except Exception as exc:  # noqa: BLE001 - 单路失败隔离
+            errors.append("main: %s: %s" % (type(exc).__name__, str(exc)[:160]))
+        if fut_alt is not None:
+            try:
+                alt_payload = fut_alt.result()
+            except Exception as exc:  # noqa: BLE001
+                errors.append("alt: %s: %s" % (type(exc).__name__, str(exc)[:160]))
+
+    if main_payload is None and alt_payload is None:
+        route = core._fallback_route()
+        main_payload = _call_patch(messages, cfg, route, max_tokens, effort, stream)
+        errors.append("fallback: deepseek(none)")
+    if main_payload is None:
+        main_payload, alt_payload = alt_payload, None
+    return main_payload, alt_payload, errors
+
+
 # ── 编排 ───────────────────────────────────────────────────────────────────
 
 
@@ -2345,20 +2384,12 @@ def run_loop(
                 alt_route = escalation_route
         try:
             if alt_route is not None:
-                # 双路并发：两个线程各发一次，互不等待（主路仍沿用全局 thinking 开关，
-                # 第二路走 route 显式参数，不会被全局态污染）
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_main = pool.submit(
-                        _call_patch, messages, cfg, main_route, max_tokens, effort, stream
-                    )
-                    fut_alt = pool.submit(
-                        _call_patch, messages, cfg, alt_route, max_tokens, effort, stream
-                    )
-                    raw, usage, call_info = fut_main.result()
-                    try:
-                        alt_payload = fut_alt.result()
-                    except Exception:  # noqa: BLE001 - 第二路失败就只走主路
-                        alt_payload = None
+                main_payload, alt_payload, route_errors = _dual_patch(
+                    messages, cfg, main_route, alt_route, max_tokens, effort, stream
+                )
+                raw, usage, call_info = main_payload
+                if route_errors:
+                    print("[loop] 单路降级：%s" % " | ".join(route_errors))
             else:
                 raw, usage, call_info = _call_patch(
                     messages, cfg, main_route, max_tokens, effort, stream

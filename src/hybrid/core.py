@@ -49,7 +49,9 @@ PROMPT_IMAGE_MAX_EDGE = 2560
 ASSET_MIN_AREA = 900
 #: 一页最多切多少张小素材。原来 8 张：58同城 这种"22 个服务图标"的页面只够切到
 #: 前 8 个（按面积降序），剩下的模型只能画纯色块/字母占位（v1.9 实测两轮都栽在这）。
-ASSET_MAX_COUNT = 18
+#: 18 张仍差 6 个，提到 26 后实测覆盖 9/10 个服务图标（唯一漏的"家具维修"与
+#: 热门徽章粘连，属连通域合并，不是上限问题）。
+ASSET_MAX_COUNT = 26
 ASSET_MAX_AREA_RATIO = 0.08
 ASSET_VARIANCE_MIN = 26.0
 # Round 1 的重试次数：同一 prompt 上模型偶尔会把深色页写成浅色，重试一次取较好的那份。
@@ -5117,7 +5119,7 @@ def _loop_phase(
     winner_round = max(
         [int(entry.get("round") or 0) for entry in composition.get("rounds") or []] or [1]
     ) + 1
-    final = {**final, "round": winner_round, "accepted": True}
+    final = {**final, "round": winner_round, "accepted": True, "synthetic": True}
     composition["rounds"].append(final)
     composition["final_html"] = result["final_html"]
     composition["winner_round"] = winner_round
@@ -5213,6 +5215,11 @@ def _cost_ledger(composition: dict, tier_info: dict | None) -> dict:
     def _collect(entries: list[dict]) -> None:
         nonlocal empty_burn
         for entry in entries or []:
+            if entry.get("synthetic"):
+                # 闭环收尾会把胜出稿复制成一条 `final` 条目（html=final.html），
+                # 它的 tokens/call 与胜出轮完全相同——不跳过就会把同一通调用算两遍
+                # （v1.9 实测 t3 的 $0.2884 里有一半是这条复制）。
+                continue
             tokens = entry.get("tokens") or {}
             call = entry.get("call") or {}
             model = str(
