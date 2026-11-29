@@ -6,8 +6,9 @@
 中转丢弃）：
 
 - **Claude 5.5 系**（`claude-opus-5-5` / `claude-sonnet-5-5`）：不传 `reasoning_effort`，
-  `none` 用裸 ID，其余档在 ID 后追加 `-low` / `-medium` / `-high` 后缀。
-  实测 `claude-sonnet-5-5-low`、`claude-opus-5-5-medium` 均 200 正常流式返回。
+  档位全部靠模型名后缀。**裸 ID 等价于 `-high`，且该族不支持关闭思考**：
+  `none` 与 `low` 统一落到 `-low`（真正的最低档），`medium` → `-medium`，
+  `high`/`max` → `-high`。商业预设与降级链**禁止发出裸 ID**。
 - **DeepSeek 系**（`deepseek-v4.1-flash`）：模型名固定，必须显式 `reasoning_effort`；
   `none` 传 `reasoning_effort="none"`（并附 `thinking.type=disabled` 兼容回退）。
   该族**没有 medium 档**（`none/low/high/max`），上层传 medium 一律映射为 low。
@@ -20,8 +21,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-#: Claude 5.5 系可用的后缀档（none 不给后缀）
+#: Claude 5.5 系的后缀档；**没有裸 ID 档**（裸 ID 实际等于 high）
 CLAUDE_EFFORT_SUFFIXES = ("low", "medium", "high")
+#: Claude 降到最低思考档时用的后缀
+CLAUDE_MIN_SUFFIX = "low"
+#: Claude 最低档仍空烧时的跨模型兜底（同网关发裸 ID 会反向升回 high）
+CROSS_FALLBACK_MODEL = "deepseek-v4.1-flash"
 #: DeepSeek 支持的真实档位（没有 medium）
 DEEPSEEK_EFFORTS = ("none", "low", "high", "max")
 #: 三档商业预设里禁止出现的档位（high 单档就能把 20000 预算烧光）
@@ -57,10 +62,15 @@ def resolve_model_thinking(model: str, effort: str = "") -> tuple[str, dict[str,
 
     if family == "claude":
         core_id = base_model_id(raw)
-        if level in CLAUDE_EFFORT_SUFFIXES:
-            return f"{core_id}-{level}", {}
-        # none / "" / max（Claude 无 max 档）→ 裸 ID
-        return core_id, {}
+        # 裸 ID 在该渠道等价 `-high`，所以 none / 未指定也一律给 `-low`；
+        # 想显式要 high 只能传 "high"/"max"（仅 CLI 兼容，商业预设禁用）。
+        if level == "medium":
+            suffix = "medium"
+        elif level in ("high", "max"):
+            suffix = "high"
+        else:
+            suffix = CLAUDE_MIN_SUFFIX
+        return f"{core_id}-{suffix}", {}
 
     if family == "deepseek":
         if level == "medium":
@@ -83,9 +93,32 @@ def resolve_model_thinking(model: str, effort: str = "") -> tuple[str, dict[str,
     return raw, ({"extra_body": {"reasoning_effort": level}} if level and level != "none" else {})
 
 
+def _deepseek_none_params() -> dict[str, Any]:
+    return {
+        "extra_body": {
+            "thinking": {"type": "disabled"},
+            "reasoning_effort": "none",
+        }
+    }
+
+
 def downgrade_to_none(model: str) -> tuple[str, dict[str, Any]]:
-    """熔断降档：Claude 剥后缀回裸 ID，DeepSeek 切 `extra_body.reasoning_effort=none`。"""
-    return resolve_model_thinking(model, "none")
+    """空烧熔断的降档链。
+
+    - Claude `-medium` / `-high`（含裸 ID）→ 同模型 `-low`；
+    - Claude `-low` **绝不剥后缀回裸 ID**（那等于升回 high）→ 跨模型
+      `deepseek-v4.1-flash` + `reasoning_effort=none`；
+    - DeepSeek → 同模型 + `none`。
+    """
+    raw = str(model or "").strip()
+    if channel_of(raw) == "claude":
+        core_id = base_model_id(raw)
+        match = _CLAUDE_SUFFIX_RE.search(raw.lower())
+        current = match.group(1) if match else "high"
+        if current != CLAUDE_MIN_SUFFIX:
+            return f"{core_id}-{CLAUDE_MIN_SUFFIX}", {}
+        return CROSS_FALLBACK_MODEL, _deepseek_none_params()
+    return resolve_model_thinking(raw, "none")
 
 
 def is_forbidden_in_commerce(effort: str) -> bool:

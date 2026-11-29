@@ -2585,11 +2585,22 @@ EMPTY_BURN_SECONDS = 45.0
 #: （v1.9 实测：opus/sonnet 在 45s 时 reasoning 已 3.4k/5.2k 字、正文 0）。
 #: 100s 仍能拦住"烧满 32768 / 400s"的黑洞。
 EMPTY_BURN_SECONDS_CLAUDE = 100.0
+#: Claude `-low` 的最低思考档也会先流一点 reasoning，但比 medium 短得多；
+#: 60s 还没落笔基本可判空烧（45s 实测会误杀，100s 又浪费 40s）。
+EMPTY_BURN_SECONDS_CLAUDE_LOW = 60.0
 
 
 def _empty_burn_for(model: str) -> float:
-    """按模型族给空烧阈值：Claude 慢热，DeepSeek/未知 45s。"""
-    return EMPTY_BURN_SECONDS_CLAUDE if "claude" in str(model or "").lower() else EMPTY_BURN_SECONDS
+    """按模型族/档位给空烧阈值：Claude-low 60s、Claude-medium/high 100s、其余 45s。
+
+    裸 ID 在该渠道等价 `-high`，所以没后缀时按 100s 处理。
+    """
+    name = str(model or "").lower()
+    if "claude" not in name:
+        return EMPTY_BURN_SECONDS
+    if name.endswith("-low"):
+        return EMPTY_BURN_SECONDS_CLAUDE_LOW
+    return EMPTY_BURN_SECONDS_CLAUDE
 
 
 def _stream_call(
@@ -2714,7 +2725,9 @@ def call_vision(
 
     errors: list[str] = []
     empty_burn_hits = 0
-    downgraded_none = False
+    # 降档链最多两级：Claude-medium → Claude-low → deepseek(none)。
+    # 只给一级的话，medium 熔断降到 low 后再烧就无路可走。
+    downgrades_left = 2
     burn_seconds = float(
         LLM_OPTIONS.get("empty_burn_seconds") or _empty_burn_for(core["model"])
     )
@@ -2748,12 +2761,32 @@ def call_vision(
                         finish = str(response.choices[0].finish_reason or "")
                     elapsed = time.time() - started
                     if empty_burn:
-                        # 只思考不落笔：降档到 none 重发一次（只降一次，避免死循环）
+                        # 只思考不落笔：按降档链重发（medium→low→deepseek，最多两级）
                         empty_burn_hits += 1
-                        if not downgraded_none and burn_seconds > 0:
-                            downgraded_none = True
+                        up_model = core["model"]
+                        down_model, down_params = _protocol.downgrade_to_none(up_model)
+                        # 同模型也可能降档（deepseek low→none 只是换 params），
+                        # 所以不能只比 model 名。
+                        if (
+                            downgrades_left > 0
+                            and burn_seconds > 0
+                            and (down_model != up_model or down_params != current)
+                        ):
+                            downgrades_left -= 1
                             retry_after_burn = True
-                            down_model, down_params = _protocol.downgrade_to_none(core["model"])
+                            # 跨模型降档（Claude-low → deepseek）必须同时换客户端：
+                            # 只改 model 名会把 deepseek 的请求发到 Claude 中转（404）。
+                            if _protocol.channel_of(up_model) != _protocol.channel_of(down_model):
+                                from . import tiers as _tiers
+
+                                conf = _tiers.channel_config(
+                                    _protocol.channel_of(down_model), dict(os.environ)
+                                )
+                                client = openai.OpenAI(
+                                    base_url=conf["base_url"],
+                                    api_key=conf["api_key"],
+                                    timeout=cfg.vision_timeout,
+                                )
                             core["model"] = down_model
                             if not LLM_OPTIONS.get("empty_burn_seconds"):
                                 burn_seconds = _empty_burn_for(down_model)
@@ -5222,9 +5255,11 @@ def _cost_ledger(composition: dict, tier_info: dict | None) -> dict:
                 continue
             tokens = entry.get("tokens") or {}
             call = entry.get("call") or {}
+            # 以**实际发出的模型名**为准：降档/跨模型兜底后 route 里仍是原模型，
+            # 按 route 计价会把 deepseek 的调用按 opus 收费。
             model = str(
-                (call.get("route") or {}).get("model")
-                or call.get("model")
+                call.get("model")
+                or (call.get("route") or {}).get("model")
                 or (tier_info or {}).get("tier")
                 or ""
             )

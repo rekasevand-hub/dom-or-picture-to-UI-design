@@ -2249,6 +2249,15 @@ def _call_patch(messages, cfg, route, max_tokens, effort, stream):
             return core.call_vision(messages, cfg, max_tokens=max_tokens, stream=stream, route=route)
         except Exception:
             model, params = core._protocol.downgrade_to_none(str(route.get("model") or ""))
+            if core._protocol.channel_of(model) != core._protocol.channel_of(
+                str(route.get("model") or "")
+            ):
+                # Claude-low 再挂 → 跨模型 deepseek(none)：连渠道一起换，
+                # 不能沿用 Claude 的 base_url/api_key。
+                return core.call_vision(
+                    messages, cfg, max_tokens=max_tokens, stream=stream,
+                    route=core._fallback_route(),
+                )
             return core.call_vision(
                 messages,
                 cfg,

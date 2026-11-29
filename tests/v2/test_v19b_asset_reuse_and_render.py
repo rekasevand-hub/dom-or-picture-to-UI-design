@@ -133,9 +133,10 @@ def test_choose_plan_treats_hard_failed_as_last_resort() -> None:
 
 def test_empty_burn_threshold_is_45s() -> None:
     assert core.EMPTY_BURN_SECONDS == 45.0
-    # Claude 慢热：45s 时还在流 reasoning（实测 3.4k/5.2k 字），给它 100s
+    # 分档看门狗：Claude-low 60s、medium/high（含裸 ID）100s、DeepSeek 45s
+    assert core._empty_burn_for("claude-sonnet-5-5-low") == 60.0
+    assert core._empty_burn_for("claude-opus-5-5-medium") == 100.0
     assert core._empty_burn_for("claude-opus-5-5") == 100.0
-    assert core._empty_burn_for("claude-sonnet-5-5-low") == 100.0
     assert core._empty_burn_for("deepseek-v4.1-flash") == 45.0
 
 
@@ -289,3 +290,22 @@ def test_resume_dedupe_drops_final_copy_and_duplicate_calls() -> None:
     ]
     kept = core._dedupe_rounds(rounds)
     assert [Path(e["html"]).name for e in kept] == ["r11.html"]
+
+
+def test_cost_prices_actual_model_after_downgrade() -> None:
+    """跨模型降档后 route 仍是 Claude，但实际跑的是 deepseek：必须按 deepseek 计价。"""
+    composition = {
+        "rounds": [
+            {
+                "tokens": {"prompt_tokens": 10000, "completion_tokens": 2000},
+                "call": {
+                    "model": "deepseek-v4.1-flash",
+                    "route": {"model": "claude-opus-5-5-low"},
+                },
+            }
+        ],
+        "loop_trace": {"rounds": []},
+    }
+    cost = core._cost_ledger(composition, {"tier": "flagship", "price_usd": 0.7})
+    assert cost["rows"][0]["priced_as"] == "deepseek-v4.1-flash"
+    assert cost["raw_usd"] < 0.01, "不能按 opus 价格计费"

@@ -79,20 +79,21 @@ TIERS: dict[str, dict[str, Any]] = {
         "label": "flagship",
         "figma_route": "hybrid",
         "axure_route": "hybrid",
+        # Claude 5.5 裸 ID 等价 -high，R1 必须显式 -low（真正的最低思考档）
         "r1_routes": [
-            {"channel": "opus", "effort": "none"},
-            {"channel": "sonnet", "effort": "none"},
+            {"channel": "opus", "effort": "low"},
+            {"channel": "sonnet", "effort": "low"},
             {"channel": "deepseek", "effort": "none"},
         ],
         "loop_routes": [
             {"channel": "sonnet", "effort": "low"},
-            {"channel": "deepseek", "effort": "none"},
+            {"channel": "deepseek", "effort": "low"},
         ],
         "escalation": {"channel": "opus", "effort": "medium"},
         "loop_rounds": 5,
         "loop_effort": "low",
         "max_tokens": 20000,
-        "note": "三模型异构：opus+sonnet+deepseek 并发 R1；Loop sonnet-low + flash-none，顽固漂移升档 opus-medium",
+        "note": "三模型异构：opus-low + sonnet-low + flash-none 并发 R1；Loop sonnet-low + flash-low，顽固漂移升档 opus-medium",
     },
 }
 

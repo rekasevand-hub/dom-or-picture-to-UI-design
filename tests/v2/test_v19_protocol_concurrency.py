@@ -21,9 +21,37 @@ def test_claude_effort_uses_model_suffix_not_param() -> None:
     assert params == {}, "Claude 靠模型名后缀切档，不能再传 reasoning_effort"
 
 
-def test_claude_none_strips_suffix() -> None:
+def test_claude_none_and_low_both_land_on_low_suffix() -> None:
+    """裸 ID 等价 -high：none/low 都必须发 -low，绝不发裸 ID。"""
+    for effort in ("none", "low", ""):
+        model, params = protocol.resolve_model_thinking("claude-opus-5-5", effort)
+        assert model == "claude-opus-5-5-low", (effort, model)
+        assert params == {}
     model, _ = protocol.resolve_model_thinking("claude-opus-5-5-medium", "none")
-    assert model == "claude-opus-5-5"
+    assert model == "claude-opus-5-5-low"
+
+
+def test_claude_medium_and_high_suffixes() -> None:
+    assert protocol.resolve_model_thinking("claude-sonnet-5-5", "medium")[0] == "claude-sonnet-5-5-medium"
+    assert protocol.resolve_model_thinking("claude-sonnet-5-5", "high")[0] == "claude-sonnet-5-5-high"
+    assert protocol.resolve_model_thinking("claude-sonnet-5-5", "max")[0] == "claude-sonnet-5-5-high"
+
+
+def test_claude_downgrade_medium_to_low() -> None:
+    model, params = protocol.downgrade_to_none("claude-opus-5-5-medium")
+    assert model == "claude-opus-5-5-low" and params == {}
+
+
+def test_claude_downgrade_low_crosses_to_deepseek_never_bare() -> None:
+    """-low 再熔断严禁剥后缀回裸 ID（等于升回 high），必须跨模型 deepseek(none)。"""
+    model, params = protocol.downgrade_to_none("claude-sonnet-5-5-low")
+    assert model == protocol.CROSS_FALLBACK_MODEL == "deepseek-v4.1-flash"
+    assert params["extra_body"]["reasoning_effort"] == "none"
+
+
+def test_claude_bare_downgrade_goes_to_low_not_bare() -> None:
+    model, _ = protocol.downgrade_to_none("claude-opus-5-5")
+    assert model == "claude-opus-5-5-low"
 
 
 def test_claude_idempotent_when_suffix_already_present() -> None:
@@ -171,14 +199,16 @@ def test_tiers_expand_to_expected_routes() -> None:
     assert [r["params"].get("temperature") for r in med_loop] == [0.2, 0.75]
 
     flag = tiers.build_routes("flagship", "r1", env)
+    # Claude 5.5 裸 ID 等价 -high：R1 必须显式 -low
     assert [r["model"] for r in flag] == [
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-opus-5-5-low",
+        "claude-sonnet-5-5-low",
         "deepseek-v4.1-flash",
     ]
+    assert [r["effort"] for r in flag] == ["low", "low", "none"]
     flag_loop = tiers.build_routes("flagship", "loop", env)
     assert [r["model"] for r in flag_loop] == ["claude-sonnet-5-5-low", "deepseek-v4.1-flash"]
-    assert [r["effort"] for r in flag_loop] == ["low", "none"], "flash 在长上下文里只跑 none"
+    assert [r["effort"] for r in flag_loop] == ["low", "low"]
     esc = tiers.build_routes("flagship", "escalation", env)
     assert esc and esc[0]["model"] == "claude-opus-5-5-medium"
 
@@ -204,8 +234,10 @@ def test_tier_price_and_cost_estimate() -> None:
             },
         ]
     )
-    # 未在价格表里的模型名不参与计价（这里 sonnet-5-5-low 会被跳过）
-    assert ledger["rows"] and ledger["raw_usd"] > 0
+    # 思考后缀按裸模型名计价：sonnet-5-5-low 不能被跳过
+    assert len(ledger["rows"]) == 2
+    assert ledger["rows"][1]["priced_as"] == "claude-sonnet-5-5"
+    assert ledger["raw_usd"] > 0
     assert ledger["discounted_usd"] == pytest.approx(ledger["raw_usd"] * tiers.DISCOUNT_RATE)
 
 
@@ -251,3 +283,90 @@ def test_connection_refused_detection() -> None:
         OSError("[WinError 10061] No connection could be made")
     )
     assert not figma_adapter._looks_like_connection_refused(ValueError("bad token"))
+
+
+def test_claude_low_burn_crosses_to_deepseek_client(monkeypatch) -> None:
+    """Claude-low 空烧后必须换到 deepseek 的客户端，而不是拿 Claude 中转发 deepseek 名。"""
+    import openai
+
+    monkeypatch.setitem(core.LLM_OPTIONS, "empty_burn_seconds", 0.12)
+    monkeypatch.setitem(core.LLM_OPTIONS, "disable_thinking", False)
+    monkeypatch.setitem(core.LLM_OPTIONS, "reasoning_effort", "")
+    monkeypatch.setitem(core.LLM_OPTIONS, "max_tokens", 0)
+    monkeypatch.setitem(core.LLM_OPTIONS, "stream", True)
+
+    thoughts = [_chunk(reasoning="狂想") for _ in range(30)]
+    ok = [_chunk(content="<html>fb</html>", finish="stop")]
+    made: list[dict] = []
+
+    def fake_openai(**kwargs):
+        made.append(kwargs)
+        script = (lambda p: _FakeStream(thoughts, delay=0.02)) if len(made) == 1 else (
+            lambda p: _FakeStream(ok, delay=0.0)
+        )
+        return _FakeClient([script])
+
+    monkeypatch.setattr(openai, "OpenAI", fake_openai)
+    cfg = SimpleNamespace(
+        vision_api_key="claude-key",
+        vision_base_url="http://127.0.0.1:8045/v1",
+        vision_model="claude-sonnet-5-5-low",
+        vision_timeout=5,
+        vision_temperature=0.1,
+        vision_max_tokens=20000,
+    )
+    route = protocol.route_spec("claude-sonnet-5-5", "low", role="flagship:loop:sonnet")
+    text, _usage, info = core.call_vision(
+        [{"role": "user", "content": "hi"}], cfg, max_tokens=20000, route=route
+    )
+    assert text == "<html>fb</html>"
+    assert info["empty_burn_hits"] == 1
+    assert len(made) == 2, "跨模型降档必须重建客户端"
+    assert "8045" in made[0]["base_url"]
+    assert "8045" not in made[1]["base_url"], "第二发必须换到 DeepSeek 网关"
+    assert info["model"] == "deepseek-v4.1-flash"
+
+
+def test_claude_medium_burn_chain_medium_low_deepseek(monkeypatch) -> None:
+    """medium 空烧 → low；low 再空烧 → deepseek(none)，两级链必须走完。"""
+    import openai
+
+    monkeypatch.setitem(core.LLM_OPTIONS, "empty_burn_seconds", 0.12)
+    monkeypatch.setitem(core.LLM_OPTIONS, "disable_thinking", False)
+    monkeypatch.setitem(core.LLM_OPTIONS, "reasoning_effort", "")
+    monkeypatch.setitem(core.LLM_OPTIONS, "max_tokens", 0)
+    monkeypatch.setitem(core.LLM_OPTIONS, "stream", True)
+
+    thoughts = [_chunk(reasoning="狂想") for _ in range(30)]
+    ok = [_chunk(content="<html>done</html>", finish="stop")]
+    made: list[dict] = []
+
+    def fake_openai(**kwargs):
+        made.append(kwargs)
+        if len(made) == 1:
+            # 同一个客户端先 medium 烧、再 low 烧
+            return _FakeClient(
+                [
+                    lambda p: _FakeStream(thoughts, delay=0.02),
+                    lambda p: _FakeStream(thoughts, delay=0.02),
+                ]
+            )
+        return _FakeClient([lambda p: _FakeStream(ok, delay=0.0)])
+
+    monkeypatch.setattr(openai, "OpenAI", fake_openai)
+    cfg = SimpleNamespace(
+        vision_api_key="claude-key",
+        vision_base_url="http://127.0.0.1:8045/v1",
+        vision_model="claude-opus-5-5-medium",
+        vision_timeout=5,
+        vision_temperature=0.1,
+        vision_max_tokens=20000,
+    )
+    route = protocol.route_spec("claude-opus-5-5", "medium", role="flagship:r1:opus")
+    text, _usage, info = core.call_vision(
+        [{"role": "user", "content": "hi"}], cfg, max_tokens=20000, route=route
+    )
+    assert text == "<html>done</html>"
+    assert info["empty_burn_hits"] == 2
+    assert info["model"] == "deepseek-v4.1-flash"
+    assert len(made) == 2 and "8045" not in made[1]["base_url"]
