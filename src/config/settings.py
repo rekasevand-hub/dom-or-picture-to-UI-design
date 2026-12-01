@@ -424,6 +424,10 @@ class Config:
         default_factory=lambda: os.getenv("PROTOTYPE_TOOL", "svg")
     )  # svg | figma | jsdesign | mockingbot | axure
     figma_bridge_url: str = field(default_factory=_bridge_url_default)
+    # v2.0 发射端：auto（握手探测，支持则 batch）/ batch / legacy
+    figma_emitter: str = field(
+        default_factory=lambda: os.getenv("FIGMA_EMITTER", "auto").strip().lower() or "auto"
+    )
     jsdesign_api_base: str = field(
         default_factory=lambda: os.getenv("JSDESIGN_API_BASE", "")
     )

@@ -4955,6 +4955,9 @@ def emit_dom(
         "--output-dir",
         str(run_dir),
     ]
+    emitter = os.environ.get("FIGMA_EMITTER", "").strip().lower()
+    if emitter in {"auto", "batch", "legacy"}:
+        cmd.extend(["--figma-emitter", emitter])
     started = time.time()
     result = _run(cmd, cwd=PROJECT_ROOT, env=_viewport_env(viewport))
     return {

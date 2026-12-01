@@ -5,6 +5,21 @@ figma.showUI(__html__, { width: 320, height: 220 });
 let actionQueue = Promise.resolve();
 const PLUGIN_CONFIG_KEY = "figmaBridgePluginConfig";
 
+// ── v2.0 批处理物化：会话级缓存 ──────────────────────────────────────────
+// 图片按 sha256 缓存 Figma imageHash；字体按 family||style 缓存“已 load”状态；
+// 分片计划按 runId 暂存，materialize 时一次性释放。
+const _imageHashCache = new Map();
+const _loadedFonts = new Set();
+const _pendingPlans = new Map();
+const PLAN_CHUNK_LIMIT_BYTES = 96 * 1024;
+const BATCH_CAPABILITIES = [
+  "upload_image_assets",
+  "preload_fonts",
+  "plan_chunk",
+  "materialize_plan",
+  "abort_plan",
+];
+
 function classifyFigmaError(err) {
   const message = String((err && err.message) || err || "unknown error");
   const lower = message.toLowerCase();
@@ -119,6 +134,18 @@ async function handleAction(action, params) {
       return await createText(params);
     case "create_image":
       return await createImage(params);
+    case "bridge_capabilities":
+      return bridgeCapabilities();
+    case "upload_image_assets":
+      return await uploadImageAssets(params);
+    case "preload_fonts":
+      return await preloadFonts(params);
+    case "plan_chunk":
+      return planChunk(params);
+    case "materialize_plan":
+      return await materializePlan(params);
+    case "abort_plan":
+      return abortPlan(params);
     case "apply_batch":
       return await applyBatch(params);
     case "apply_edit_batch":
@@ -501,9 +528,32 @@ async function createEllipse(params) {
   return ellipse.id;
 }
 
+function normalizeSvgMarkup(raw, params) {
+  let svg = String(raw || "").trim();
+  if (!svg) return svg;
+  const width = Number(params && params.width) || 0;
+  const height = Number(params && params.height) || 0;
+  if (!/viewBox\s*=/.test(svg) && width > 0 && height > 0) {
+    svg = svg.replace(/<svg\b/i, `<svg viewBox="0 0 ${width} ${height}"`);
+  }
+  const ensureSize = (name, value) => {
+    if (value <= 0) return;
+    const re = new RegExp(`<svg\\b[^>]*\\b${name}\\s*=\\s*["'][^"']*["']`, "i");
+    if (re.test(svg)) return;
+    svg = svg.replace(/<svg\b/i, `<svg ${name}="${value}"`);
+  };
+  ensureSize("width", width);
+  ensureSize("height", height);
+  if (/currentColor/i.test(svg)) {
+    const fill = (params && params.fillColor) || "#000000";
+    svg = svg.replace(/currentColor/gi, fill);
+  }
+  return svg;
+}
+
 async function createVector(params) {
   validateParent(params);
-  const svg = String(params.vectorSvg || "").trim();
+  const svg = normalizeSvgMarkup(params.vectorSvg, params);
   if (!svg) throw new Error("create_vector 缺少 vectorSvg 参数");
   if (typeof figma.createNodeFromSvg !== "function") {
     throw new Error("FigJam API 不支持 createNodeFromSvg");
@@ -625,6 +675,18 @@ async function loadFaceTable() {
 
 // 按 CSS 字体栈的语义解析：**先按顺序找第一个本机存在的族**，再在该族内部挑最
 // 接近目标字重的 face（浏览器就是这么做的，不会因为缺字重跳到下一个族）。
+function _fontKey(font) {
+  return `${String(font.family || "").toLowerCase()}||${String(font.style || "").toLowerCase()}`;
+}
+
+async function ensureFontLoaded(font) {
+  const key = _fontKey(font);
+  if (_loadedFonts.has(key)) return font;
+  await figma.loadFontAsync({ family: font.family, style: font.style });
+  _loadedFonts.add(key);
+  return font;
+}
+
 async function loadFirstAvailableFont(fontFamily, fontWeight, strict, fontStyle) {
   const table = await loadFaceTable();
   const requested = parseFontFamilies(fontFamily);
@@ -634,21 +696,21 @@ async function loadFirstAvailableFont(fontFamily, fontWeight, strict, fontStyle)
     for (const style of styleCandidates(fontWeight, fontStyle)) {
       const real = entry.styles.get(style.toLowerCase());
       if (real !== undefined) {
-        await figma.loadFontAsync({ family: entry.family, style: real });
+        await ensureFontLoaded({ family: entry.family, style: real });
         return { family: entry.family, style: real };
       }
     }
     // 族在、但一个候选档位都没有：留在本族里取一个，别跨族跳到没有 CJK 的 Arial
     const first = entry.styles.values().next();
     if (!first.done) {
-      await figma.loadFontAsync({ family: entry.family, style: first.value });
+      await ensureFontLoaded({ family: entry.family, style: first.value });
       return { family: entry.family, style: first.value };
     }
   }
   if (strict) {
     throw new Error(`FONT_NOT_AVAILABLE: ${requested.join(", ") || "(empty family)"}`);
   }
-  await figma.loadFontAsync(DEFAULT_TEXT_FONT);
+  await ensureFontLoaded(DEFAULT_TEXT_FONT);
   return DEFAULT_TEXT_FONT;
 }
 
@@ -787,7 +849,11 @@ async function createText(params) {
       params.fontPolicy === "strict",
       style.fontStyle || params.fontStyle,
     );
-    try { text.setRangeFontName(start, end, runFont); } catch (err) {}
+    // 与基础字体相同的 run 不再 setRangeFontName：6 段同字体富文本会退化成
+    // 6 次字体加载 + 6 次 shaping（实测单条 40~60s），只改颜色/字号即可。
+    if (runFont.family !== resolvedFont.family || runFont.style !== resolvedFont.style) {
+      try { text.setRangeFontName(start, end, runFont); } catch (err) {}
+    }
     const runSize = Number(style.fontSize);
     if (runSize > 0) {
       try { text.setRangeFontSize(start, end, runSize); } catch (err) {}
@@ -914,17 +980,20 @@ async function createText(params) {
 
 async function createImage(params) {
   validateParent(params);
-  const imageBase64 = params.imageBase64 || "";
-  if (!imageBase64) {
-    throw new Error("create_image 缺少 imageBase64 参数");
+  let imageHash = String(params.imageHash || "").trim();
+  if (!imageHash) {
+    const imageBase64 = params.imageBase64 || "";
+    if (!imageBase64) {
+      throw new Error("create_image 缺少 imageBase64 参数");
+    }
+    const bytes = Uint8Array.from(atob(imageBase64), (c) => c.charCodeAt(0));
+    imageHash = figma.createImage(bytes).hash;
   }
-  const bytes = Uint8Array.from(atob(imageBase64), (c) => c.charCodeAt(0));
-  const image = figma.createImage(bytes);
   const rect = figma.createRectangle();
   applyGeometry(rect, params);
   // FILL(cover)：crop 是按元素盒子裁好的像素，必须铺满；
   // FIT 在宽高比不匹配时会留白边，与截图对不上。
-  rect.fills = [{ type: "IMAGE", imageHash: image.hash, scaleMode: "FILL" }];
+  rect.fills = [{ type: "IMAGE", imageHash, scaleMode: "FILL" }];
 
   // avatar 圆形蒙版：四个角圆角半径设为宽度一半
   if (params.isAvatar && rect.type === "RECTANGLE") {
@@ -2866,7 +2935,7 @@ function readNodeTree(node, depth) {
 // 回读真实节点树：Smoke B 用它验证写入后的属性，而不是只看导出 PNG。
 // 参数：{ nodeId?, depth? }；省略 nodeId 时回读当前页。
 // 构建标记：验证插件加载的是哪一份 bundle（调试期用，回读里原样带出）
-const BRIDGE_BUILD = "2026-11-21-dom-calibration";
+const BRIDGE_BUILD = "2026-12-01-v20-batch-emitter";
 
 function getNodeTree(params) {
   const nodeId = params && params.nodeId;
@@ -2874,7 +2943,10 @@ function getNodeTree(params) {
   if (!node) throw new Error(`找不到节点: ${nodeId}`);
   const depth = params && Number.isFinite(params.depth) ? params.depth : 4;
   const tree = readNodeTree(node, depth);
-  if (tree && typeof tree === "object") tree.bridgeBuild = BRIDGE_BUILD;
+  if (tree && typeof tree === "object") {
+    tree.bridgeBuild = BRIDGE_BUILD;
+    tree.capabilities = BATCH_CAPABILITIES.slice();
+  }
   return tree;
 }
 
@@ -2972,6 +3044,243 @@ async function fontStrictProbe(params) {
     }
   }
   return { probed: results.length, results };
+}
+
+// ── v2.0 批处理物化命令 ───────────────────────────────────────────────────
+
+function bridgeCapabilities() {
+  return { bridgeBuild: BRIDGE_BUILD, capabilities: BATCH_CAPABILITIES.slice() };
+}
+
+async function uploadImageAssets(params) {
+  const assets = Array.isArray(params && params.assets) ? params.assets : [];
+  const hashes = {};
+  let created = 0;
+  let cached = 0;
+  for (const item of assets) {
+    const sha = String((item && item.sha256) || "").toLowerCase();
+    if (!sha) continue;
+    if (_imageHashCache.has(sha)) {
+      hashes[sha] = _imageHashCache.get(sha);
+      cached += 1;
+      continue;
+    }
+    const base64 = String((item && item.imageBase64) || "");
+    if (!base64) throw new Error(`upload_image_assets 缺少 ${sha} 的 imageBase64`);
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const hash = figma.createImage(bytes).hash;
+    _imageHashCache.set(sha, hash);
+    hashes[sha] = hash;
+    created += 1;
+  }
+  return { hashes, created, cached };
+}
+
+async function preloadFonts(params) {
+  const started = Date.now();
+  const fonts = Array.isArray(params && params.fonts) ? params.fonts : [];
+  const unique = new Map();
+  for (const item of fonts) {
+    const family = String((item && item.family) || "").trim();
+    if (!family) continue;
+    const weight = (item.weight ?? item.fontWeight ?? 400);
+    const style = String((item.style || item.fontStyle) || "");
+    const key = `${family.toLowerCase()}||${String(weight)}||${style.toLowerCase()}`;
+    if (!unique.has(key)) unique.set(key, { family, weight, style, strict: !!item.strict });
+  }
+  let loaded = 0;
+  let cached = 0;
+  const fallbacks = [];
+  await Promise.all(Array.from(unique.values()).map(async (item) => {
+    const before = _loadedFonts.size;
+    const resolved = await loadFirstAvailableFont(
+      item.family, item.weight, item.strict, item.style
+    );
+    const resolvedKey = _fontKey(resolved);
+    if (_loadedFonts.has(resolvedKey) && _loadedFonts.size === before) cached += 1;
+    else loaded += 1;
+    const requestedFirst = parseFontFamilies(item.family)[0] || "";
+    if (
+      requestedFirst
+      && requestedFirst.toLowerCase() !== String(resolved.family || "").toLowerCase()
+    ) {
+      fallbacks.push({
+        requested: requestedFirst,
+        resolved: resolved.family,
+        style: resolved.style,
+      });
+    }
+  }));
+  return {
+    loadedCount: loaded,
+    cachedCount: cached,
+    fallbacks,
+    elapsedMs: Date.now() - started,
+  };
+}
+
+function planChunk(params) {
+  const runId = String((params && params.runId) || "");
+  const index = Number(params && params.chunkIndex);
+  const total = Number(params && params.totalChunks);
+  const data = String((params && params.data) || "");
+  if (!runId || !Number.isInteger(index) || index < 0
+      || !Number.isInteger(total) || total <= 0 || index >= total) {
+    throw new Error("plan_chunk 参数非法");
+  }
+  const bytes = (typeof TextEncoder === "function")
+    ? new TextEncoder().encode(data).length
+    : String(data).length;
+  if (bytes > PLAN_CHUNK_LIMIT_BYTES) {
+    throw new Error(`PLAN_CHUNK_TOO_LARGE: ${bytes} > ${PLAN_CHUNK_LIMIT_BYTES}`);
+  }
+  let run = _pendingPlans.get(runId);
+  if (!run) {
+    run = { total, chunks: new Array(total).fill(null) };
+    _pendingPlans.set(runId, run);
+  }
+  if (run.total !== total) throw new Error("PLAN_TOTAL_MISMATCH");
+  run.chunks[index] = data;
+  return {
+    runId,
+    received: run.chunks.filter((item) => item !== null).length,
+    totalChunks: total,
+    bytes,
+  };
+}
+
+function abortPlan(params) {
+  const runId = String((params && params.runId) || "");
+  const existed = _pendingPlans.delete(runId);
+  return { runId, aborted: existed };
+}
+
+function _firstFontFamily(fontFamily) {
+  const families = parseFontFamilies(fontFamily);
+  for (const family of families) {
+    const lower = family.toLowerCase();
+    if (["sans-serif", "serif", "system-ui", "ui-sans-serif", "monospace"].indexOf(lower) >= 0) {
+      continue;
+    }
+    return family;
+  }
+  return families[0] || "";
+}
+
+async function auditMaterializedNodes(ids, expectedFonts) {
+  let zeroWidthTextCount = 0;
+  let silentInterFallbackCount = 0;
+  for (const id of ids) {
+    const node = figma.getNodeById(id);
+    if (!node || node.type !== "TEXT") continue;
+    if (Number(node.width) <= 0) zeroWidthTextCount += 1;
+    const expected = expectedFonts.get(id);
+    if (!expected || expected.toLowerCase() === "inter") continue;
+    try {
+      if (typeof node.getStyledTextSegments !== "function") continue;
+      const segments = node.getStyledTextSegments(["fontName"]) || [];
+      const families = segments.map((seg) => String((seg.fontName && seg.fontName.family) || ""));
+      if (families.length && families.every((family) => family.toLowerCase() === "inter")) {
+        silentInterFallbackCount += 1;
+      }
+    } catch (err) {
+      // 字体体检失败不影响物化结果
+    }
+  }
+  return { zeroWidthTextCount, silentInterFallbackCount };
+}
+
+async function materializePlan(params) {
+  const runId = String((params && params.runId) || "");
+  const run = _pendingPlans.get(runId);
+  if (!run) throw new Error("PLAN_NOT_FOUND");
+  if (run.chunks.some((item) => item === null)) throw new Error("PLAN_INCOMPLETE");
+  const text = run.chunks.join("");
+  _pendingPlans.delete(runId);
+  let plan = null;
+  try {
+    plan = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`PLAN_JSON_INVALID: ${err.message}`);
+  }
+  const ops = Array.isArray(plan) ? plan : (plan.ops || []);
+  const idMap = new Map();
+  const createdIds = [];
+  const expectedFonts = new Map();
+  const typeCounts = {};
+  let rootId = null;
+  const started = Date.now();
+  try {
+    for (const op of ops) {
+      const action = String((op && (op.op || op.action)) || "");
+      const localId = String((op && op.id) || "");
+      const rawParams = (op && op.params) || {};
+      const mapped = { ...rawParams };
+      if (mapped.parentId) mapped.parentId = idMap.get(mapped.parentId) || mapped.parentId;
+      if (mapped.nodeId) mapped.nodeId = idMap.get(mapped.nodeId) || mapped.nodeId;
+      if (action === "create_image" && rawParams.imageHashRef) {
+        const hash = _imageHashCache.get(String(rawParams.imageHashRef).toLowerCase());
+        if (!hash) throw new Error(`IMAGE_HASH_MISSING: ${rawParams.imageHashRef}`);
+        mapped.imageHash = hash;
+        delete mapped.imageHashRef;
+      }
+      let nodeId = null;
+      switch (action) {
+        case "create_frame": nodeId = await createFrame(mapped); break;
+        case "create_rectangle": nodeId = await createRectangle(mapped); break;
+        case "create_ellipse": nodeId = await createEllipse(mapped); break;
+        case "create_text": nodeId = await createText(mapped); break;
+        case "create_image": nodeId = await createImage(mapped); break;
+        case "create_vector": nodeId = await createVector(mapped); break;
+        case "set_rotation": await setRotation(mapped); break;
+        case "set_autolayout": await setAutoLayout(mapped); break;
+        default: throw new Error(`PLAN_OP_UNSUPPORTED: ${action}`);
+      }
+      if (localId && nodeId) {
+        idMap.set(localId, nodeId);
+        createdIds.push(nodeId);
+        const node = figma.getNodeById(nodeId);
+        if (node) {
+          typeCounts[node.type] = (typeCounts[node.type] || 0) + 1;
+          if (node.type === "TEXT") {
+            const expected = _firstFontFamily(rawParams.fontFamily);
+            if (expected) expectedFonts.set(nodeId, expected);
+          }
+        }
+        if (action === "create_frame" && !rootId) rootId = nodeId;
+      }
+    }
+  } catch (err) {
+    for (const id of createdIds.slice().reverse()) {
+      try {
+        const node = (typeof figma.getNodeByIdAsync === "function")
+          ? await figma.getNodeByIdAsync(id)
+          : figma.getNodeById(id);
+        if (node && typeof node.remove === "function") node.remove();
+      } catch (cleanupError) {
+        // 清理失败也要把原始错误抛出去
+      }
+    }
+    const wrapped = new Error(`PLAN_MATERIALIZE_FAILED: ${err.message}`);
+    wrapped.cleaned = createdIds.length;
+    wrapped.runId = runId;
+    throw wrapped;
+  }
+  const health = await auditMaterializedNodes(createdIds, expectedFonts);
+  return {
+    runId,
+    rootId,
+    idMap: (() => {
+      const mapped = {};
+      idMap.forEach((value, key) => { mapped[key] = value; });
+      return mapped;
+    })(),
+    nodeCount: createdIds.length,
+    typeCounts,
+    zeroWidthTextCount: health.zeroWidthTextCount,
+    silentInterFallbackCount: health.silentInterFallbackCount,
+    elapsedMs: Date.now() - started,
+  };
 }
 
 function toBase64(bytes) {
