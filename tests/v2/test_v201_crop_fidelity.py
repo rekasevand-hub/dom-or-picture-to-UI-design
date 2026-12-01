@@ -97,27 +97,11 @@ def test_contains_readable_text_ignores_badge() -> None:
     assert core._contains_readable_text(button, [_text([108, 708, 100, 30], "立即充值")]) is True
 
 
-def test_erase_badge_fills_with_background_and_keeps_icon() -> None:
-    patch = np.full((90, 105, 3), 255, np.uint8)
-    patch[20:88, 6:74] = (30, 120, 220)            # 图标主体
-    patch[2:30, 54:100] = (226, 58, 44)            # 红色"热门"胶囊
-    tags = [[1827 + 54, 715 + 6, 46, 24]]
-    out = core._erase_badge_overlay(patch, [1827, 715, 105, 90], tags)
-    assert out.shape == patch.shape
-    assert (out[2:30, 54:100] == 255).all(), "角标区域要变回底色"
-    assert (out[40:80, 10:50] == (30, 120, 220)).all(), "图标像素不许动"
-
-
-def test_erase_badge_without_tags_is_noop() -> None:
-    patch = np.zeros((10, 10, 3), np.uint8)
-    assert core._erase_badge_overlay(patch, [0, 0, 10, 10], []) is patch
-
-
 # ── 切片流水线：角标不再进 PNG，且漏切的图标回来了 ─────────────────────
 
 
-def test_extract_assets_keeps_badged_icon_and_strips_badge(tmp_path) -> None:
-    """一枚带"热门"角标的图标：既要被切出来，切片里也不能留着角标。"""
+def test_extract_assets_keeps_badged_icon_with_badge_pixels(tmp_path) -> None:
+    """一枚带"热门"角标的图标：切出来、角标像素原样保留、并登记 baked_badges。"""
     import cv2
 
     image = np.full((420, 420, 3), 255, np.uint8)
@@ -134,7 +118,53 @@ def test_extract_assets_keeps_badged_icon_and_strips_badge(tmp_path) -> None:
     )
     icon = [r for r in records if r["width"] >= 70 and r["height"] >= 55]
     assert icon, records
-    assert icon[0].get("badge_erased") == 1
+    assert icon[0].get("baked_badges") == ["热门"]
     crop = core.imread_unicode(tmp_path / "assets" / icon[0]["path"].split("/")[-1])
     red = (crop[:, :, 0] > 180) & (crop[:, :, 1] < 110) & (crop[:, :, 2] < 100)
     assert not red.any(), "角标像素必须被抹干净"
+
+
+# ── baked_badges：切片里已烘焙的短标签 ───────────────────────────────────
+
+
+def test_baked_badge_detected_on_icon_and_illustration() -> None:
+    icon = [1827, 715, 105, 90]
+    assert core._baked_badge_texts(icon, [_text([1882, 724, 48, 31], "热门")]) == ["热门"]
+    # 148×119 的插画里"涨薪"同样是像素（抹掉会擦出白块，所以只登记不抹除）
+    illus = [140, 349, 148, 119]
+    assert core._baked_badge_texts(illus, [_text([209, 360, 56, 30], "涨薪")]) == ["涨薪"]
+    banner = [386, 349, 158, 107]
+    assert core._baked_badge_texts(banner, [_text([416, 358, 106, 35], "免费发布")]) == ["免费发布"]
+
+
+def test_baked_badge_ignores_long_text_and_partial_overlap() -> None:
+    box = [140, 349, 148, 119]
+    # 5 字：不是角标
+    assert core._baked_badge_texts(box, [_text([150, 360, 110, 30], "家电维修中心")]) == []
+    # 只有 40% 落在框内：不属于这张切片
+    assert core._baked_badge_texts(box, [_text([400, 360, 100, 30], "热门")]) == []
+    # 纯数字：刻度不是角标
+    assert core._baked_badge_texts(box, [_text([160, 370, 40, 24], "500")]) == []
+
+
+def test_strip_baked_badges_removes_only_exact_tokens() -> None:
+    outline = [
+        {"items": ["合租 ｜ 家电 ｜ 热门 ｜ 热门 ｜ 热门 ｜ 热门", "热门服务 ｜ 免费发布信息"]},
+        {"items": ["涨薪 ｜ 免费发布"]},
+    ]
+    removed = core._strip_baked_badges(outline, {"热门": 4, "涨薪": 1, "免费发布": 1})
+    assert removed == 6
+    assert outline[0]["items"][0] == "合租 ｜ 家电"
+    assert outline[0]["items"][1] == "热门服务 ｜ 免费发布信息", "长词/子串不许误伤"
+    assert outline[1]["items"] == []
+
+
+def test_strip_baked_badges_noop_without_counts() -> None:
+    outline = [{"items": ["热门 ｜ 家电"]}]
+    assert core._strip_baked_badges(outline, {}) == 0
+    assert outline[0]["items"] == ["热门 ｜ 家电"]
+
+
+def test_single_char_fragment_is_not_a_baked_badge() -> None:
+    """单字（`源`）多半是 OCR 碎片，删掉会误伤真文案。"""
+    assert core._baked_badge_texts([0, 658, 215, 179], [_text([100, 700, 20, 22], "源")]) == []

@@ -1477,8 +1477,8 @@ def build_loop_messages(
                 if isinstance(box, list) and len(box) == 4
                 else "  " + str(item.get("placement") or "")
             )
-            if item.get("badge_erased"):
-                where += "  badge(已抹角标)"
+            if item.get("baked_badges"):
+                where += "  badge=%s(切片自带，勿重画)" % "/".join(item["baked_badges"])
             icon_lines.append(
                 "- `%s`  %d×%d%s"
                 % (
@@ -1489,8 +1489,8 @@ def build_loop_messages(
                 )
             )
         prompt += (
-            "\n\n## 可用的图标切片（原图 1:1 切出来的真像素；`badge` 表示角标已抹掉，"
-            "角标请用 HTML 画）\n"
+            "\n\n## 可用的图标切片（原图 1:1 切出来的真像素；`badge=热门` 表示这枚角标"
+            "已经长在图里，不要再写角标文字）\n"
             + "\n".join(icon_lines)
             + "\n修复图标时**先用这些 `<img>`**，不要重画；`src` 写全 `assets/…` 路径，"
             "尺寸按上面的宽高。"

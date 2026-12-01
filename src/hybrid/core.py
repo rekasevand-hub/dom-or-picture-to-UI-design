@@ -419,45 +419,83 @@ def _brand_logo_asset(
     return None, None
 
 
-#: 抹角标时在 OCR 文本框外扩的比例（胶囊底比文字大一圈，0.30×字高刚好盖住）。
-BADGE_ERASE_PAD_RATIO = 0.30
+#: 已烘焙进切片的短标签：≤4 字、且 ≥55% 面积落在 crop 框内。它们和图标一起
+#: 变成了像素，HTML 再写一遍就会叠出第二枚（"热门"重影实测）。识别出来后要同时
+#: 从 `content_outline` 与文案覆盖率期望池里剔除——不重画的稿子不该被 coverage 扣分。
+BAKED_BADGE_MIN_CHARS = 2   # 单字多半是 OCR 碎片（`源`），删掉会误伤真文案
+BAKED_BADGE_MAX_CHARS = 4
+BAKED_BADGE_MIN_INSIDE = 0.55
 
 
-def _erase_badge_overlay(patch, box: list[int], badges: list[list[int]]):
-    """把切片里的角标（"热门"胶囊）抹成底色，交给 HTML 原生角标去画。
+def _baked_badge_texts(box: list[int], texts: list[dict] | None) -> list[str]:
+    """这个 crop 框里"已经变成像素"的短标签（图标角标 / 插画内嵌角标）。
 
-    为什么必须抹：角标和图标在连通域里是一整块，跟着切片贴回 Figma 后，
-    HTML 还会再画一枚原生角标 → 同一位置出现**两枚错位的"热门"**（v2.0 实测）。
-    抹掉的是角标本身，图标像素不受影响；底色取切片四周一圈的中位色，卡片
-    白底/浅底都自然衔接，不做任何页面特判。
+    与 `_is_badge_text_box` 的区别：后者只判**图标尺度**的角标（用于放行含字按钮
+    的过滤），这里不设尺寸上限——148×119 的插画里也可能印着 `涨薪 / 免费发布`，
+    它们同样是像素，同样不该被 HTML 重画。
     """
-    import numpy as np
+    import re
 
-    if not badges:
-        return patch
-    out = np.array(patch, copy=True)
-    height, width = out.shape[:2]
-    if height < 4 or width < 4:
+    out: list[str] = []
+    bx, by, bw, bh = (int(v) for v in box[:4])
+    if bw <= 0 or bh <= 0:
         return out
-    ring = np.concatenate(
-        [
-            out[0:2].reshape(-1, 3),
-            out[-2:].reshape(-1, 3),
-            out[:, 0:2].reshape(-1, 3),
-            out[:, -2:].reshape(-1, 3),
-        ]
-    )
-    background = np.median(ring, axis=0).astype(np.uint8)
-    for badge in badges:
-        tx, ty, tw, th = badge
-        pad = max(3, int(round(BADGE_ERASE_PAD_RATIO * th)))
-        x0 = max(0, tx - pad - box[0])
-        y0 = max(0, ty - pad - box[1])
-        x1 = min(width, tx + tw + pad - box[0])
-        y1 = min(height, ty + th + pad - box[1])
-        if x1 > x0 and y1 > y0:
-            out[y0:y1, x0:x1] = background
+    for item in texts or []:
+        text = str((item or {}).get("text") or "").strip()
+        if not text or not (BAKED_BADGE_MIN_CHARS <= len(text) <= BAKED_BADGE_MAX_CHARS):
+            continue
+        if not re.search(r"[\u4e00-\u9fffA-Za-z]", text):
+            continue
+        try:
+            tx, ty, tw, th = (int(v) for v in (item.get("box") or []))
+        except (TypeError, ValueError):
+            continue
+        if tw <= 0 or th <= 0:
+            continue
+        inside_x = min(bx + bw, tx + tw) - max(bx, tx)
+        inside_y = min(by + bh, ty + th) - max(by, ty)
+        if inside_x <= 0 or inside_y <= 0:
+            continue
+        if (inside_x * inside_y) / float(tw * th) >= BAKED_BADGE_MIN_INSIDE:
+            out.append(text)
     return out
+
+
+def _strip_baked_badges(outline: list[dict], counts: dict[str, int]) -> int:
+    """把已烘焙角标的文案从 `content_outline` 里按**整 token** 剔除。
+
+    `_line_texts()` 用 ` ｜ ` 连接同一行，所以这里按同一分隔符切分、只删除与角标
+    完全相等的 token（`热门` 会被删，`热门服务` 不会被误伤）。返回删掉的 token 数。
+    """
+    removed_tokens: list[str] = []
+    _strip_baked_badges.last_removed = removed_tokens  # type: ignore[attr-defined]
+    remaining = {k: int(v) for k, v in (counts or {}).items() if int(v) > 0}
+    if not remaining:
+        return 0
+    removed = 0
+    for section in outline or []:
+        items = section.get("items")
+        if not isinstance(items, list):
+            continue
+        rebuilt: list[str] = []
+        for line in items:
+            if not isinstance(line, str):
+                rebuilt.append(line)
+                continue
+            kept: list[str] = []
+            for part in line.split(" ｜ "):
+                token = part.strip()
+                if remaining.get(token, 0) > 0:
+                    remaining[token] -= 1
+                    removed += 1
+                    removed_tokens.append(token)
+                    continue
+                kept.append(part)
+            if kept:
+                rebuilt.append(" ｜ ".join(kept))
+        section["items"] = rebuilt
+    _strip_baked_badges.last_removed = removed_tokens  # type: ignore[attr-defined]
+    return removed
 
 
 def _extract_asset_crops(
@@ -535,14 +573,10 @@ def _extract_asset_crops(
     records = []
     for order, box in enumerate(sorted(kept, key=lambda b: (b[1], b[0]))):
         x, y, bw, bh = box
+        # 角标原样留在切片里：抹白会在图标右上留缺口，而模型把 HTML 角标画在
+        # 图标上方、盖不住缺口（v2.0.1 实测 4 枚全露）。改为"切片自带 + 文案层剔除"。
         crop = image[y : y + bh, x : x + bw]
-        badges = [
-            [int(v) for v in (item.get("box") or [])]
-            for item in (texts or [])
-            if _is_badge_text_box(box, item)
-        ]
-        if badges:
-            crop = _erase_badge_overlay(crop, box, badges)
+        baked = _baked_badge_texts(box, texts)
         name = f"crop_{order}.png"
         _write_png(assets_dir / name, crop)
         records.append(
@@ -551,7 +585,7 @@ def _extract_asset_crops(
                 "width": int(bw),
                 "height": int(bh),
                 "box": [int(box[0]), int(box[1]), int(bw), int(bh)],
-                "badge_erased": len(badges),
+                "baked_badges": baked,
                 "placement": _placement_label(box, canvas),
                 "kind": "illustration" if bw * bh > 4096 else "icon",
             }
@@ -2236,6 +2270,13 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         boxes_out=asset_boxes,
     )
     assets = media_assets + ([logo_record] if logo_record else []) + crop_records
+    # 已烘焙进 crop 的短标签（`热门` / `涨薪` / `免费发布`）不能再出现在文案清单里：
+    # 模型只会照着清单逐字排，清单一撤它就不会叠第二枚。
+    baked_counts: dict[str, int] = {}
+    for record in crop_records:
+        for text in record.get("baked_badges") or []:
+            baked_counts[text] = baked_counts.get(text, 0) + 1
+    baked_removed = _strip_baked_badges(outline, baked_counts)
     # 图片化资产的框（logo + media + crop）：锚点差分要把落在这些框里的 OCR 文本
     # 整体剔除——它们是图片像素，被 1:1 嵌图取代不算"文字丢失"。
     image_asset_boxes: list[list[int]] = []
@@ -2282,6 +2323,11 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         "row_bands": row_bands,
         "block_hints": block_hints,
         "content_outline": outline,
+        "baked_badges": {
+            "counts": baked_counts,
+            "removed_tokens": baked_removed,
+            "removed": list(getattr(_strip_baked_badges, "last_removed", [])),
+        },
         "assets": assets,
         "pixel_ruler": {
             "skeleton": pixel_ruler["skeleton"],
@@ -2439,7 +2485,10 @@ __COLUMNS_RULE__
 14. `assets` 里的真实素材必须用 `<img src="assets/…">`（路径原样）：`kind:"logo"` 的
     放左上角、按 `width/height` 原尺寸，别拉伸；其余按 `placement` 摆位。
     **每个 `assets` 路径全页最多使用一次**（同一张图贴两处＝错）；
-    徽章/折扣章**不要**贴图，用 CSS 画；按钮里的箭头直接用文本 `→`，不要用素材图。
+    徽章/折扣章**不要**贴图，用 CSS 画——**唯一例外**是记录里带 `baked_badges` 的
+    `crop_*` 切片：那枚角标已经是图片像素（如 `["热门"]`），直接嵌图即可，
+    **严禁**再手写 `<span>` 叠一枚（会同一位置出现两枚错位胶囊）。
+    按钮里的箭头直接用文本 `→`，不要用素材图。
     **带数字/文案的彩色胶囊（如 `19 个新会话`、`推广`、`置顶`）必须用文字 + 背景色实现，
     严禁退化成无字实心色块**；抠图没覆盖到的小图标，宁可画 CSS 形状或省略，也不要拿碎图画纯色方块。
     **`kind:"icon"` / `"illustration"` 的切片是原图 1:1 像素**（多色图标、艺术字、照片级小图）：
@@ -2447,8 +2496,8 @@ __COLUMNS_RULE__
     **严禁**用 `<div>`/`<i>` 配纯色或 `linear-gradient` 圆角块冒充图标——那是肉眼可见的假，
     本轮会按"弃用素材"直接扣分（同批别人用了 8 张、你一稿一张没用，扣满 6 分）。
     **禁止**用色块或假 SVG 替代真实素材，更**禁止**把素材拉伸成整页背景。
-    切片里若原本压着"热门/新品"这类角标，**角标像素已被抹成底色**（记录里 `badge_erased>0`），
-    角标一律用 HTML 的 `<span>` + 背景色画在原位——不要指望切片里带着角标，也不要重复画两枚。
+    切片里若原本压着"热门/新品"这类角标（记录里 `baked_badges` 非空），**角标已随切片
+    1:1 贴回**，且它的文案已从 `content_outline` 里剔除：直接嵌图，不要再画角标文字。
 14b. `kind:"media"` 是**只能 1:1 嵌原图**的中大型视觉区（`media_type`: `chart` 折线/
     K 线/柱状/仪表盘、`code-grid` 二维码/高密度黑白图形、`photo` 照片/手机样机/插画）：
     - **按记录里的 `box:[x,y,w,h]` 绝对定位**：媒体一律
