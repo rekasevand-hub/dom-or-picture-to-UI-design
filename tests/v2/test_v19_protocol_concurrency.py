@@ -208,7 +208,7 @@ def test_tiers_expand_to_expected_routes() -> None:
     assert [r["effort"] for r in flag] == ["medium", "low", "none"]
     flag_loop = tiers.build_routes("flagship", "loop", env)
     assert [r["model"] for r in flag_loop] == ["claude-sonnet-5-5-low", "deepseek-v4.1-flash"]
-    assert [r["effort"] for r in flag_loop] == ["low", "low"]
+    assert [r["effort"] for r in flag_loop] == ["low", "none"], "flash 走 none，避免每轮 45s 空烧"
     esc = tiers.build_routes("flagship", "escalation", env)
     assert esc and esc[0]["model"] == "claude-opus-5-5-medium"
 

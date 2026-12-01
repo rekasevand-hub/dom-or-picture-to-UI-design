@@ -87,15 +87,17 @@ TIERS: dict[str, dict[str, Any]] = {
             {"channel": "sonnet", "effort": "low"},
             {"channel": "deepseek", "effort": "none"},
         ],
+        # 深度（sonnet-low）+ 极速零空烧（flash-none）：密集页上 flash-low 会
+        # 每轮先烧 45s 再降 none（t2 实测 3 次），直接发 none 更快且稳定。
         "loop_routes": [
             {"channel": "sonnet", "effort": "low"},
-            {"channel": "deepseek", "effort": "low"},
+            {"channel": "deepseek", "effort": "none"},
         ],
         "escalation": {"channel": "opus", "effort": "medium"},
         "loop_rounds": 5,
         "loop_effort": "low",
         "max_tokens": 20000,
-        "note": "三模型异构：opus-medium + sonnet-low + flash-none 并发 R1；Loop sonnet-low + flash-low，顽固漂移升档 opus-medium",
+        "note": "三模型异构：opus-medium + sonnet-low + flash-none 并发 R1；Loop sonnet-low + flash-none（零空烧），顽固漂移升档 opus-medium",
     },
 }
 
