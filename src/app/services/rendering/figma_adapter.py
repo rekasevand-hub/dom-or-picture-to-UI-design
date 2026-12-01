@@ -628,7 +628,12 @@ class FigmaBridgeAdapter(PrototypeAdapter):
                 outcome="unknown",
                 request_id=request_id,
             )
-        logger.info(f"收到桥接响应: {response!r}")
+        # 批处理物化的 idMap / export PNG 都是几十 KB 级响应，全量打 INFO 会把
+        # 日志撑爆（实测单页 230KB）；超过 2KB 只记长度，内容降到 DEBUG。
+        if len(response) <= 2048:
+            logger.info(f"收到桥接响应: {response!r}")
+        else:
+            logger.debug("收到桥接响应: %d bytes", len(response))
         try:
             data = json.loads(response)
         except (TypeError, ValueError) as exc:
