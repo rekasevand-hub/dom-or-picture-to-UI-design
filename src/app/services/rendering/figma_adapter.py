@@ -438,6 +438,42 @@ class FigmaBridgeError(RuntimeError):
         self.retry_after_ms = retry_after_ms
 
 
+#: Figma 自动宽度单行文本的首行基线：落在节点 y + **1em**。
+#: 211 条真机样本（4 页、字号 18~77、Noto Sans SC regular/bold + Segoe UI Symbol）
+#: 反解 `(浏览器 ascent − 需要下移量) / fontSize` = 1.0000（p10 = p90 = 1.0，残差 0.43px）。
+#: 浏览器端基线由 canvas 字体度量给出：`baseline.y = textEmBox.y + ascent`。
+FIGMA_FIRST_BASELINE_EM = 1.0
+
+
+def _dom_baseline_offset(spec: dict[str, Any], font_size: float) -> float | None:
+    """DOM 路线专用的竖向基线补偿（px）。
+
+    Chromium 与 Figma 对同一段文字的首行基线定义不同：浏览器按 canvas 字体度量
+    `textEmBox.y + ascent` 落笔，Figma 把基线放在 `y + 1em`。两者相差
+    `ascent − 1em`，随字号线性变化（26px 字差 4px、44px 字差 6px），**不是一个常数**。
+
+    返回 `None` 表示这份 spec 没有浏览器实测基线（`omni-cv` 路由按 OCR 墨迹框定位，
+    没有 `textBaseline`），调用方必须原样保留坐标——校准绝不允许作用到 `omni-cv`。
+    """
+    baseline = spec.get("textBaseline")
+    if not isinstance(baseline, dict):
+        return None
+    if str(baseline.get("method") or "") != "canvas-font-metrics":
+        return None
+    try:
+        ascent = float(baseline.get("ascent") or 0)
+        baseline_y = float(baseline.get("y") or 0)
+    except (TypeError, ValueError):
+        return None
+    if ascent <= 0 or font_size <= 0 or baseline_y <= 0:
+        return None
+    offset = ascent - FIGMA_FIRST_BASELINE_EM * font_size
+    # 物理上限：行内 ascent 与 1em 的差不会超过 0.35em（含异常字体兜底）。
+    if abs(offset) > 0.35 * font_size + 2:
+        return None
+    return offset
+
+
 class FigmaBridgeAdapter(PrototypeAdapter):
     """通过本地 WebSocket 桥接调用 Figma Plugin API。"""
 
@@ -1157,11 +1193,17 @@ class FigmaBridgeAdapter(PrototypeAdapter):
             return local_spec
         rich_runs = spec.get("richRuns")
         rich_origin = isinstance(rich_runs, list) and len(rich_runs) > 1
+        font_size = float(local_spec.get("fontSize") or 0)
+        offset = _dom_baseline_offset(spec, font_size) if browser_measured else None
         rendered = {
             **local_spec,
             "x": local_spec.get("x", 0) if rich_origin else measured[0],
-            "y": measured[1],
+            # 基线校准：把节点顶边放到「浏览器基线 − 1em」，让 Figma 的首行基线
+            # 与 Chromium 实测基线重合（`textEmBox` 只是 em 框顶边，不是基线）。
+            "y": measured[1] if offset is None else int(round(measured[1] + offset)),
         }
+        if offset is not None:
+            rendered["baselineCalibrated"] = round(float(offset), 2)
         if browser_measured:
             rendered["baselineSource"] = "browser-measured"
             if isinstance(spec.get("lineBoxes"), list):

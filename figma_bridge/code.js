@@ -2935,7 +2935,7 @@ function readNodeTree(node, depth) {
 // 回读真实节点树：Smoke B 用它验证写入后的属性，而不是只看导出 PNG。
 // 参数：{ nodeId?, depth? }；省略 nodeId 时回读当前页。
 // 构建标记：验证插件加载的是哪一份 bundle（调试期用，回读里原样带出）
-const BRIDGE_BUILD = "2026-12-01-v20-batch-emitter";
+const BRIDGE_BUILD = "2026-12-01-v201-baseline";
 
 function getNodeTree(params) {
   const nodeId = params && params.nodeId;
@@ -3168,12 +3168,19 @@ function _firstFontFamily(fontFamily) {
 }
 
 async function auditMaterializedNodes(ids, expectedFonts) {
-  let zeroWidthTextCount = 0;
+  // 空文本和"有字但宽度为 0"是两回事：前者是设计里的空 span（浏览器同样如此，
+  // 不扣分），后者才是真的排版失败。拆开记账，合成值保留向后兼容。
+  let emptyTextCount = 0;
+  let zeroWidthNonEmptyTextCount = 0;
   let silentInterFallbackCount = 0;
   for (const id of ids) {
     const node = figma.getNodeById(id);
     if (!node || node.type !== "TEXT") continue;
-    if (Number(node.width) <= 0) zeroWidthTextCount += 1;
+    if (Number(node.width) <= 0) {
+      const raw = String(node.characters || "");
+      if (raw.trim() === "") emptyTextCount += 1;
+      else zeroWidthNonEmptyTextCount += 1;
+    }
     const expected = expectedFonts.get(id);
     if (!expected || expected.toLowerCase() === "inter") continue;
     try {
@@ -3187,7 +3194,12 @@ async function auditMaterializedNodes(ids, expectedFonts) {
       // 字体体检失败不影响物化结果
     }
   }
-  return { zeroWidthTextCount, silentInterFallbackCount };
+  return {
+    emptyTextCount,
+    zeroWidthNonEmptyTextCount,
+    zeroWidthTextCount: emptyTextCount + zeroWidthNonEmptyTextCount,
+    silentInterFallbackCount,
+  };
 }
 
 async function materializePlan(params) {
@@ -3277,6 +3289,8 @@ async function materializePlan(params) {
     })(),
     nodeCount: createdIds.length,
     typeCounts,
+    emptyTextCount: health.emptyTextCount,
+    zeroWidthNonEmptyTextCount: health.zeroWidthNonEmptyTextCount,
     zeroWidthTextCount: health.zeroWidthTextCount,
     silentInterFallbackCount: health.silentInterFallbackCount,
     elapsedMs: Date.now() - started,

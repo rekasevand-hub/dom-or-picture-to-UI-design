@@ -276,6 +276,8 @@ class FigmaBatchAdapter(FigmaBridgeAdapter):
                         for key in (
                             "nodeCount",
                             "typeCounts",
+                            "emptyTextCount",
+                            "zeroWidthNonEmptyTextCount",
                             "zeroWidthTextCount",
                             "silentInterFallbackCount",
                             "elapsedMs",

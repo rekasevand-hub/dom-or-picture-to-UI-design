@@ -107,6 +107,8 @@ def test_batch_adapter_collects_plan_and_submits_chunks(monkeypatch) -> None:
                 "idMap": {"L1": "1:2", "L2": "1:3"},
                 "nodeCount": 3,
                 "typeCounts": {"FRAME": 1, "TEXT": 1, "RECTANGLE": 1},
+                "emptyTextCount": 0,
+                "zeroWidthNonEmptyTextCount": 0,
                 "zeroWidthTextCount": 0,
                 "silentInterFallbackCount": 0,
                 "elapsedMs": 5,
