@@ -419,6 +419,47 @@ def _brand_logo_asset(
     return None, None
 
 
+#: 抹角标时在 OCR 文本框外扩的比例（胶囊底比文字大一圈，0.30×字高刚好盖住）。
+BADGE_ERASE_PAD_RATIO = 0.30
+
+
+def _erase_badge_overlay(patch, box: list[int], badges: list[list[int]]):
+    """把切片里的角标（"热门"胶囊）抹成底色，交给 HTML 原生角标去画。
+
+    为什么必须抹：角标和图标在连通域里是一整块，跟着切片贴回 Figma 后，
+    HTML 还会再画一枚原生角标 → 同一位置出现**两枚错位的"热门"**（v2.0 实测）。
+    抹掉的是角标本身，图标像素不受影响；底色取切片四周一圈的中位色，卡片
+    白底/浅底都自然衔接，不做任何页面特判。
+    """
+    import numpy as np
+
+    if not badges:
+        return patch
+    out = np.array(patch, copy=True)
+    height, width = out.shape[:2]
+    if height < 4 or width < 4:
+        return out
+    ring = np.concatenate(
+        [
+            out[0:2].reshape(-1, 3),
+            out[-2:].reshape(-1, 3),
+            out[:, 0:2].reshape(-1, 3),
+            out[:, -2:].reshape(-1, 3),
+        ]
+    )
+    background = np.median(ring, axis=0).astype(np.uint8)
+    for badge in badges:
+        tx, ty, tw, th = badge
+        pad = max(3, int(round(BADGE_ERASE_PAD_RATIO * th)))
+        x0 = max(0, tx - pad - box[0])
+        y0 = max(0, ty - pad - box[1])
+        x1 = min(width, tx + tw + pad - box[0])
+        y1 = min(height, ty + th + pad - box[1])
+        if x1 > x0 and y1 > y0:
+            out[y0:y1, x0:x1] = background
+    return out
+
+
 def _extract_asset_crops(
     image,
     text_boxes: list[list[int]],
@@ -495,6 +536,13 @@ def _extract_asset_crops(
     for order, box in enumerate(sorted(kept, key=lambda b: (b[1], b[0]))):
         x, y, bw, bh = box
         crop = image[y : y + bh, x : x + bw]
+        badges = [
+            [int(v) for v in (item.get("box") or [])]
+            for item in (texts or [])
+            if _is_badge_text_box(box, item)
+        ]
+        if badges:
+            crop = _erase_badge_overlay(crop, box, badges)
         name = f"crop_{order}.png"
         _write_png(assets_dir / name, crop)
         records.append(
@@ -503,6 +551,7 @@ def _extract_asset_crops(
                 "width": int(bw),
                 "height": int(bh),
                 "box": [int(box[0]), int(box[1]), int(bw), int(bh)],
+                "badge_erased": len(badges),
                 "placement": _placement_label(box, canvas),
                 "kind": "illustration" if bw * bh > 4096 else "icon",
             }
@@ -653,6 +702,10 @@ def _extract_media_assets(
         picked.append(box)
         if len(picked) >= MEDIA_MAX_COUNT:
             break
+    picked = [
+        _absorb_axis_labels(box, texts, canvas, [o for o in picked if o is not box])
+        for box in picked
+    ]
 
     assets_dir = out_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -681,6 +734,88 @@ def _extract_media_assets(
             }
         )
     return records, ordered
+
+
+#: 坐标轴刻度文字的尺码/位置窗：热力图把刻度字当"文字"抹掉，图表切片就会
+#: 从绘图区起切——左缘丢掉 `500` 的首位、顶边丢掉整条 `1000` 刻度线。
+#: 这里只按几何把**紧邻**切片的数字刻度吸回切片，不做任何页面特判。
+AXIS_LABEL_MAX_CHARS = 8
+AXIS_LABEL_MAX_HEIGHT_RATIO = 0.20
+AXIS_LABEL_LEFT_GAP_RATIO = 0.20
+AXIS_LABEL_LEFT_INSIDE_RATIO = 0.09
+AXIS_LABEL_TOP_GAP_RATIO = 0.42
+AXIS_LABEL_TOP_INSIDE_RATIO = 0.14
+
+
+def _absorb_axis_labels(
+    box: list[int],
+    texts: list[dict] | None,
+    canvas: tuple[int, int],
+    others: list[list[int]] | None = None,
+) -> list[int]:
+    """把紧贴图表切片的坐标轴刻度（左侧纵轴、顶部刻度）吸进切片。
+
+    `1000 / 500 / 0` 这类刻度字在热力图上被当文字抹掉，连通域因此从绘图区
+    起切：`media_3.png` 曾把 `500` 切成 `00`、并整条漏掉 `1000` 刻度线与
+    图表顶部。判据只看「短数字 + 贴着边缘 + 高度远小于切片」，与页面无关。
+    """
+    import re
+
+    bx, by, bw, bh = (int(v) for v in box[:4])
+    if bw <= 0 or bh <= 0:
+        return list(box)
+    x0, y0 = bx, by
+    x1, y1 = bx + bw, by + bh
+    width, height = int(canvas[0]), int(canvas[1])
+    for item in texts or []:
+        text = str((item or {}).get("text") or "").strip()
+        if not text or len(text) > AXIS_LABEL_MAX_CHARS:
+            continue
+        if re.search(r"[\u4e00-\u9fff]", text) or not re.search(r"\d", text):
+            continue  # 刻度一定是数字串（含 `-9%`、`1,000`），汉字不是刻度
+        try:
+            tx, ty, tw, th = (int(v) for v in (item.get("box") or []))
+        except (TypeError, ValueError):
+            continue
+        if tw <= 0 or th <= 0:
+            continue
+        if th > max(18, AXIS_LABEL_MAX_HEIGHT_RATIO * bh):
+            continue  # 和切片同级的大字是标题，不是刻度
+        centre_y = ty + th / 2.0
+        if (
+            by + 4 <= centre_y <= by + bh - 4
+            and tx < bx
+            and bx - AXIS_LABEL_LEFT_GAP_RATIO * bw <= tx + tw <= bx + AXIS_LABEL_LEFT_INSIDE_RATIO * bw
+        ):
+            x0 = min(x0, tx - 3)
+            continue
+        if (
+            ty + th <= by + 4
+            and ty >= by - AXIS_LABEL_TOP_GAP_RATIO * bh
+            and tx + tw <= bx + AXIS_LABEL_TOP_INSIDE_RATIO * bw
+            # 必须**贴着**这个切片的刻度栏：只按"在框左边 + 是数字"筛，页面别处
+            # 的时间戳（`16:54`）也会满足条件，把整块不相干区域吸进来（实测）。
+            and tx + tw >= bx - AXIS_LABEL_LEFT_GAP_RATIO * bw
+        ):
+            # 顶部刻度（`1000`）比左侧刻度更靠左，横坐标也要跟着放宽，
+            # 否则只补回刻度线、首位仍然被切（v2.0.1 首轮实测）。
+            y0 = min(y0, ty - 3)
+            x0 = min(x0, max(int(bx - AXIS_LABEL_LEFT_GAP_RATIO * bw), int(tx) - 3))
+    if x0 == bx and y0 == by:
+        return list(box)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(width, x1), min(height, y1)
+    expanded = [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
+    if expanded[2] <= 0 or expanded[3] <= 0:
+        return list(box)
+    if max(expanded[2] / float(expanded[3]), expanded[3] / float(expanded[2])) > MEDIA_MAX_ASPECT:
+        return list(box)  # 吸完变细长条，说明吸错了，放弃
+    ratio = (expanded[2] * expanded[3]) / float(max(1, width * height))
+    if ratio > MEDIA_MAX_AREA_RATIO:
+        return list(box)
+    if any(_overlap_ratio(expanded, other) > 0.5 for other in (others or [])):
+        return list(box)  # 吸到隔壁卡片里了，放弃
+    return expanded
 
 
 def _reading_order_boxes(boxes: list[list[int]]) -> list[list[int]]:
@@ -890,6 +1025,46 @@ def _media_type(patch) -> str:
 TEXT_ICON_MAX_SIDE = 96
 TEXT_ICON_MAX_AREA = 30000
 TEXT_ICON_COVER_MIN = 0.18
+#: 角标（"热门"/"新品"/"NEW"）判据：短文本 + 矮 + 贴在候选框顶端带。
+#: 它是图标右上角的一枚小胶囊，和图标连成一个连通域是常态——既不能因为它
+#: 把整枚图标判成"含字按钮"，也不能让它跟着切片贴进 HTML（会和原生角标双层）。
+BADGE_TEXT_MAX_CHARS = 4
+BADGE_TEXT_MAX_HEIGHT = 40
+BADGE_TOP_BAND = 0.42
+BADGE_MIN_INSIDE = 0.55
+#: 角标只长在**图标尺度**的素材上。148×119 的插画里也可能有"涨薪/免费发布"这类
+#: 短字（它们属于画作本身），按角标抹掉会把插画擦出白块——用面积/边长把这类挡掉。
+BADGE_MAX_ICON_SIDE = 120
+BADGE_MAX_ICON_AREA = 14000
+
+
+def _is_badge_text_box(box: list[int], item: dict) -> bool:
+    """这条 OCR 文本是不是候选框内的一枚角标（几何判据，不看具体文案）。"""
+    import re
+
+    text = str((item or {}).get("text") or "").strip()
+    if not text or len(text) > BADGE_TEXT_MAX_CHARS:
+        return False
+    if not re.search(r"[\u4e00-\u9fffA-Za-z]", text):
+        return False  # 纯数字/符号是刻度，不是角标
+    try:
+        tx, ty, tw, th = (int(v) for v in (item.get("box") or []))
+    except (TypeError, ValueError):
+        return False
+    if th <= 0 or tw <= 0:
+        return False
+    bx, by, bw, bh = (int(v) for v in box[:4])
+    if max(bw, bh) > BADGE_MAX_ICON_SIDE or bw * bh > BADGE_MAX_ICON_AREA:
+        return False  # 插画/横幅里的短字是画作内容，不是角标
+    if th > min(BADGE_TEXT_MAX_HEIGHT, max(18, int(0.55 * bh))):
+        return False
+    if ty > by + BADGE_TOP_BAND * bh or ty + th < by:
+        return False  # 只认顶端带（角标压在图标上沿）
+    inside_x = min(bx + bw, tx + tw) - max(bx, tx)
+    inside_y = min(by + bh, ty + th) - max(by, ty)
+    if inside_x <= 0 or inside_y <= 0:
+        return False
+    return (inside_x * inside_y) / float(tw * th) >= BADGE_MIN_INSIDE
 
 
 def _contains_readable_text(box: list[int], texts: list[dict]) -> bool:
@@ -907,6 +1082,10 @@ def _contains_readable_text(box: list[int], texts: list[dict]) -> bool:
     for item in texts:
         text = str((item or {}).get("text") or "").strip()
         if len(text) < 1:
+            continue
+        # 角标是"图标上贴着的小胶囊"，不是这块素材本身的文字：它把整枚图标
+        # 判成含字按钮，t3 的"家具维修"就是这么被吞掉的（徽章 OCR = 热门）。
+        if _is_badge_text_box(box, item):
             continue
         try:
             tx, ty, tw, th = (int(v) for v in item.get("box") or [])
@@ -2268,6 +2447,8 @@ __COLUMNS_RULE__
     **严禁**用 `<div>`/`<i>` 配纯色或 `linear-gradient` 圆角块冒充图标——那是肉眼可见的假，
     本轮会按"弃用素材"直接扣分（同批别人用了 8 张、你一稿一张没用，扣满 6 分）。
     **禁止**用色块或假 SVG 替代真实素材，更**禁止**把素材拉伸成整页背景。
+    切片里若原本压着"热门/新品"这类角标，**角标像素已被抹成底色**（记录里 `badge_erased>0`），
+    角标一律用 HTML 的 `<span>` + 背景色画在原位——不要指望切片里带着角标，也不要重复画两枚。
 14b. `kind:"media"` 是**只能 1:1 嵌原图**的中大型视觉区（`media_type`: `chart` 折线/
     K 线/柱状/仪表盘、`code-grid` 二维码/高密度黑白图形、`photo` 照片/手机样机/插画）：
     - **按记录里的 `box:[x,y,w,h]` 绝对定位**：媒体一律
