@@ -1264,6 +1264,9 @@ _LOOP_RULES = """\
   贴回原位（按记录里的尺寸，不拉伸）。
 - 只有**切片没覆盖到**、且图标是单色描边/几何形时，才用 inline `<svg>`（必须带
   `viewBox`、`width`、`height`，描边图加 `fill="none" stroke="currentColor"`）。
+- 把图标塞进 flex 菜单行/行内布局时，inline `<svg>` **必须显式写 `flex-shrink:0`**
+  （`style="flex-shrink:0"` 或等价 CSS），同级文字标签必须保持 `white-space:nowrap`。
+  少这一条会把 `生产基础资料` 这类四字菜单挤成两行，行高翻倍，比空方框更伤。
 - **严禁**用纯色/渐变圆角 `<div>`/`<i>`（如 `<i style="background:#28c848"></i>`）冒充图标：
   那在 Figma 里就是一块实心方块，像素分可能不降，但肉眼一眼假，本轮会按"弃用素材"扣分。
   空方框 `□`、纯色占位块、被重复贴了多次的小 `<img>` 都属于必须修的一类。
@@ -1430,6 +1433,26 @@ def build_loop_messages(
             "按上面的 anchor 明细调行高/间距/padding 让文字回到原位置，**不要重画整块**"
             % (len(drift_rois), ", ".join("#%d" % item["index"] for item in drift_rois))
         )
+        # 大范围纵向漂移：只给"整块下调 100px"这种结论不够，必须明确到可执行的
+        # 间距动作，否则模型会去重画整段（实测重画后 w30 掉 4~6 分）。
+        median_err = float((focus.get("anchors") or {}).get("median_err_px") or 0)
+        if median_err > core.LAYOUT_DRIFT_MEDIAN_PX:
+            dys = [
+                int(item.get("dy") or 0)
+                for item in ((focus.get("anchors") or {}).get("worst") or [])[:8]
+                if isinstance(item, dict)
+            ]
+            bias = sorted(dys)[len(dys) // 2] if dys else 0
+            gate_lines.append(
+                "  整页系统性漂移：锚点中位误差 %.0fpx，整体偏%s约 %dpx。"
+                "只改间距类属性（margin / padding / gap / row-gap / line-height）与容器高度，"
+                "**不改字号、不重排结构、不重画**；改完逐块核对 anchor 明细里的 ref_box。"
+                % (
+                    median_err,
+                    "下" if bias > 0 else ("上" if bias < 0 else "移"),
+                    abs(bias),
+                )
+            )
 
     # 媒体贴错：给出"原图目标框 vs 当前错位框"，让模型按坐标归位、每张只贴一次
     media = focus.get("media") or {}

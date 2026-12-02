@@ -73,7 +73,7 @@ HARD_REASONS = {
     "text-coverage",
     "label-overlap",
 }
-SOFT_REASONS = {"canvas-overflow", "nav-missing"}
+SOFT_REASONS = {"canvas-overflow", "nav-missing", "layout-drift"}
 #: `within15` 落后同批最佳多少分算"整页失真"（只罚分，不否决）。
 W15_COLLAPSE_DROP = 15.0
 W15_COLLAPSE_PENALTY = 3.0
@@ -81,6 +81,13 @@ W15_COLLAPSE_PENALTY = 3.0
 #: 媒体贴错（重贴/叠字/漂移/出界）每条扣 3 分：4 张图全贴串就是 -12，
 #: 足以压过"别处多修了两个像素"的噪声，让归位正确的稿子在 _pick_best 里必胜。
 MEDIA_ISSUE_PENALTY = 3.0
+#: 宽高比错配单独再扣一次：横幅填进正方形卡片是"看得见但不致命"的假，
+#: 与重贴/压字不同级，扣分要更轻、但要能压过"别处多修两像素"。
+MEDIA_ASPECT_PENALTY = 2.0
+#: 整页纵向/横向系统性漂移：锚点中位误差超过这个像素就算"骨架错位"。
+#: 45px ≈ 一个 14px 字号行的三倍行高，肉眼能直接看出"整块往下掉了"。
+LAYOUT_DRIFT_MEDIAN_PX = 45.0
+LAYOUT_DRIFT_PENALTY = 2.5
 #: 锚点几何扣分：出画布每个 -2；匹配率落后最佳 >0.08 或中位误差多 40px 各 -2。
 ANCHOR_OFFSCREEN_PENALTY = 2.0
 ANCHOR_RATE_PENALTY = 2.0
@@ -729,6 +736,12 @@ def _extract_media_assets(
             candidates.append(child)
 
     candidates.sort(key=lambda b: b[2] * b[3], reverse=True)
+    # v2.1：先沿竖直沟槽把"多卡合并块"拆开，再滤掉平涂彩底的横幅残片，
+    # 最后**重新按面积排序**——拆出来的碎片必须先跟原候选一起比面积，
+    # 否则邻卡的大图会被碎片的先占位挤掉（p5 的 3 SETS 商品卡就是这么丢的）。
+    candidates = _split_media_grooves(image, candidates)
+    candidates = [box for box in candidates if not _looks_like_flat_panel(image, box)]
+    candidates.sort(key=lambda b: b[2] * b[3], reverse=True)
     picked: list[list[int]] = []
     for box in candidates:
         if any(_overlap_ratio(box, other) > 0.5 for other in picked):
@@ -1029,6 +1042,140 @@ def _looks_like_rule_grid(crop_edges) -> bool:
         cv2.line(mask, (int(x1), int(y1)), (int(x2), int(y2)), 255, 3)
     covered = float(((crop_edges > 0) & (mask > 0)).sum())
     return (covered / total) >= 0.55
+
+
+# ── v2.1：平涂横幅残片过滤 + 合并块竖直沟槽拆分 ─────────────────────────
+#
+# 陌生页实测（p5）：绿底白字的"为什么选择 T…"公告横幅被切成左右两半，
+# 当成 2 张商品图塞进商品卡；三合一的商品图（牛肉干 + 灰沙发 + 折叠梯）
+# 被当成一张 1161×448 的宽图整块贴回去。两者都是"热力图只认边缘密度、
+# 不认这块到底是图形还是色块"的必然结果。
+#
+# 判据全部与页面无关：
+# - 平涂：一两个量化色占满 ≥86%、95% 像素落在 ≤24 种量化色内，且其中
+#   有一种**彩色**（S≥0.35）占到 ≥30% —— 这是"色带/横幅"；折线图的底是
+#   近白色（S≈0）、二维码是黑白（S≈0），都不会命中。
+# - 沟槽：宽高比 >1.8 的候选里，存在**贯通全高、零边缘、低方差**的窄列带，
+#   把多张商品图隔开。要求整块的行墨迹覆盖 ≥75% —— 文字行块（行间空白
+#   也零墨迹）达不到这个值，不会被切开。
+MEDIA_FLAT_TOP2_MIN = 0.86
+MEDIA_FLAT_COLOURS_MAX = 24
+MEDIA_FLAT_CHROMA_MIN = 0.35
+MEDIA_FLAT_CHROMA_SHARE_MIN = 0.30
+MEDIA_GROOVE_ASPECT_MIN = 1.8
+MEDIA_GROOVE_ROW_COVER_MIN = 0.75
+MEDIA_GROOVE_STD_MAX = 6.0
+MEDIA_GROOVE_MIN_PX = 8
+MEDIA_GROOVE_MAX_WIDTH_RATIO = 0.16
+MEDIA_GROOVE_FRAGMENT_MIN_RATIO = 0.18
+
+
+def _looks_like_flat_panel(image, box: list[int]) -> bool:
+    """这块是不是"平涂彩底 + 文字"的 UI 横幅（而不是图形素材）。
+
+    只做色彩统计，不做连通域：横幅的彩底会被白色标题切成好几段，按"最大
+    单色块"判会把字多的那一半漏掉（p5 左右两半一漏一抓就是这么来的）。
+    改用**跨步采样**而非缩放：面积均值会把字缘混出新颜色，c95 一超标就漏判。
+    """
+    import cv2
+    import numpy as np
+
+    x, y, w, h = (int(v) for v in box[:4])
+    if w <= 0 or h <= 0:
+        return False
+    crop = image[max(0, y) : y + h, max(0, x) : x + w]
+    if crop.size == 0 or crop.ndim != 3:
+        return False
+    step = max(1, int(max(crop.shape[1], crop.shape[0]) / 240.0))
+    quant = (crop[::step, ::step] // 16 * 16).astype(np.int16)
+    colours, counts = np.unique(quant.reshape(-1, 3), axis=0, return_counts=True)
+    order = np.argsort(-counts)
+    share = counts[order] / float(counts.sum())
+    if float(share[:2].sum()) < MEDIA_FLAT_TOP2_MIN:
+        return False
+    if int(np.searchsorted(np.cumsum(share), 0.95) + 1) > MEDIA_FLAT_COLOURS_MAX:
+        return False
+    for rank, index in enumerate(order[:3]):
+        if float(share[rank]) < MEDIA_FLAT_CHROMA_SHARE_MIN:
+            continue
+        hsv = cv2.cvtColor(np.uint8([[colours[index]]]), cv2.COLOR_RGB2HSV)[0, 0]
+        if float(hsv[1]) / 255.0 >= MEDIA_FLAT_CHROMA_MIN:
+            return True
+    return False
+
+
+def _media_grooves(crop) -> list[tuple[int, int]]:
+    """找出贯通全高的均匀竖直沟槽，返回 `[(x0, width)]`（裁剪块内坐标）。"""
+    import cv2
+    import numpy as np
+
+    if crop is None or crop.size == 0:
+        return []
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
+    ink = (cv2.Canny(gray, 60, 150) > 0).sum(axis=0)
+    _height, width = gray.shape[:2]
+    runs: list[tuple[int, int]] = []
+    x = 0
+    while x < width:
+        if ink[x] == 0:
+            end = x
+            while end < width and ink[end] == 0:
+                end += 1
+            runs.append((x, end - x))
+            x = end
+        else:
+            x += 1
+    grooves: list[tuple[int, int]] = []
+    for x0, run_width in runs:
+        if x0 <= 2 or x0 + run_width >= width - 2:
+            continue  # 贴边的空白是页边距，不是沟槽
+        if run_width < MEDIA_GROOVE_MIN_PX:
+            continue
+        if run_width > max(32, int(width * MEDIA_GROOVE_MAX_WIDTH_RATIO)):
+            continue
+        if float(gray[:, x0 : x0 + run_width].std()) > MEDIA_GROOVE_STD_MAX:
+            continue
+        if float(ink[:x0].mean()) < 0.5 or float(ink[x0 + run_width :].mean()) < 0.5:
+            continue
+        grooves.append((x0, run_width))
+    return grooves
+
+
+def _split_media_grooves(image, boxes: list[list[int]]) -> list[list[int]]:
+    """宽连通域沿竖直沟槽拆成多块；过窄的边缘碎片直接丢弃。"""
+    import cv2
+
+    out: list[list[int]] = []
+    for box in boxes:
+        x, y, w, h = (int(v) for v in box[:4])
+        if w <= 0 or h <= 0 or (w / float(h)) <= MEDIA_GROOVE_ASPECT_MIN:
+            out.append(list(box))
+            continue
+        crop = image[y : y + h, x : x + w]
+        if crop.size == 0:
+            out.append(list(box))
+            continue
+        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
+        rows = (cv2.Canny(gray, 60, 150) > 0).sum(axis=1)
+        if float((rows > 0).mean()) < MEDIA_GROOVE_ROW_COVER_MIN:
+            out.append(list(box))  # 文字行块：行间空白也零墨迹，不拆
+            continue
+        grooves = _media_grooves(crop)
+        if not grooves:
+            out.append(list(box))
+            continue
+        cuts = [0] + [start + run // 2 for start, run in grooves] + [w]
+        pieces: list[list[int]] = []
+        for index in range(len(cuts) - 1):
+            left, right = cuts[index], cuts[index + 1]
+            if right - left < max(24, int(w * MEDIA_GROOVE_FRAGMENT_MIN_RATIO)):
+                continue  # 过窄的边缘碎片（多半是邻卡的边条）
+            pieces.append([x + left, y, right - left, h])
+        if len(pieces) < 2:
+            out.append(list(box))
+            continue
+        out.extend(pieces)
+    return out
 
 
 def _media_type(patch) -> str:
@@ -1449,7 +1596,11 @@ def _detect_sidebar_pixels(image, canvas: tuple[int, int], topbar_h: int):
     if body.size == 0:
         return None
     background = [int(v) for v in np.median(body.reshape(-1, 3), axis=0)]
-    limit = int(width * 0.45)
+    # 与容器判据同门槛（≤40% 画布宽）。这里还多一条**必须有边界**：一列列
+    # "非页面底色"一直延伸到上限、找不到分界线的，那是主区的整块背景栅格，
+    # 不是侧栏——p5 的商品栅格底色（#f7f7f7 vs 页面 #edd3d2）就是这么被判成
+    # 1144px 侧栏的，提示词里一写，模型就把左半边整片留白。
+    limit = int(width * 0.40)
     run = 0
     best = 0
     step = 2
@@ -1462,7 +1613,7 @@ def _detect_sidebar_pixels(image, canvas: tuple[int, int], topbar_h: int):
             if run >= 40:
                 break
             run = 0
-    if best < 40:
+    if best < 40 or best >= limit - step:
         return None
     zone = image[y0:height, 0:best]
     colour = [int(v) for v in np.median(zone.reshape(-1, 3), axis=0)]
@@ -2121,6 +2272,79 @@ def detect_card_badges(card_box: list[int], texts: list[dict], canvas: tuple[int
     return badges[:2]
 
 
+#: 侧栏文本确定性归属的容差：中心必须落在侧栏跨度内，右沿最多越界 3%。
+SIDEBAR_SPAN_SLACK = 0.03
+SIDEBAR_TOP_SLACK = 6.0
+
+
+def _sidebar_span_texts(
+    texts: list[dict], macro: dict, canvas: tuple[int, int]
+) -> list[dict]:
+    """侧栏跨度内的全部 OCR 文本，按 y 排序（纯几何，不看文案）。
+
+    为什么要在分段**之前**把侧栏文本圈定：容器分组是"同规格同尺寸"驱动的，
+    侧栏中间那条激活态高亮（BOM 的青条）会把菜单切成两个容器，于是下半截
+    菜单被当成"卡片"塞进主区，`sidebar` 段只剩上半截——p4 实测 13 项漏 5 项，
+    `nav-missing` 也就跟着漏判。侧栏一旦被 `macro_layout` 检出宽度，归属就该
+    按几何确定性决定，不该交给容器聚类。
+    """
+    sidebar = macro.get("sidebar") or {}
+    side_w = float(sidebar.get("width") or 0)
+    if side_w <= 0 or not texts:
+        return []
+    # "侧栏"要真的像导航列：宽度不超过画布 40%（与 `_macro_layout` 的容器判据同门槛），
+    # 且左沿成列——否则那是主区的商品栅格列（p5 的 1144px 假侧栏就是这么来的）。
+    if side_w > float(canvas[0]) * 0.40:
+        return []
+    shell = str(macro.get("shell_mode") or "")
+    top_h = float((macro.get("topbar") or {}).get("height") or 0) if shell == "header-top" else 0.0
+    picked: list[dict] = []
+    for item in texts:
+        try:
+            x, y, w, h = (float(v) for v in item["box"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        if x + w / 2.0 > side_w:
+            continue  # 中心已越出侧栏跨度：主区内容
+        if x + w > side_w * (1.0 + SIDEBAR_SPAN_SLACK):
+            continue  # 主体越界：跨栏块，不能整条塞进侧栏
+        if y + h / 2.0 < top_h - SIDEBAR_TOP_SLACK:
+            continue  # 顶栏通高：品牌字标/账号区属于 header
+        picked.append(item)
+    picked.sort(key=lambda entry: (float(entry["box"][1]), float(entry["box"][0])))
+    # 菜单是一列：至少 4 行共用同一条左沿（±12px）。散落的商品文案凑不出来，
+    # 这条把"假侧栏"挡在门外，也顺带挡住单行标题。
+    edges = sorted(float(entry["box"][0]) for entry in picked)
+    best = 0
+    for index, left in enumerate(edges):
+        count = 0
+        for other in edges[index:]:
+            if other - left > 12.0:
+                break
+            count += 1
+        best = max(best, count)
+    if best < 4:
+        return []
+    return picked
+
+
+def _inside_sidebar_span(box: list[int], macro: dict, canvas: tuple[int, int]) -> bool:
+    """容器是不是整个落在侧栏跨度里（落在里面的已被 `_sidebar_span_texts` 接管）。"""
+    sidebar = macro.get("sidebar") or {}
+    side_w = float(sidebar.get("width") or 0)
+    if side_w <= 0:
+        return False
+    shell = str(macro.get("shell_mode") or "")
+    top_h = float((macro.get("topbar") or {}).get("height") or 0) if shell == "header-top" else 0.0
+    try:
+        x, y, w, _h = (float(v) for v in box[:4])
+    except (TypeError, ValueError):
+        return False
+    return x + w <= side_w * (1.0 + SIDEBAR_SPAN_SLACK) and y >= top_h - 2
+
+
 def _link_sections_to_bands(outline: list[dict], bands: list[dict]) -> None:
     """给每个区块标上它所属的行带序号（双向），让"同一行"这件事有两个来源互相印证。"""
     for index, band in enumerate(bands):
@@ -2183,6 +2407,10 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
 
     used: set[int] = set()
     sections: list[dict] = []
+    # v2.1：侧栏跨度内的文本先按几何确定性圈定，容器分组不再有机会把它们
+    # 抢去当"卡片"（激活态高亮条会把侧栏切成两截，下半截菜单就是这么丢的）。
+    sidebar_texts = _sidebar_span_texts(texts, macro, canvas)
+    used.update(id(it) for it in sidebar_texts)
     detected = (
         _detect_table(texts, canvas)
         or _detect_header_only_table(texts, canvas, texts)
@@ -2202,6 +2430,9 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
 
     for order, node in enumerate(containers, start=1):
         box = [int(v) for v in node["bbox"]]
+        # 侧栏跨度内的容器已被 `sidebar_texts` 接管，再认领一次只会生成一个空段。
+        if sidebar_texts and _inside_sidebar_span(box, macro, canvas):
+            continue
         inside = _texts_inside(texts, box, used)
         used.update(id(it) for it in inside)
         area_share = (box[2] * box[3]) / float(width * height)
@@ -2235,6 +2466,18 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
                 "section": "散落文字",
                 "role": "floating",
                 "items": _line_texts(leftover),
+            }
+        )
+
+    if sidebar_texts:
+        sidebar_y = min(float(it["box"][1]) for it in sidebar_texts)
+        sections.append(
+            {
+                "_sort": sidebar_y,
+                "_band_y": sidebar_y,
+                "section": "侧栏 1",
+                "role": "sidebar",
+                "items": _line_texts(sidebar_texts),
             }
         )
 
@@ -3566,11 +3809,15 @@ STRUCTURE_JS = """(cfg) => {
     if (csClip.whiteSpace !== 'nowrap') continue;
     if (el.clientWidth < 8) continue;
     if (el.scrollWidth <= el.clientWidth + 2) continue;
+    const clippedText = (el.textContent || '').trim();
+    // 没有文字的元素挤出去的是**子元素**（图标行/缩略图条），不是"文字看不见"。
+    // p5 实测：一条纯图标 nowrap 行撑出 140px，把 +13.7 分的补丁判成退化回滚。
+    if (!clippedText) continue;
     const px = el.scrollWidth - el.clientWidth;
     textClipPx += px;
     if (textClipSamples.length < 5) {
       textClipSamples.push({
-        text: (el.textContent || '').trim().slice(0, 24),
+        text: clippedText.slice(0, 24),
         px: Math.round(px),
       });
     }
@@ -3964,6 +4211,9 @@ _PUNCT_MAP = str.maketrans(
 # 导航项判定：只认顶栏右侧与侧栏里的短文案，品牌字标（左侧大 logo 区）不参与，
 # 否则模型把 logo 画成图就会被误判成"漏导航"。
 NAV_MAX_CHARS = 8
+#: 导航清单上限。12 → 16：ERP 这类"侧栏 8 项 + 底部 5 项 + 分组标题"的页面
+#: 正好 16 条，卡在 12 会把底部 5 项漏出清单，`nav-missing` 也就永远看不见它们。
+NAV_LABEL_MAX = 16
 
 
 def sidebar_rows_pixel(image, canvas: tuple[int, int], macro: dict) -> int:
@@ -4123,7 +4373,7 @@ def nav_expectations(pack: dict, texts: list[dict]) -> dict:
     if pixel_rows >= 2:
         sidebar_rows = min(sidebar_rows, pixel_rows) if sidebar_rows else pixel_rows
     return {
-        "labels": labels[:12],
+        "labels": labels[:NAV_LABEL_MAX],
         "sidebar_rows": int(sidebar_rows),
         "sidebar_rows_pixel": int(pixel_rows),
     }
@@ -4136,6 +4386,10 @@ MEDIA_OVERLAP_TEXT = 0.20      # media 压文字：占 media 面积
 MEDIA_DRIFT_CENTRE = 120       # 中心偏移 px
 MEDIA_SCALE_MIN = 0.55
 MEDIA_SCALE_MAX = 1.8
+#: 图片原始宽高比 vs 渲染槽位宽高比的偏离倍数上限。横幅（2.4:1）被塞进
+#: 正方形商品卡（1:1）是 2.4 倍——这种"拉伸填坑"在像素分上只掉一点，
+#: 但视觉上是明显的假，必须单独记一条并扣分。
+MEDIA_ASPECT_RATIO_MAX = 1.75
 
 
 def _box_overlap_area(a: list[int], b: list[int]) -> float:
@@ -4201,6 +4455,20 @@ def media_placement_issues(
                         "target": target[:4],
                     }
                 )
+            target_aspect = target[2] / float(max(1, target[3]))
+            drawn_aspect = box[2] / float(max(1, box[3]))
+            if target_aspect > 0 and drawn_aspect > 0:
+                skew = max(drawn_aspect / target_aspect, target_aspect / drawn_aspect)
+                if skew > MEDIA_ASPECT_RATIO_MAX:
+                    issues.append(
+                        {
+                            "kind": "media-aspect",
+                            "src": src,
+                            "box": box[:4],
+                            "target": target[:4],
+                            "skew": round(float(skew), 2),
+                        }
+                    )
         for text in texts:
             tbox = text.get("box")
             if not (isinstance(tbox, list) and len(tbox) == 4):
@@ -4607,6 +4875,14 @@ def _generate_and_score(
     if anchors.get("offscreen_anchors") or _systematic_drift(anchors):
         if "layout-drift" not in gate["warnings"]:
             gate["warnings"].append("layout-drift")
+    # v2.1：整页系统性漂移从"只记 warning"升格为**软门禁**——不进 HARD_REASONS
+    # （陌生页全军覆没的风险太大），但要进软扣分与 Loop 的 ROI 队列，让
+    # "整块往下掉 100px"能被选优与闭环看见，而不是只躺在告警里。
+    if "layout-drift" in gate["warnings"]:
+        if "layout-drift" not in gate["reasons"]:
+            gate["reasons"].append("layout-drift")
+        if "layout-drift" not in gate["soft_reasons"]:
+            gate["soft_reasons"].append("layout-drift")
     return {
         "round": index,
         "html": str(html_path),
@@ -4814,8 +5090,20 @@ def _pick_best(entries: list[dict], assets: list[dict] | None = None) -> tuple[d
         if best15 - within15(entry) > W15_COLLAPSE_DROP:
             score -= W15_COLLAPSE_PENALTY
         # 媒体贴错（重贴/叠字/漂移）是"看得见的假"，一票扣分但不否决
-        issues = int(((entry.get("gate") or {}).get("media_issues") or {}).get("count") or 0)
+        media = (entry.get("gate") or {}).get("media_issues") or {}
+        issues = int(media.get("count") or 0)
         score -= MEDIA_ISSUE_PENALTY * issues
+        # 宽高比错配：横幅/长图被拉伸进方形槽位，像素分几乎不掉但观感是假的
+        aspect_issues = int((media.get("kinds") or {}).get("media-aspect") or 0)
+        score -= MEDIA_ASPECT_PENALTY * aspect_issues
+        # 整页系统性漂移：中位误差超阈值（或成片同向 >25px）说明骨架错位，
+        # 不是"某一行差两像素"，必须让它赢不过骨架正确的稿子。
+        anchors = _anchors(entry)
+        median_err = float(anchors.get("median_err_px") or 0)
+        if median_err > LAYOUT_DRIFT_MEDIAN_PX or "layout-drift" in (
+            (entry.get("gate") or {}).get("soft_reasons") or []
+        ):
+            score -= LAYOUT_DRIFT_PENALTY
         # 弃用真实切片：同批里别人用了 8 张、这一稿一张没用 → 说明它在画纯色方块。
         if assets and best_icons:
             used, _total = _icon_reuse(entry, assets)

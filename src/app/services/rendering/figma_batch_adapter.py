@@ -18,7 +18,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from src.app.services.rendering.figma_adapter import FigmaBridgeAdapter
+from src.app.services.rendering.figma_adapter import FigmaBridgeAdapter, FigmaBridgeError
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +228,50 @@ class FigmaBatchAdapter(FigmaBridgeAdapter):
     def _commit(self) -> None:
         if not self._ops:
             return
+        try:
+            self._emit_plan()
+        except FigmaBridgeError as exc:
+            if not self._retryable_disconnect(exc):
+                raise
+            logger.warning(
+                "批处理发射遇断连（%s/%s），等待插件重连后重试一次（不重跑 LLM）",
+                exc.code,
+                exc.outcome,
+            )
+            if not self._wait_for_plugin():
+                raise
+            self._emit_plan(retry=True)
+
+    #: 只有"明确没写进去"的断连才值得重试：`unknown` 可能已经物化了一半，
+    #: 重发会得到两套节点。`unknown` 按约定走 abort_plan，不在这里兜。
+    DISCONNECT_CODES = ("PLUGIN_DISCONNECTED", "BRIDGE_DISCONNECTED")
+
+    def _retryable_disconnect(self, exc: BaseException) -> bool:
+        if not isinstance(exc, FigmaBridgeError):
+            return False
+        return (
+            str(exc.code or "") in self.DISCONNECT_CODES
+            and str(exc.outcome or "") == "not-applied"
+        )
+
+    def _wait_for_plugin(self, polls: int = 20, interval: float = 0.5) -> bool:
+        """轮询 `bridge_capabilities` 直到插件重新握手（最多 10s）。"""
+        import time
+
+        for _ in range(max(1, int(polls))):
+            time.sleep(interval)
+            try:
+                self.connect()
+                caps = super()._send("bridge_capabilities", {}) or {}
+            except Exception:  # noqa: BLE001 - 插件还没回来是常态
+                continue
+            if "materialize_plan" in set(caps.get("capabilities") or []):
+                logger.info("插件已重连（build=%s），重试批处理发射", caps.get("bridgeBuild"))
+                return True
+        logger.warning("等待插件重连超时，放弃本次批处理发射")
+        return False
+
+    def _emit_plan(self, *, retry: bool = False) -> None:
         super().connect()
         try:
             caps = self._batch_send("bridge_capabilities", {}) or {}
@@ -245,6 +289,9 @@ class FigmaBatchAdapter(FigmaBridgeAdapter):
             run_id = "plan-%s" % hashlib.sha1(
                 json.dumps(self._ops, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:16]
+            if retry:
+                # 重试必须换 runId：上一次可能在插件侧留了半个 plan 的缓冲。
+                run_id += "-r1"
             plan_json = json.dumps({"ops": self._ops}, ensure_ascii=False)
             chunks = chunk_text(plan_json)
             for index, data in enumerate(chunks):

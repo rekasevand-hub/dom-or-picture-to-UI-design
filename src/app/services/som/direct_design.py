@@ -492,6 +492,41 @@ def _intersect_rect(a, b) -> tuple[int, int, int, int] | None:
     return (x0, y0, x1 - x0, y1 - y0)
 
 
+def _rect_iou(a, b) -> float:
+    inter = _intersect_rect(a, b)
+    if inter is None:
+        return 0.0
+    inter_area = float(inter[2] * inter[3])
+    union = float(a[2] * a[3] + b[2] * b[3]) - inter_area
+    return inter_area / union if union > 0 else 0.0
+
+
+def _duplicates_text_element(
+    elements: list[dict], rect: tuple[int, int, int, int], dom_index: int
+) -> bool:
+    """同一 DOM 节点已经作为带字元素发过、且同框的渐变底板是重复发射。
+
+    p6 实测：`#71 button`（带圆角 40 + 渐变 + 文案）之后又追加了一块同 domIndex
+    的 `visual-43-0` 渐变容器，颜色一样、位置一样、绘制序更靠后——按钮文字被整块
+    盖住，Figma 里只剩两个纯色块。底板的圆角、渐变、文字按钮自己都有，留着它
+    没有任何信息量，直接丢掉即可（按钮在前，圆角/渐变/字都保住）。
+    """
+    for element in elements:
+        if not str(element.get("text") or "").strip():
+            continue
+        try:
+            if int(element.get("domIndex")) != int(dom_index):
+                continue
+        except (TypeError, ValueError):
+            continue
+        other = _rect_of(element)
+        if other is None:
+            continue
+        if _rect_iou(rect, other) >= 0.8:
+            return True
+    return False
+
+
 def _opaque_plates(som_json: dict) -> list[tuple[int, int, int, int]]:
     """所有“不透明底板”矩形：有实心 fill 的容器（浮层自己的白板等）。"""
     plates = []
@@ -1764,6 +1799,10 @@ def build_direct_design(
                 elements.append(element)
                 continue
             if asset.get("kind") == "gradient":
+                if _duplicates_text_element(
+                    elements, (x, y, w, h), dom_index
+                ):
+                    continue
                 gradient = asset.get("gradient") or {}
                 stops = gradient.get("stops") or []
                 element = {
