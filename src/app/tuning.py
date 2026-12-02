@@ -59,6 +59,9 @@ WHITE_BG_MAX_SPREAD = _env("WHITE_BG_MAX_SPREAD", 10)
 # "彩色/深色衬底"：luma < 0.40 或 饱和度 > 0.25。
 DARK_LUMA = _env("DARK_LUMA", 0.40)
 CHROME_SAT = _env("CHROME_SAT", 0.25)
+# 白叶子"形状反证"的圆角门槛：≥8px 的圆角不可能来自 UA 默认样式，
+# 一定是作者画的胶囊/圆角卡片，白底必须保留（否则紫栏搜索框会被当幻影删掉）。
+WHITE_LEAF_CONTROL_RADIUS = _env("WHITE_LEAF_CONTROL_RADIUS", 8.0)
 # 黑白二选一的分界（衬底上的文字色）。
 BW_LUMA = _env("BW_LUMA", 0.5)
 

@@ -171,6 +171,20 @@ def strip_icon_glyphs(
     return cleaned if preserve_whitespace else cleaned.strip()
 
 
+def _first_layer(node: dict, key: str):
+    """取 `backgroundLayers[0]` 的某个字段（size / repeat / position）。
+
+    渐变层的 `background-size` 决定它到底是"铺满整盒的底色"还是"7×7 的装饰小图"，
+    只有带上这个字段，`build_style` 才能把装饰性渐变挡掉。
+    """
+    layers = node.get("backgroundLayers") or []
+    if isinstance(layers, list) and layers and isinstance(layers[0], dict):
+        value = layers[0].get(key)
+        if value:
+            return str(value)
+    return None
+
+
 def _style_from_node(
     node: dict, keep_page_color: bool = False, bg_under: str | None = None
 ) -> dict:
@@ -202,6 +216,9 @@ def _style_from_node(
         bg_under=bg_under,
         textDecoration=node.get("textDecoration"),
         bgPaint=node.get("bgPaint"),
+        bg_size=_first_layer(node, "size"),
+        bg_repeat=_first_layer(node, "repeat"),
+        box=(node.get("w"), node.get("h")),
     )
     font_style = str(node.get("fontStyle") or "").strip().lower()
     if font_style and font_style != "normal":

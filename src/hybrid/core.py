@@ -88,6 +88,20 @@ MEDIA_ASPECT_PENALTY = 2.0
 #: 45px ≈ 一个 14px 字号行的三倍行高，肉眼能直接看出"整块往下掉了"。
 LAYOUT_DRIFT_MEDIAN_PX = 45.0
 LAYOUT_DRIFT_PENALTY = 2.5
+#: v2.2：漂移扣分随中位误差**渐进增长**再封顶。固定 2.5 的问题是同批四稿
+#: 全触发时等于大家一起减 2.5，对排序毫无区分度（p5 实测 16/16 触发、
+#: median_err 71~225 却被拉平）。线性段从 45px 起步，到 180px 触顶。
+LAYOUT_DRIFT_PENALTY_MAX = 4.6
+LAYOUT_DRIFT_FULL_PX = 180.0
+#: `crop_*` 切片错位（头像/点赞/刮刮乐小人跑到别的区块）。单条 1.2 分、总封顶
+#: 4.0 分：图标页动辄十几个切片，逐条扣会把分值淹掉；但一张都不管又等于放任
+#: "看得见但不致命"的假。封顶保证最多扣掉一个媒体图的量级。
+CROP_DRIFT_CENTRE = 150
+CROP_DRIFT_PENALTY = 1.2
+CROP_DRIFT_PENALTY_CAP = 4.0
+#: 媒体问题总扣分封顶。旧口径逐条 3 分，10 条就是 -30：p5 实测一稿把
+#: 30 分的版面差距整个淹掉，选出"媒体零错误但版面更差"的稿子。
+MEDIA_ISSUE_PENALTY_CAP = 12.0
 #: 锚点几何扣分：出画布每个 -2；匹配率落后最佳 >0.08 或中位误差多 40px 各 -2。
 ANCHOR_OFFSCREEN_PENALTY = 2.0
 ANCHOR_RATE_PENALTY = 2.0
@@ -3835,6 +3849,20 @@ STRUCTURE_JS = """(cfg) => {
       box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
     });
   }
+  // `assets/crop_*` 是"整块切下来的图标/插图"，位置错了就是"头像跑到别人卡片里"。
+  // 这类错位在像素分上只掉一点点（小图只占几十像素），但肉眼一眼假，必须单独锚定。
+  const cropImages = [];
+  for (const el of document.querySelectorAll('img[src*="assets/crop_"]')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const raw = el.getAttribute('src') || '';
+    const at = raw.indexOf('assets/');
+    const key = at >= 0 ? raw.slice(at, at + raw.indexOf('.png', at) + 4 - at) : raw;
+    cropImages.push({
+      src: key,
+      box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+    });
+  }
   // 可见文本块（给 media-overlap 判"压住正文"、给锚点差分当 NOW 侧真值用）
   const mediaTexts = [];
   for (const el of document.querySelectorAll('body *')) {
@@ -4096,6 +4124,30 @@ STRUCTURE_JS = """(cfg) => {
       }
     }
   }
+  // 输入框里的字不在 `innerText` 里：`<input placeholder="桌布">` 在文案覆盖与导航
+  // 核对里会被判成"丢字"（p5 紫栏搜索框实测：候选明明写了桌布，gate 仍报 nav-missing）。
+  // 取 `value`，空则取 `placeholder`；密码框跳过。只进文案多重集，不进 media_texts
+  // ——那不是"正文"，不该参与 media-overlap 的压字判定。
+  const inputTexts = [];
+  for (const el of document.querySelectorAll('input,textarea')) {
+    const inputType = String(el.getAttribute('type') || '').toLowerCase();
+    if (inputType === 'password') continue;
+    const boxIn = el.getBoundingClientRect();
+    if (boxIn.width < 8 || boxIn.height < 6) continue;
+    const styleIn = window.getComputedStyle(el);
+    if (el.hidden || styleIn.visibility === 'hidden' || styleIn.display === 'none') continue;
+    const rawIn = String(el.value || '').trim()
+      || String(el.getAttribute('placeholder') || '').trim();
+    const txtIn = normalizeFrag(rawIn);
+    if (!txtIn) continue;
+    inputTexts.push(txtIn);
+    if (fragments.length < 4000) {
+      fragments.push(txtIn.length > 80 ? txtIn.slice(0, 80) : txtIn);
+    }
+    if (textLines.length < 900) {
+      textLines.push({t: txtIn.slice(0, 40), n: 1, m: 0});
+    }
+  }
 
   return {
     visible_elements: visible,
@@ -4111,8 +4163,12 @@ STRUCTURE_JS = """(cfg) => {
     scroll_height: doc.scrollHeight,
     client_width: doc.clientWidth,
     client_height: doc.clientHeight,
-    // 导航完整性核对用：可见文本（innerText 已排除 display:none）
-    body_text: (document.body.innerText || '').slice(0, 20000),
+    // 导航完整性核对用：可见文本（innerText 已排除 display:none）。
+    // 追加输入框的 value/placeholder —— `innerText` 不含表单值，p5 紫栏搜索框
+    // 里的「桌布」因此被判成 nav-missing，属于纯口径缺陷。
+    body_text: (
+      (document.body.innerText || '') + (inputTexts.length ? ' ' + inputTexts.join(' ') : '')
+    ).slice(0, 20000),
     label_overlaps: overlaps.slice(0, 5),
     sidebar_text_count: sidebarTexts,
     bottom_clipped: bottomClipped,
@@ -4121,6 +4177,7 @@ STRUCTURE_JS = """(cfg) => {
     asset_reuse: assetReuse.slice(0, 8),
     media_images: mediaImages.slice(0, 40),
     media_texts: mediaTexts.slice(0, 400),
+    crop_images: cropImages.slice(0, 60),
     // 假图标候选（空壳小方框 / 纯色占位块 / 占位字形）：闭环拿原图逐块复核后再动手
     placeholder_icons: {count: placeholderItems.length, items: placeholderItems.slice(0, 60)},
     // 文本截断总量（px）：闭环用它守"文字不许被挤掉"
@@ -4520,12 +4577,196 @@ def media_placement_issues(
     return {"count": len(issues), "kinds": kinds, "items": issues[:12]}
 
 
+def _crop_targets(pack: dict) -> list[dict]:
+    """pack 里除 `media_*` 以外的图像资产（整块切图 = 图标/插图/头像）。"""
+    rows: list[dict] = []
+    for asset in pack.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        if str(asset.get("kind") or "") == "media":
+            continue
+        box = asset.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        rows.append({"path": str(asset.get("path") or ""), "box": box, "kind": asset.get("kind")})
+    return rows
+
+
+def _band_index(value: float, bands: list[list[int]]) -> int:
+    """y 落在第几条 `row_band`；带外取最近的一条，无带返回 -1。"""
+    for index, band in enumerate(bands):
+        if len(band) == 2 and band[0] <= value <= band[1]:
+            return index
+    if not bands:
+        return -1
+    return min(
+        range(len(bands)),
+        key=lambda i: min(abs(value - bands[i][0]), abs(value - bands[i][1])),
+    )
+
+
+def crop_placement_issues(
+    structure: dict,
+    canvas: dict | None,
+    crop_targets: list[dict] | None,
+    row_bands: list[list[int]] | None = None,
+) -> dict:
+    """`assets/crop_*` 的落位体检：漂移 / 缩放失真 / 跨行带。
+
+    与 `media-drift` 同一套几何口径（中心偏移 / 缩放比 / 出界），只把阈值放宽到
+    150px：crop 是"整块切下来的图标/插图"，几十像素的合法重排不该报警，但
+    "右边缘滚动条跑到左栏""刮刮乐小人被塞进侧栏并缩到 0.38"必须抓得到。
+
+    `row_bands` 是原图的 2D 行带；渲染中心与真值中心落在不同行带时单独记一条
+    `band`，这是"跨区块串位"最直接的指纹（同一条带内的挪动只算微调）。
+
+    **未引用**（声明了但渲染里一次都没出现）只写进 `unused`，由调用方当遥测
+    下发，不进门禁、不扣分：`crop_10.png` 是否该用属于模型取舍，不是几何错误。
+    """
+    images = [
+        item for item in (structure.get("crop_images") or []) if isinstance(item, dict)
+    ]
+    targets = {
+        str(item.get("path")): [int(v) for v in item.get("box") or []]
+        for item in (crop_targets or [])
+        if isinstance(item, dict) and isinstance(item.get("box"), list)
+    }
+    bands = [
+        [int(band[0]), int(band[1])]
+        for band in (row_bands or [])
+        if isinstance(band, (list, tuple)) and len(band) == 2
+    ]
+    width = int((canvas or {}).get("width") or 0)
+    height = int((canvas or {}).get("height") or 0)
+
+    issues: list[dict] = []
+    seen: set[str] = set()
+    for item in images:
+        box = item.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        src = str(item.get("src") or "")
+        seen.add(src)
+        target = targets.get(src)
+        if not target or len(target) != 4:
+            continue
+        cx, cy = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
+        tx, ty = target[0] + target[2] / 2.0, target[1] + target[3] / 2.0
+        sx = box[2] / float(max(1, target[2]))
+        sy = box[3] / float(max(1, target[3]))
+        rules: list[str] = []
+        if abs(cx - tx) > CROP_DRIFT_CENTRE or abs(cy - ty) > CROP_DRIFT_CENTRE:
+            rules.append("drift")
+        if not (MEDIA_SCALE_MIN <= sx <= MEDIA_SCALE_MAX) or not (
+            MEDIA_SCALE_MIN <= sy <= MEDIA_SCALE_MAX
+        ):
+            rules.append("scale")
+        band_now = _band_index(cy, bands)
+        band_ref = _band_index(ty, bands)
+        if band_now != band_ref != -1:
+            rules.append("band")
+        if width and height:
+            if (
+                box[0] < -2
+                or box[1] < -2
+                or box[0] + box[2] > width + 2
+                or box[1] + box[3] > height + 2
+            ):
+                rules.append("overflow")
+        if not rules:
+            continue
+        issues.append(
+            {
+                "kind": "crop-drift",
+                "src": src,
+                "box": box[:4],
+                "target": target[:4],
+                "d_center": [round(cx - tx, 1), round(cy - ty, 1)],
+                "scale": [round(sx, 3), round(sy, 3)],
+                "rules": rules,
+            }
+        )
+
+    issues.sort(
+        key=lambda row: -(
+            abs(row["d_center"][0]) + abs(row["d_center"][1]) + 200 * len(row["rules"])
+        )
+    )
+    unused = sorted(path for path in targets if path not in seen)
+    kinds: dict[str, int] = {}
+    for row in issues:
+        kinds[row["kind"]] = kinds.get(row["kind"], 0) + 1
+    return {
+        "count": len(issues),
+        "kinds": kinds,
+        "items": issues[:24],
+        "unused": unused[:24],
+        "unused_count": len(unused),
+        "checked": len(images),
+    }
+
+
+def gate_with_anchors(
+    structure: dict,
+    coverage: float,
+    canvas: tuple[int, int],
+    pack: dict,
+    ocr_texts: list[dict],
+    nav_expected: list[str] | None = None,
+) -> dict:
+    """结构门禁 + 锚点几何差分的**唯一实现**（R1 候选与 Loop 产物共用）。
+
+    v2.1 之前只有 R1 候选算 `anchors`，Loop 产物的 gate 里 `median_err_px=None`，
+    于是 `layout-drift` 在 Loop 轮次从不触发——那不是"漂移修好了"，是"根本没量"。
+    两处共用同一把尺子，顺带保证"Loop 起点"与"最终选优"不再各算各的。
+    """
+    width, height = int(canvas[0]), int(canvas[1])
+    gate = structure_gate(
+        structure,
+        coverage,
+        canvas={"width": width, "height": height},
+        nav_expected=nav_expected
+        if nav_expected is not None
+        else nav_expectations(pack, ocr_texts),
+        media_targets=(pack.get("meta") or {}).get("media_assets") or [],
+        crop_targets=_crop_targets(pack),
+        row_bands=[
+            list(band.get("y_range") or [])
+            for band in (pack.get("row_bands") or [])
+            if isinstance(band, dict)
+        ],
+    )
+    # 锚点几何差分：REF 的 OCR 锚点 ↔ NOW 的可见文本块（确定性匹配，零 Token）
+    # 落在 logo/media/crop 框里的文本整体剔除：它们是图片像素，不是页面文本。
+    anchors = _ruler.anchor_geometry_diff(
+        ocr_texts,
+        structure.get("media_texts") or [],
+        (width, height),
+        media_boxes=(pack.get("meta") or {}).get("image_asset_boxes") or [],
+    )
+    gate["anchors"] = anchors
+    if anchors.get("offscreen_anchors") or _systematic_drift(anchors):
+        if "layout-drift" not in gate["warnings"]:
+            gate["warnings"].append("layout-drift")
+    # v2.1：整页系统性漂移从"只记 warning"升格为**软门禁**——不进 HARD_REASONS
+    # （陌生页全军覆没的风险太大），但要进软扣分与 Loop 的 ROI 队列，让
+    # "整块往下掉 100px"能被选优与闭环看见，而不是只躺在告警里。
+    if "layout-drift" in gate["warnings"]:
+        if "layout-drift" not in gate["reasons"]:
+            gate["reasons"].append("layout-drift")
+        if "layout-drift" not in gate["soft_reasons"]:
+            gate["soft_reasons"].append("layout-drift")
+    return gate
+
+
 def structure_gate(
     structure: dict,
     coverage: float,
     canvas: dict | None = None,
     nav_expected: list[str] | None = None,
     media_targets: list[dict] | None = None,
+    crop_targets: list[dict] | None = None,
+    row_bands: list[list[int]] | None = None,
 ) -> dict:
     """结构门禁：覆盖率 + 绝对定位 + 导航完整性 + 文本/控件碰撞。
 
@@ -4693,6 +4934,11 @@ def structure_gate(
     media = media_placement_issues(structure, canvas, media_targets)
     if media["count"] and "media-placement" not in warnings:
         warnings.append("media-placement")
+    # 切片错位：只做**软扣分 + 遥测**，不进 `reasons`。crop 的合法重排（列表里
+    # 图标顺序变了、卡片间距变了）太多，当成门禁会大面积误杀。
+    crop = crop_placement_issues(structure, canvas, crop_targets, row_bands)
+    if crop["count"] and "crop-placement" not in warnings:
+        warnings.append("crop-placement")
 
     hard_reasons = [reason for reason in reasons if reason in HARD_REASONS]
     soft_reasons = [reason for reason in reasons if reason in SOFT_REASONS]
@@ -4703,6 +4949,7 @@ def structure_gate(
         "soft_reasons": soft_reasons,
         "warnings": warnings,
         "media_issues": media,
+        "crop_issues": crop,
         "absolute_ratio": round(ratio, 3),
         "absolute_elements": int(structure.get("absolute_elements") or 0),
         "visible_elements": int(structure.get("visible_elements") or 0),
@@ -4856,33 +5103,13 @@ def _generate_and_score(
     metrics = score_pair(ref_path_for(out_dir), render_png)
     coverage = text_coverage(html, pack)
     structure = info.get("structure") or {}
-    gate = structure_gate(
+    gate = gate_with_anchors(
         structure,
         coverage,
-        canvas={"width": width, "height": height},
-        nav_expected=nav_expectations(pack, _ocr_texts_for(out_dir)),
-        media_targets=(pack.get("meta") or {}).get("media_assets") or [],
-    )
-    # 锚点几何差分：REF 的 OCR 锚点 ↔ NOW 的可见文本块（确定性匹配，零 Token）
-    # 落在 logo/media/crop 框里的文本整体剔除：它们是图片像素，不是页面文本。
-    anchors = _ruler.anchor_geometry_diff(
-        _ocr_texts_for(out_dir),
-        structure.get("media_texts") or [],
         (width, height),
-        media_boxes=(pack.get("meta") or {}).get("image_asset_boxes") or [],
+        pack,
+        _ocr_texts_for(out_dir),
     )
-    gate["anchors"] = anchors
-    if anchors.get("offscreen_anchors") or _systematic_drift(anchors):
-        if "layout-drift" not in gate["warnings"]:
-            gate["warnings"].append("layout-drift")
-    # v2.1：整页系统性漂移从"只记 warning"升格为**软门禁**——不进 HARD_REASONS
-    # （陌生页全军覆没的风险太大），但要进软扣分与 Loop 的 ROI 队列，让
-    # "整块往下掉 100px"能被选优与闭环看见，而不是只躺在告警里。
-    if "layout-drift" in gate["warnings"]:
-        if "layout-drift" not in gate["reasons"]:
-            gate["reasons"].append("layout-drift")
-        if "layout-drift" not in gate["soft_reasons"]:
-            gate["soft_reasons"].append("layout-drift")
     return {
         "round": index,
         "html": str(html_path),
@@ -5036,6 +5263,25 @@ def _icon_reuse(entry: dict, assets: list[dict]) -> tuple[int, int]:
     return (used, len(names))
 
 
+def _layout_drift_penalty(median_err_px: float, flagged: bool) -> float:
+    """`layout-drift` 的扣分：从 `LAYOUT_DRIFT_MEDIAN_PX` 到 `LAYOUT_DRIFT_FULL_PX`
+    线性递增，封顶 `LAYOUT_DRIFT_PENALTY_MAX`。
+
+    固定 −2.5 的问题是"同批四稿全触发"时等于大家一起减 2.5，排序毫无区分度：
+    p5 实测 16/16 候选触发、median_err 71~225px，却被拉平成同一个分。
+    渐进之后 225px 的稿要比 71px 的多扣 1.7 分，才配得上"骨架错得更狠"。
+    判据触发但中位误差没到阈值（成片同向 >25px 那条）时，仍按起步价扣。
+    """
+    if median_err_px <= LAYOUT_DRIFT_MEDIAN_PX and not flagged:
+        return 0.0
+    span = max(1.0, LAYOUT_DRIFT_FULL_PX - LAYOUT_DRIFT_MEDIAN_PX)
+    ratio = min(1.0, max(0.0, (median_err_px - LAYOUT_DRIFT_MEDIAN_PX) / span))
+    return round(
+        LAYOUT_DRIFT_PENALTY + (LAYOUT_DRIFT_PENALTY_MAX - LAYOUT_DRIFT_PENALTY) * ratio,
+        3,
+    )
+
+
 def _pick_best(entries: list[dict], assets: list[dict] | None = None) -> tuple[dict, bool]:
     """硬失败一票否决；软失败只扣分，不再无条件压倒分数更高的候选。
 
@@ -5089,21 +5335,27 @@ def _pick_best(entries: list[dict], assets: list[dict] | None = None) -> tuple[d
         score = 0.6 * w30 + 0.4 * within15(entry)
         if best15 - within15(entry) > W15_COLLAPSE_DROP:
             score -= W15_COLLAPSE_PENALTY
-        # 媒体贴错（重贴/叠字/漂移）是"看得见的假"，一票扣分但不否决
+        # 媒体贴错（重贴/叠字/漂移）是"看得见的假"，一票扣分但不否决。
+        # v2.2 起给总量封顶：逐条 3 分在密集页会堆到 -30，把 30 分的版面差距
+        # 整个淹掉（p5 实测选了"媒体零错误但版面更差"的稿）。
         media = (entry.get("gate") or {}).get("media_issues") or {}
         issues = int(media.get("count") or 0)
-        score -= MEDIA_ISSUE_PENALTY * issues
-        # 宽高比错配：横幅/长图被拉伸进方形槽位，像素分几乎不掉但观感是假的
         aspect_issues = int((media.get("kinds") or {}).get("media-aspect") or 0)
-        score -= MEDIA_ASPECT_PENALTY * aspect_issues
+        media_penalty = MEDIA_ISSUE_PENALTY * issues + MEDIA_ASPECT_PENALTY * aspect_issues
+        score -= min(MEDIA_ISSUE_PENALTY_CAP, media_penalty)
+        # 切片错位：单条轻扣 + 总封顶，只影响选优排序，不进任何门禁。
+        crop_issues = (entry.get("gate") or {}).get("crop_issues") or {}
+        crop_count = int(crop_issues.get("count") or 0)
+        if crop_count > 0:
+            score -= min(CROP_DRIFT_PENALTY_CAP, CROP_DRIFT_PENALTY * crop_count)
         # 整页系统性漂移：中位误差超阈值（或成片同向 >25px）说明骨架错位，
         # 不是"某一行差两像素"，必须让它赢不过骨架正确的稿子。
         anchors = _anchors(entry)
         median_err = float(anchors.get("median_err_px") or 0)
-        if median_err > LAYOUT_DRIFT_MEDIAN_PX or "layout-drift" in (
-            (entry.get("gate") or {}).get("soft_reasons") or []
-        ):
-            score -= LAYOUT_DRIFT_PENALTY
+        score -= _layout_drift_penalty(
+            median_err,
+            "layout-drift" in ((entry.get("gate") or {}).get("soft_reasons") or []),
+        )
         # 弃用真实切片：同批里别人用了 8 张、这一稿一张没用 → 说明它在画纯色方块。
         if assets and best_icons:
             used, _total = _icon_reuse(entry, assets)

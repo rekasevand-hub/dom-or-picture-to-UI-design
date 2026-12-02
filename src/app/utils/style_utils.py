@@ -267,46 +267,90 @@ def parse_box_shadow(value) -> list[dict]:
 
 
 _GRADIENT_STOP_RE = re.compile(
-    r"(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\))\s*([-+]?\d*\.?\d+%)?",
+    r"(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\)|transparent)\s*([-+]?\d*\.?\d+%)?",
+    re.IGNORECASE,
+)
+#: 渐变函数头。`repeating-` 前缀保留旧行为（按单层解析），只是不再让它把整串
+#: 多图层当成一个函数体。
+_GRADIENT_FN_RE = re.compile(r"^(repeating-)?(linear|radial)-gradient\(", re.IGNORECASE)
+_RGBA_PARTS_RE = re.compile(
+    r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+%?)\s*)?\)",
+    re.IGNORECASE,
 )
 
 
-def _paint_hex(value, bg: str | None = None) -> str | None:
-    """CSS 颜色（#rgb / #rrggbb / #rrggbbaa / rgb() / rgba()）→ #RRGGBB。
+def split_css_layers(value) -> list[str]:
+    """按**顶层**逗号切分 CSS 多图层值（`background-image` / `background-size`…）。
 
-    `css_color_to_hex` 只认 rgb()/rgba()（computed style 的产物），而**手写的 CSS
-    源码**（渐变里最常见）用的是十六进制。这里补上十六进制那一半，8 位的按 alpha
-    在给定底色上合成——渐变停靠点常常带透明度。
+    括号里的逗号是函数参数（`gradient(45deg, a, b)`、`rgba(0,0,0,0)`），不能当分隔符。
+    旧实现用贪婪 `.*` 抓 `(linear|radial)-gradient\\((...)\\)`，于是
+    `linear-gradient(A), linear-gradient(B)` 会被整个塞进一个函数体：
+    两层渐变被拼成一层，`transparent` 停靠点又被丢掉，剩下的两个同色停靠点
+    就折叠成了"满盒纯色"——p4 的下拉框深灰块就是这么来的。
+    """
+    text = str(value or "")
+    layers: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            layers.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        layers.append(tail)
+    return [layer for layer in layers if layer]
+
+
+def _gradient_stop_color(value) -> tuple[str, float] | None:
+    """渐变的单个停靠点颜色 → `(css 颜色串, alpha)`。
+
+    半透明停靠点必须**保留**，不能像 `_paint_hex` 那样直接丢掉：透明端点是
+    "三角形箭头 / 渐隐遮罩" 这类写法的全部信息量，丢了就等于把两层透明三角
+    折叠成一块实心色。输出用 3/6 位十六进制（不透明）或 `rgba(...)`（带 alpha）
+    ——这两个形态 Figma 插件的 `hexToRgb()` / `cssColorAlpha()` 都认，
+    不需要动 `figma_bridge/code.js`。
     """
     text = str(value or "").strip()
-    match = re.match(r"^#([0-9a-fA-F]{3,8})$", text)
-    if not match:
-        return css_color_to_hex(text, bg=bg)
-    digits = match.group(1)
-    if len(digits) == 3:
-        digits = "".join(ch * 2 for ch in digits)
-    if len(digits) == 6:
-        return "#" + digits.lower()
-    if len(digits) == 8:
-        alpha = int(digits[6:8], 16) / 255.0
-        rgb = [int(digits[i:i + 2], 16) for i in (0, 2, 4)]
-        base = _hex_to_rgb(bg)
-        if base is not None and alpha < 0.99:
-            rgb = [
-                int(alpha * channel + (1 - alpha) * base[i] + 0.5)
-                for i, channel in enumerate(rgb)
-            ]
-        elif alpha < 0.99:
-            return None
-        return "#%02x%02x%02x" % tuple(rgb)
-    return None
+    if not text:
+        return None
+    if text.lower() == "transparent":
+        return ("rgba(0, 0, 0, 0)", 0.0)
+    hex_color = _paint_hex(text)
+    if hex_color:
+        return (hex_color, 1.0)
+    parts = _RGBA_PARTS_RE.match(text)
+    if not parts:
+        return None
+    red, green, blue = (int(round(float(parts.group(i)))) for i in (1, 2, 3))
+    raw_alpha = parts.group(4)
+    if raw_alpha is None:
+        alpha = 1.0
+    elif raw_alpha.endswith("%"):
+        alpha = float(raw_alpha[:-1]) / 100.0
+    else:
+        alpha = float(raw_alpha)
+    alpha = max(0.0, min(1.0, alpha))
+    if alpha >= 0.99:
+        return ("#%02x%02x%02x" % (red, green, blue), 1.0)
+    return ("rgba(%d, %d, %d, %.3f)" % (red, green, blue, alpha), alpha)
 
 
 def parse_css_gradient(css):
     """`linear-gradient(...)` / `radial-gradient(...)` → 结构化的渐变描述。
 
-    只做**确定性**解析：颜色 + 停靠点 + 角度，认不出来的（`repeating-`、`color-mix()`、
+    只做**确定性**解析：颜色 + 停靠点 + 角度，认不出来的（`color-mix()`、
     锥形渐变、带 `in oklch` 的插值）一律返回 None，由调用方决定退回位图或纯色。
+
+    **多图层**（`background-image: g1, g2`）只取最上面那一层（CSS 列表首项在最上），
+    层数与每层是否含透明端点写进 `layerCount` / `transparentLayers`：单色渐变表达不了
+    叠层，但调用方需要知道"这是一叠透明三角"从而别拿它铺满整个盒子。
 
     角度口径：CSS 以「向上」为 0°、顺时针为正，`cssAngle` 存这个值，SVG 按它算
     x1/y1/x2/y2 的方向向量。`angle` 是 **Figma 口径**——真机标定（2026-11-21，
@@ -314,17 +358,30 @@ def parse_css_gradient(css):
     Figma 的值是 `90 − cssAngle`。两端各拿各的，不靠各自猜。
     """
     body = str(css or "").strip()
-    match = re.search(r"(linear|radial)-gradient\((.*)\)\s*$", body, re.IGNORECASE)
-    if not match or "color-mix(" in body.lower():
+    if not body or "color-mix(" in body.lower():
         return None
-    kind = match.group(1).lower()
-    inside = match.group(2)
+    layers = split_css_layers(body)
+    gradient_layers = [layer for layer in layers if _GRADIENT_FN_RE.match(layer)]
+    if not gradient_layers:
+        return None
+    head = gradient_layers[0]
+    open_at = head.index("(")
+    close_at = head.rindex(")")
+    kind = "radial" if "radial-" in head[:open_at].lower() else "linear"
+    inside = head[open_at + 1 : close_at]
+
     stops = []
+    transparent_layers = []
+    for layer in gradient_layers:
+        layer_open, layer_close = layer.index("("), layer.rindex(")")
+        layer_inside = layer[layer_open + 1 : layer_close]
+        transparent_layers.append(_gradient_layer_has_transparent(layer_inside))
+
     for color, offset in _GRADIENT_STOP_RE.findall(inside):
-        hex_color = _paint_hex(color)
-        if not hex_color:
+        resolved = _gradient_stop_color(color)
+        if resolved is None:
             continue
-        stop = {"color": hex_color}
+        stop = {"color": resolved[0]}
         if offset:
             try:
                 stop["offset"] = round(float(offset.rstrip("%")) / 100.0, 4)
@@ -368,7 +425,96 @@ def parse_css_gradient(css):
         "stops": [stop["color"] for stop in stops],
         "detailedStops": stops,
         "css": body,
+        "layerCount": len(gradient_layers),
+        "transparentLayers": transparent_layers,
     }
+
+
+def _gradient_layer_has_transparent(inside: str) -> bool:
+    """这一层渐变里是否有"完全透明"的端点（含 `transparent` 关键字）。"""
+    for color, _offset in _GRADIENT_STOP_RE.findall(str(inside or "")):
+        resolved = _gradient_stop_color(color)
+        if resolved is not None and resolved[1] <= 0.01:
+            return True
+    return False
+
+
+#: 小尺寸背景渐变（下拉三角箭头这类）判定：显式 px 尺寸 + 不重复 + 两个方向都不
+#: 超过宿主盒子的这个比例，就当装饰。`7px 7px` 铺进 472×52 是铁证。
+DECORATIVE_GRADIENT_SIZE_RATIO = 0.35
+_PX_SIZE_RE = re.compile(r"^([\d.]+)px(?:\s+([\d.]+)px)?$", re.IGNORECASE)
+
+
+def gradient_is_decorative(
+    gradient,
+    size=None,
+    repeat=None,
+    width=None,
+    height=None,
+) -> bool:
+    """这层渐变是否只是"装饰性小图案"，不得当成整盒填充。
+
+    两条通用判据，都不看页面语义：
+    1) **显式小尺寸**：`background-size` 是 px 值、`no-repeat`，且宽高都不超过宿主盒
+       的 35%——CSS 三角箭头、勾选点、圆点这类装饰都是这么写的；
+    2) **多层全透明端点叠层**：≥2 层渐变且每层都带一个完全透明的端点。单色渐变
+       表达不了叠层，照实铺满就等于把透明区域涂成实心色（p4 深灰下拉框）。
+
+    `parse_css_gradient`、`build_style`、`visual_assets` 三处共用这一份判据，
+    避免"解析端认装饰、发射端不认"的口径分裂。
+    """
+    if not isinstance(gradient, dict):
+        return False
+    try:
+        box_w, box_h = float(width or 0), float(height or 0)
+    except (TypeError, ValueError):
+        box_w, box_h = 0.0, 0.0
+    if box_w > 0 and box_h > 0:
+        match = _PX_SIZE_RE.match(str(size or "").strip())
+        if match and "no-repeat" in str(repeat or "").lower():
+            size_w = float(match.group(1))
+            size_h = float(match.group(2) or match.group(1))
+            if (
+                size_w <= box_w * DECORATIVE_GRADIENT_SIZE_RATIO
+                and size_h <= box_h * DECORATIVE_GRADIENT_SIZE_RATIO
+            ):
+                return True
+    layers = int(gradient.get("layerCount") or 1)
+    transparent = gradient.get("transparentLayers") or []
+    return bool(
+        layers >= 2 and transparent and all(bool(flag) for flag in transparent)
+    )
+
+
+def _paint_hex(value, bg: str | None = None) -> str | None:
+    """CSS 颜色（#rgb / #rrggbb / #rrggbbaa / rgb() / rgba()）→ #RRGGBB。
+
+    `css_color_to_hex` 只认 rgb()/rgba()（computed style 的产物），而**手写的 CSS
+    源码**（渐变里最常见）用的是十六进制。这里补上十六进制那一半，8 位的按 alpha
+    在给定底色上合成——渐变停靠点常常带透明度。
+    """
+    text = str(value or "").strip()
+    match = re.match(r"^#([0-9a-fA-F]{3,8})$", text)
+    if not match:
+        return css_color_to_hex(text, bg=bg)
+    digits = match.group(1)
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    if len(digits) == 6:
+        return "#" + digits.lower()
+    if len(digits) == 8:
+        alpha = int(digits[6:8], 16) / 255.0
+        rgb = [int(digits[i:i + 2], 16) for i in (0, 2, 4)]
+        base = _hex_to_rgb(bg)
+        if base is not None and alpha < 0.99:
+            rgb = [
+                int(alpha * channel + (1 - alpha) * base[i] + 0.5)
+                for i, channel in enumerate(rgb)
+            ]
+        elif alpha < 0.99:
+            return None
+        return "#%02x%02x%02x" % tuple(rgb)
+    return None
 
 
 def build_style(
@@ -393,6 +539,9 @@ def build_style(
     borderStyle=None,
     textDecoration=None,
     bgPaint=None,
+    bg_size=None,
+    bg_repeat=None,
+    box=None,
 ) -> dict:
     """把原始 CSS 值归一成 DesignSpec style 字段（透明/缺失不写）。
 
@@ -479,6 +628,13 @@ def build_style(
     # 渐变底：纯色 fillColor 只能是近似，卡片那种大面积渐变靠它还原不了。
     # 解析失败的（锥形/重复/插值语法）不写，调用方按纯色兜底并如实记账。
     gradient = parse_css_gradient(bgPaint)
+    # 装饰性小图案（7×7 下拉三角箭头、多层透明三角）**不能**当整盒渐变：
+    # 单色渐变表达不了叠层，铺满就把透明区域涂成实心色。这里直接丢弃，
+    # 让元素只保留自己的纯色底（p4 的 #f8f8f8 + 边框）。
+    if gradient is not None:
+        width, height = (box or (0, 0))[:2]
+        if gradient_is_decorative(gradient, bg_size, bg_repeat, width, height):
+            gradient = None
     if gradient is not None:
         style["gradient"] = gradient
         if not style.get("fillColor") and gradient["stops"]:

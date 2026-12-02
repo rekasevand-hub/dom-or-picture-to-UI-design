@@ -438,10 +438,18 @@ def _cluster_boxes(boxes: list[list[int]], pad: int = PLACEHOLDER_CLUSTER_PAD) -
 
 #: 媒体贴错（重贴/叠字/漂移/出界）的 ROI 优先级：仅次于 asset-reuse(1000)。
 MEDIA_ROI_SCORE = 980
+#: 切片错位的 ROI 优先级：低于假图标(950)与压字(900)。crop 是"小图放错地方"，
+#: 像素贡献小、但肉眼一眼假；排在媒体之后，避免十几个图标把 5 个坑位占满，
+#: 把真正的骨架漂移挤出去。
+CROP_ROI_SCORE = 880
 
 
-def media_rois(issues: list[dict], canvas: tuple[int, int]) -> list[dict]:
-    """把 `media-*` 异常变成 1:1 焦点块（同一 src 的多次出现并成一块）。"""
+def media_rois(
+    issues: list[dict],
+    canvas: tuple[int, int],
+    score: float | None = None,
+) -> list[dict]:
+    """把 `media-*` / `crop-*` 异常变成 1:1 焦点块（同一 src 的多次出现并成一块）。"""
     width, height = int(canvas[0]), int(canvas[1])
     grouped: dict[str, list[dict]] = {}
     for item in issues or []:
@@ -476,9 +484,10 @@ def media_rois(issues: list[dict], canvas: tuple[int, int]) -> list[dict]:
             {
                 "reason": str(first.get("kind") or "media-issue").replace("media-", "media-"),
                 "box": box,
-                "score": MEDIA_ROI_SCORE,
+                "score": float(MEDIA_ROI_SCORE if score is None else score),
                 "src": first.get("src"),
                 "target": first.get("target"),
+                "d_center": first.get("d_center"),
                 "count": len(items),
             }
         )
@@ -896,6 +905,11 @@ def build_focus_pack(
             gate_rois(gate, canvas)
             + placeholder_rois(placeholder["items"], canvas)
             + media_rois((gate.get("media_issues") or {}).get("items") or [], canvas)
+            + media_rois(
+                (gate.get("crop_issues") or {}).get("items") or [],
+                canvas,
+                score=CROP_ROI_SCORE,
+            )
             + drift_rois(gate.get("anchors") or {}, canvas)
         )
     ]
@@ -909,7 +923,9 @@ def build_focus_pack(
         if roi_category(item.get("reason")) in cooldown
     ]
     for item in fixed:
-        if item.get("reason") in {"layout-drift"} or str(item.get("reason") or "").startswith("media-"):
+        if item.get("reason") in {"layout-drift"} or str(item.get("reason") or "").startswith(
+            ("media-", "crop-")
+        ):
             item["ref_bg"] = _median_hex(ref_path, item["box"])
             item["now_bg"] = _median_hex(render_path, item["box"])
     dynamic = diff_rois(ref_path, render_path, canvas, limit=ROI_TOP_K)
@@ -997,6 +1013,7 @@ def build_focus_pack(
         "cooled": cooled,
         "placeholder": placeholder,
         "media": gate.get("media_issues") or {"count": 0, "kinds": {}, "items": []},
+        "crop": gate.get("crop_issues") or {"count": 0, "kinds": {}, "items": []},
         "anchors": gate.get("anchors") or {},
         "overview": str(overview) if overview else None,
         "seconds": round(time.time() - started, 2),
@@ -1470,6 +1487,29 @@ def build_loop_messages(
                     ("，原图目标 %s" % target) if target else "",
                 )
             )
+
+    # 切片错位：头像/点赞/插图被贴到了别的区块。坐标必须一起给——只说"放错了"
+    # 模型只会再猜一次；给出"当前框 vs 原图框"它才能按数值挪回去。
+    crop = focus.get("crop") or {}
+    cp_items = [item for item in (crop.get("items") or []) if isinstance(item, dict)]
+    if cp_items:
+        gate_lines.append("crop_issues=%d" % int(crop.get("count") or len(cp_items)))
+        for item in cp_items[:4]:
+            target = item.get("target")
+            rules = "/".join(item.get("rules") or [])
+            gate_lines.append(
+                "  %s %s：当前 %s%s%s"
+                % (
+                    item.get("kind"),
+                    item.get("src"),
+                    item.get("box"),
+                    ("，原图目标 %s" % target) if target else "",
+                    ("，%s" % rules) if rules else "",
+                )
+            )
+        gate_lines.append(
+            "  切片是整块切下来的原图像素：只按坐标归位 + 按原图尺寸显示，不要改画、不要缩放。"
+        )
 
     history_lines: list[str] = []
     for item in history[-2:]:
@@ -2213,13 +2253,13 @@ def score_html(
     info = core.render_html(html_path, render_png, width, height, sidebar_width=sidebar_width)
     metrics = core.score_pair(core.ref_path_for(Path(out_dir)), render_png)
     coverage = core.text_coverage(body, pack)
-    gate = core.structure_gate(
+    gate = core.gate_with_anchors(
         info.get("structure") or {},
         coverage,
-        canvas={"width": width, "height": height},
-        nav_expected=nav_expected
-        if nav_expected is not None
-        else core.nav_expectations(pack, core._ocr_texts_for(Path(out_dir))),
+        (width, height),
+        pack,
+        core._ocr_texts_for(Path(out_dir)),
+        nav_expected=nav_expected,
     )
     return {
         "round": 0,

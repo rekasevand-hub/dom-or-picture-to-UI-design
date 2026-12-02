@@ -911,9 +911,15 @@ DOM_JS = r"""
       const positions = String(cs.backgroundPosition || '').split(',');
       const repeats = String(cs.backgroundRepeat || '').split(',');
       if (/gradient\(/i.test(rawBg)) {
+        // 渐变的 `background-size/position/repeat` 必须一起采：模型用
+        // `background-size:7px 7px;background-repeat:no-repeat` 画下拉三角箭头时，
+        // 只留 css 不留尺寸，下游就会把 7×7 的小三角铺成整盒实心色块（p4 深灰下拉框）。
         backgroundLayers.push({
           kind: 'gradient',
           css: rawBg.slice(0, 4000),
+          size: String(sizes[0] || 'auto').trim(),
+          position: String(positions[0] || '0% 0%').trim(),
+          repeat: String(repeats[0] || 'repeat').trim(),
         });
       }
       bgUrls.forEach((url) => {

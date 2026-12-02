@@ -5,13 +5,29 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from src.app.utils.style_utils import css_color_to_hex, parse_css_gradient
+from src.app.utils.style_utils import (
+    css_color_to_hex,
+    gradient_is_decorative,
+    parse_css_gradient,
+)
 
 VISUAL_ASSETS_SCHEMA_VERSION = "dom-visual-assets/1.0"
 _URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE)
 _GRADIENT_STOP_RE = re.compile(
-    r"(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\))\s*([-+]?\d*\.?\d+%)?",
+    r"(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\)|transparent)\s*([-+]?\d*\.?\d+%)?",
+    re.IGNORECASE,
 )
+
+
+def _decorative_gradient(
+    gradient: Mapping[str, Any] | None,
+    size: Any,
+    repeat: Any,
+    width: Any,
+    height: Any,
+) -> bool:
+    """兼容旧调用点的薄包装；判据本体在 `style_utils.gradient_is_decorative`。"""
+    return gradient_is_decorative(gradient, size, repeat, width, height)
 
 
 def _manifest_rows(manifest: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -149,6 +165,20 @@ def build_visual_assets(
                         "displayMode": "gradient-fill",
                         "gradient": gradient,
                     }
+                    if _decorative_gradient(
+                        gradient,
+                        layer.get("size"),
+                        layer.get("repeat"),
+                        node.get("w"),
+                        node.get("h"),
+                    ):
+                        # 装饰性小图案：宁可少画一个 7px 箭头，也不能拿它铺满整盒。
+                        asset["displayMode"] = "skip"
+                        asset["decorative"] = True
+                        asset["visualFallbackReason"] = "decorative-gradient"
+                asset["size"] = str(layer.get("size") or "auto")
+                asset["position"] = str(layer.get("position") or "0% 0%")
+                asset["repeat"] = str(layer.get("repeat") or "repeat")
             else:
                 source = _source_url(layer.get("source") or layer.get("url"))
                 row = manifest.get(source)

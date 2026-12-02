@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 from collections.abc import Mapping
 
 from abc import ABC, abstractmethod
@@ -169,6 +170,10 @@ def _semantic_plugin_data(spec: Mapping[str, Any]) -> dict[str, str]:
 
 class PrototypeAdapter(ABC):
     """原型工具适配器抽象基类。"""
+
+    #: 因"白底控件反证"而**保留**的白底叶子计数（v2.2）。审计用：
+    #: 熟图上应恒为 0（说明没有任何历史行为被翻转），陌生页才会 >0。
+    WHITE_LEAF_KEPT = 0
 
     # 输出端是否用"嵌套裁剪容器"表达 DesignSpec 的 clip。SVG 用
     # <g clip-path> 自己处理、保持扁平（False）；Figma 只有 frame 能裁子元素，
@@ -882,6 +887,33 @@ class PrototypeAdapter(ABC):
         return rect is not None and cls._covers(rect, page_rect)
 
     @classmethod
+    def _white_leaf_is_real_control(cls, spec: dict[str, Any]) -> bool:
+        """白叶子是不是**画出来的白底控件**，而不是透明控件的白底幻影。
+
+        幻影的特征是"什么形状都没留"：没有圆角、没有边框、也不是表单控件——
+        它只是某个透明元素拿到的 `background: #ffffff` 计算值。反过来，出现下面
+        任一确凿的形状证据，就必须把白底画出来：
+          - 圆角 ≥ 8px：胶囊搜索框、圆角卡片、chip；
+          - 显式边框：`borderWidth > 0` 且有可见边框色；
+          - DOM 的 `input` / `button`：作者显式写了不透明白底，就是他要的底。
+        p5 的紫栏搜索框（1179×58、`border-radius:29px`、`#ffffff`）就是被旧逻辑
+        当成幻影删掉，导致"桌布"直接坐在紫底上。
+        """
+        try:
+            radius = float(spec.get("borderRadius") or 0)
+        except (TypeError, ValueError):
+            radius = 0.0
+        if radius >= float(tuning.WHITE_LEAF_CONTROL_RADIUS):
+            return True
+        try:
+            border = float(spec.get("borderWidth") or 0)
+        except (TypeError, ValueError):
+            border = 0.0
+        if border > 0 and cls._parse_hex_color(spec.get("borderColor")) is not None:
+            return True
+        return str(spec.get("type") or "").strip().lower() in {"input", "button"}
+
+    @classmethod
     def _white_leaf_backing(
         cls,
         rect: tuple[int, int, int, int] | None,
@@ -896,6 +928,9 @@ class PrototypeAdapter(ABC):
         判据只有几何覆盖：**同矩形不等于同一节点**（python.org 的蓝 `html` 与白
         `body` 同矩形、却是两个节点），所以原先"完全重合即去白"那条已经不成立；
         页面背景层在记账时就被排除（见 `_is_page_backing`）。
+
+        v2.2 加了一道**形状反证**：带圆角/边框/是表单控件的白叶子是真控件，保留。
+        只有"纯白矩形、无任何形状"才继续按幻影处理——那是唯一没有反证的情形。
         """
         if rect is None or not cls._is_white_fill(spec.get("fillColor")):
             return None
@@ -904,6 +939,21 @@ class PrototypeAdapter(ABC):
                 continue
             luma = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
             if luma < tuning.DARK_LUMA and cls._covers((x, y, w, h), rect):
+                # 只有"确实落在深色衬底上"才需要形状反证：这时保留白底才是行为改变，
+                # 计数也只在这种情况下有意义（p5 紫栏搜索框就是这一支救回来的）。
+                if cls._white_leaf_is_real_control(spec):
+                    cls.WHITE_LEAF_KEPT += 1
+                    if os.environ.get("WHITE_LEAF_DEBUG"):
+                        print(
+                            "[white-leaf] kept %s %s radius=%s border=%s"
+                            % (
+                                spec.get("type"),
+                                rect,
+                                spec.get("borderRadius"),
+                                spec.get("borderWidth"),
+                            )
+                        )
+                    return None
                 return (x, y, w, h, rgb)
         return None
 
