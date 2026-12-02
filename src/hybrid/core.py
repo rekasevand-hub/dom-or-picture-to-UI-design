@@ -3851,16 +3851,21 @@ STRUCTURE_JS = """(cfg) => {
   }
   // `assets/crop_*` 是"整块切下来的图标/插图"，位置错了就是"头像跑到别人卡片里"。
   // 这类错位在像素分上只掉一点点（小图只占几十像素），但肉眼一眼假，必须单独锚定。
+  // v2.3：把 `assets/brand_logo.png` 这类**非 media 的整图素材**也一起采集。
+  // 它们多数没有真值框（不做漂移判定），但"当前渲染框"是闭环判断"这张图是不是
+  // 摆错了/超尺寸了"的唯一依据——p5 的 logo 被渲染成 416×110 占满顶栏就是靠它发现。
   const cropImages = [];
-  for (const el of document.querySelectorAll('img[src*="assets/crop_"]')) {
+  for (const el of document.querySelectorAll('img[src*="assets/"]')) {
+    const rawEl = el.getAttribute('src') || '';
+    if (rawEl.indexOf('assets/media_') >= 0) continue;   // media 走 media_images
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) continue;
-    const raw = el.getAttribute('src') || '';
-    const at = raw.indexOf('assets/');
-    const key = at >= 0 ? raw.slice(at, at + raw.indexOf('.png', at) + 4 - at) : raw;
+    const at = rawEl.indexOf('assets/');
+    const key = at >= 0 ? rawEl.slice(at, at + rawEl.indexOf('.png', at) + 4 - at) : rawEl;
     cropImages.push({
       src: key,
       box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+      natural: [el.naturalWidth || 0, el.naturalHeight || 0],
     });
   }
   // 可见文本块（给 media-overlap 判"压住正文"、给锚点差分当 NOW 侧真值用）
@@ -5870,6 +5875,7 @@ def _loop_phase(
     stream: bool = True,
     loop_routes: list[dict] | None = None,
     escalation_route: dict | None = None,
+    recrop=None,
 ) -> dict:
     """把 Round 1 胜出稿交给多轮自主闭环，并把结果并回 composition。
 
@@ -5920,6 +5926,7 @@ def _loop_phase(
         stream=stream,
         loop_routes=loop_routes,
         escalation_route=escalation_route,
+        recrop=recrop,
     )
 
     final = result["final"]

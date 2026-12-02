@@ -26,12 +26,16 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
+import os
 import re
+import shutil
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -1130,12 +1134,18 @@ def parse_patches(raw: str) -> tuple[list[dict], str]:
         if not isinstance(item, dict):
             continue
         op = str(item.get("op") or "").strip().lower()
-        if op not in {"replace_html", "replace_css", "append_css"}:
+        if op not in {"replace_html", "replace_css", "append_css"} | RECROP_OPS:
             cleaned.append({"op": op or "?", "_invalid": "unsupported-op"})
             continue
         entry = {"op": op}
         if op == "append_css":
             entry["css"] = str(item.get("css") or "")
+        elif op == "re_crop_asset":
+            entry["asset"] = str(item.get("asset") or "")
+            entry["box"] = item.get("box")
+        elif op == "crop_from_ref":
+            entry["name"] = str(item.get("name") or "")
+            entry["box"] = item.get("box")
         else:
             entry["find"] = str(item.get("find") or "")
             entry["replace"] = str(item.get("replace") or "")
@@ -1191,6 +1201,305 @@ def _count_occurrences(haystack: str, needle: str) -> int:
     if not needle:
         return 0
     return haystack.count(needle)
+
+
+# ── 组件 2b：原图重裁（v2.3.0） ─────────────────────────────────────────────
+#
+# 上游 CV 切图是**一次性**的：切偏了（Logo 只剩半条、图标粘到邻图、刻度被切掉）
+# 闭环保姆级修不了——它能改 HTML/CSS，却动不了 PNG 本身。于是模型只能干看着一张
+# 错图反复贴，或者干脆改画成色块（更糟）。
+#
+# 两个确定性工具把"重裁"变成一次可验证的手术：
+#   re_crop_asset  用原图坐标覆盖**已有**切片；
+#   crop_from_ref  从原图新裁一块上游漏掉的素材。
+#
+# 红线：只重裁，不改上游 CV 的任何阈值/分段/常数；`_pick_best` 的惩罚权重也不动。
+
+
+@dataclass(frozen=True)
+class RecropConfig:
+    """原图重裁的可调边界（唯一来源，不散落魔数）。
+
+    下一版 `v2.4.0` 会把它并入全局 `TuningProfile`，所以这里刻意做成
+    「纯数据 + 默认值 + 可外部注入」的形态，任何调用方都能整体替换一份。
+    """
+
+    #: 任一边小于它就算退化切片（图标最小实用尺寸；再小在 2544 宽的画布上看不出内容）。
+    min_side_px: int = 16
+    #: 宽**且**高都超过画布的该比例 → 判定为"贴整屏截图"作弊，直接拒。
+    max_canvas_ratio: float = 0.95
+    #: 单轮最多执行几条重裁（一轮里连改两张图已经够多了，再多就是重画）。
+    max_ops_per_round: int = 2
+    #: 整次闭环累计上限：防止十几轮下来把 assets 改得面目全非。
+    max_total_ops: int = 6
+    #: 是否允许 `crop_from_ref`（新裁素材）。只允许改已有切片时置 False。
+    allow_new_crop: bool = True
+
+    @classmethod
+    def from_mapping(cls, data: dict | None) -> "RecropConfig":
+        """从配置字典构造；未知键忽略，缺省用默认值（版本升级时的前向兼容）。"""
+        if not isinstance(data, dict):
+            return cls()
+        allowed = {field: data[field] for field in cls.__dataclass_fields__ if field in data}
+        return cls(**allowed)
+
+    def clamped_box(self, box, canvas: tuple[int, int]) -> list[int] | None:
+        """把 `[x, y, w, h]` 钳进画布；非 4 整数返回 None。
+
+        钳位按**边**做（左/上/右/下各自裁），不是"把原点挪进画布再把宽高照抄"——
+        后者会让越界框悄悄变大，切出比模型要求更大的区域。
+        """
+        if not (isinstance(box, (list, tuple)) and len(box) == 4):
+            return None
+        try:
+            x, y, w, h = (int(round(float(v))) for v in box)
+        except (TypeError, ValueError):
+            return None
+        width, height = int(canvas[0]), int(canvas[1])
+        left = max(0, min(x, width))
+        top = max(0, min(y, height))
+        right = max(0, min(x + w, width))
+        bottom = max(0, min(y + h, height))
+        if right - left <= 0 or bottom - top <= 0:
+            return None
+        return [left, top, right - left, bottom - top]
+
+    def rejects(self, box: list[int], canvas: tuple[int, int]) -> str | None:
+        """几何硬阀：返回拒收原因，通过返回 None。"""
+        if min(box[2], box[3]) < int(self.min_side_px):
+            return "too-small"
+        width, height = int(canvas[0]), int(canvas[1])
+        if (
+            box[2] >= width * float(self.max_canvas_ratio)
+            and box[3] >= height * float(self.max_canvas_ratio)
+        ):
+            return "canvas-screenshot"
+        return None
+
+
+#: `re_crop_asset` 只允许覆盖当前任务 `assets/` 下的 png：单段、无 `..`、无绝对路径。
+_ASSET_PATH_RE = re.compile(r"^assets/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.png$")
+#: `crop_from_ref` 的 `name` 白名单：落盘为 `assets/loop_<name>.png`，防路径穿越。
+_NEW_CROP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+RECROP_OPS = frozenset({"re_crop_asset", "crop_from_ref"})
+
+
+def _safe_asset_name(asset: object, assets_dir: Path) -> str | None:
+    """`assets/xxx.png` → `xxx.png`；不合法或文件不存在返回 None。"""
+    path = str(asset or "").strip().replace("\\", "/")
+    if "/./" in path or ".." in path:
+        return None
+    if not _ASSET_PATH_RE.match(path):
+        return None
+    name = path.split("/", 1)[1]
+    if not (Path(assets_dir) / name).is_file():
+        return None
+    return name
+
+
+def plan_recrop_ops(
+    ops: list[dict],
+    *,
+    canvas: tuple[int, int],
+    assets_dir: Path,
+    config: RecropConfig | None = None,
+    remaining_total: int | None = None,
+) -> dict:
+    """把 recrop 指令校验成**可执行动作表**（不落盘）。
+
+    返回 `{"actions": [...], "rejected": [...], "used": n}`：
+    - `actions`：`{op, target, box, prev_box, applied: False}`，`target` 是纯文件名；
+    - `rejected`：`{index, op, reason, ...}`，与 HTML patch 的拒收同形。
+
+    所有拒绝理由都是确定性的，不看页面语义：路径不合法 / 文件不存在 / 坐标非法 /
+    退化过小 / 整屏作弊 / 单轮或累计配额。
+    """
+    cfg = config or RecropConfig()
+    assets_dir = Path(assets_dir)
+    budget = int(cfg.max_ops_per_round if remaining_total is None else remaining_total)
+    budget = min(budget, int(cfg.max_ops_per_round))
+    actions: list[dict] = []
+    rejected: list[dict] = []
+    for index, item in enumerate(ops or []):
+        op = str(item.get("op") or "").strip().lower()
+        if op not in RECROP_OPS:
+            continue
+        base = {"index": index, "op": op}
+        if len(actions) >= budget:
+            rejected.append({**base, "reason": "quota"})
+            continue
+        box = cfg.clamped_box(item.get("box"), canvas)
+        if box is None:
+            rejected.append({**base, "reason": "bad-box"})
+            continue
+        reason = cfg.rejects(box, canvas)
+        if reason:
+            rejected.append({**base, "reason": reason, "box": box})
+            continue
+        if op == "re_crop_asset":
+            name = _safe_asset_name(item.get("asset"), assets_dir)
+            if name is None:
+                rejected.append(
+                    {**base, "reason": "asset-not-allowed", "asset": str(item.get("asset") or "")[:64]}
+                )
+                continue
+            actions.append(
+                {"op": op, "target": name, "box": box, "prev_box": None, "applied": False}
+            )
+            continue
+        # crop_from_ref
+        if not cfg.allow_new_crop:
+            rejected.append({**base, "reason": "new-crop-disabled"})
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        if not _NEW_CROP_NAME_RE.match(raw_name):
+            rejected.append({**base, "reason": "bad-name", "name": raw_name[:40]})
+            continue
+        target = "loop_%s.png" % raw_name
+        if (assets_dir / target).exists():
+            rejected.append({**base, "reason": "name-taken", "target": target})
+            continue
+        actions.append(
+            {"op": op, "target": target, "box": box, "prev_box": None, "applied": False}
+        )
+    return {"actions": actions, "rejected": rejected, "used": len(actions)}
+
+
+def apply_recrop_actions(
+    actions: list[dict],
+    *,
+    ref_img,
+    assets_dir: Path,
+    canvas: tuple[int, int],
+) -> list[dict]:
+    """按动作表从原图裁剪并写盘（`assets_dir` 可以是最进沙箱）。
+
+    返回与 `actions` 同序的结果行：`{op, target, box, prev_box, applied, bytes, sha256}`。
+    `prev_box` 由调用方在写盘前补（这里只管切片本身）。
+    """
+    assets_dir = Path(assets_dir)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    results: list[dict] = []
+    for action in actions:
+        x, y, w, h = action["box"]
+        row = {
+            "op": action["op"],
+            "target": action["target"],
+            "box": list(action["box"]),
+            "prev_box": action.get("prev_box"),
+            "applied": False,
+        }
+        try:
+            crop = ref_img[int(y) : int(y) + int(h), int(x) : int(x) + int(w)]
+            if crop is None or crop.size == 0:
+                row["reason"] = "empty-crop"
+                results.append(row)
+                continue
+            target = assets_dir / action["target"]
+            imwrite_unicode(target, crop)
+            payload = target.read_bytes()
+            row.update(
+                {
+                    "applied": True,
+                    "bytes": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 单条裁图失败不该炸整轮
+            row["reason"] = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+        results.append(row)
+    return results
+
+
+def recrop_pack(pack: dict, results: list[dict]) -> dict:
+    """把重裁结果写进 pack 的资产真值框，供后续轮次的 `media-drift / crop-drift` 校验。
+
+    三处必须同步，否则下一轮会拿旧框判"漂移"从而误报：
+    - `assets[i].box`（crop-drift 的目标来源）；
+    - `meta.image_asset_boxes`（按 assets 顺序对齐的裸框列表）；
+    - `meta.media_assets[i].box`（media-drift 的目标来源）。
+    """
+    updated = json.loads(json.dumps(pack))
+    assets = updated.get("assets") or []
+    meta = updated.setdefault("meta", {})
+    boxes = meta.get("image_asset_boxes") or []
+    media = meta.get("media_assets") or []
+    for row in results:
+        if not row.get("applied"):
+            continue
+        path = "assets/%s" % row["target"]
+        box = list(row["box"])
+        hit = False
+        for index, asset in enumerate(assets):
+            if str(asset.get("path") or "") != path:
+                continue
+            asset["box"] = box
+            if index < len(boxes):
+                boxes[index] = box
+            hit = True
+            break
+        for item in media:
+            if str(item.get("path") or "") == path:
+                item["box"] = box
+        if not hit:
+            # 新裁素材：补进资产清单，后续轮次才能对它做 crop-drift 校验
+            assets.append({"path": path, "kind": "loop-asset", "box": box})
+            boxes.append(box)
+    return updated
+
+
+def _sandbox_dir(out_dir: Path, index: int, tag: str) -> Path:
+    return Path(out_dir) / ("_sandbox_r%d_%s" % (index, tag))
+
+
+def prepare_sandbox(out_dir: Path, index: int, tag: str) -> Path:
+    """为含重裁的候选建独立资产沙箱（HTML/pack/ocr 都拷进去）。
+
+    双路并发时两个候选会各写各的 `assets/`：原地覆写同一个目录会产生写竞争，
+    渲染出来的图可能一半是旧字节一半是新字节，分数不可复现。
+    """
+    out_dir = Path(out_dir)
+    sandbox = _sandbox_dir(out_dir, index, tag)
+    if sandbox.exists():
+        shutil.rmtree(sandbox)
+    sandbox.mkdir(parents=True)
+    src_assets = out_dir / "assets"
+    if src_assets.is_dir():
+        shutil.copytree(src_assets, sandbox / "assets")
+    for name in ("grounding_pack.json", "ocr_truth.json"):
+        src = out_dir / name
+        if src.is_file():
+            (sandbox / name).write_bytes(src.read_bytes())
+    return sandbox
+
+
+def commit_sandbox_assets(sandbox: Path, out_dir: Path, targets: list[str]) -> list[str]:
+    """把胜出候选的资产变更**原子**写回主目录（临时文件 + `os.replace`）。
+
+    只提交本轮真正改过的文件：沙箱里为渲染完整而拷贝的其他资产不动，
+    `loop_*.png` 孤儿（候选没被采纳的）也不会被带回来。
+    """
+    sandbox_assets = Path(sandbox) / "assets"
+    out_assets = Path(out_dir) / "assets"
+    out_assets.mkdir(parents=True, exist_ok=True)
+    committed: list[str] = []
+    for name in targets:
+        src = sandbox_assets / name
+        if not src.is_file():
+            continue
+        dst = out_assets / name
+        tmp = dst.with_name(dst.name + ".loop-tmp")
+        tmp.write_bytes(src.read_bytes())
+        os.replace(tmp, dst)
+        committed.append(name)
+    return committed
+
+
+def drop_sandbox(sandbox: Path | None) -> None:
+    """回滚：连目录一起删。主目录从未被写过，PNG 字节天然 100% 还原。"""
+    if sandbox is None:
+        return
+    shutil.rmtree(Path(sandbox), ignore_errors=True)
 
 
 def apply_patches(html: str, ops: list[dict]) -> dict:
@@ -1292,6 +1601,11 @@ _LOOP_RULES = """\
   形态与颜色贴合的 inline `<svg>`。但**真正的复选框一个都不许动**——邮件列表勾选列在原图里
   本来就是空框，把空框换成 svg 对勾会让"已读/未读"语义整个反掉。
 - 同一个 `assets/…` 图片路径全页只许用一次。
+- **切片内容错了 ≠ 摆错位置**，两类修法完全不同：
+  - 位置/尺寸不对（内容是对的）→ 调 `<img>` 的 width/height 或外层布局；
+  - 内容本身不对（`kind=logo` 的素材显示成公告条/广告，或某张切片在原图同一位置
+    明显是别的东西）→ 必须 `re_crop_asset` 按参考图里的真实矩形重裁。
+    **只改尺寸永远不会让内容变对**，这是本版新增工具存在的唯一理由。
 - `media_issues` 里的每一张 `media_*.png` 都要回到"原图目标框"的位置与尺寸，
   **每张全页只许出现一次**，也不许压住任何文字；宁可缩小几个像素，也不要贴第二份。
 - 图表切片**只能回到它所属的那张卡片**（A 卡的图贴到 B 卡＝序列对不上，比缺图更糟）；
@@ -1319,10 +1633,32 @@ _LOOP_RULES = """\
   "patches": [
     {{"op": "replace_html", "find": "<唯一精确的原文片段>", "replace": "<新片段>"}},
     {{"op": "replace_css", "find": ".card .ico{{width:24px}}", "replace": ".card .ico{{width:24px;height:24px}}"}},
-    {{"op": "append_css", "css": ".badge{{box-shadow:inset 0 0 0 2px #fff}}"}}
+    {{"op": "append_css", "css": ".badge{{box-shadow:inset 0 0 0 2px #fff}}"}},
+    {{"op": "re_crop_asset", "asset": "assets/brand_logo.png", "box": [22, 99, 130, 60]}},
+    {{"op": "crop_from_ref", "name": "temu_logo", "box": [22, 99, 130, 60]}}
   ]
 }}
 ```
+
+## 原图重裁工具（只有当切片**本身**是错的才用）
+对照切图带 **100px 网格与边缘坐标**，可以直接读出原图里那块内容的 `[x, y, w, h]`。
+若你发现某张 `<img>` 的内容**本身切错了**，用下面两个指令重裁，比改 CSS 有用得多：
+
+- `{{"op": "re_crop_asset", "asset": "assets/<已有文件名>.png", "box": [x, y, w, h]}}`
+  用**原图坐标**重新裁剪并覆盖这张已有切片。典型场景：Logo 只切到半条 / 图标粘到了
+  旁边卡片 / 切片把刻度或文字切掉了一截 / 切进来的是一条纯色边。
+- `{{"op": "crop_from_ref", "name": "<英文短名>", "box": [x, y, w, h]}}`
+  从原图**新裁**一块上游漏掉的素材，落盘为 `assets/loop_<短名>.png`；同一轮里
+  可以用 `replace_html` 把它贴进去：`<img src="assets/loop_<短名>.png" width=… height=…>`。
+
+**什么时候才用**：只在这张图的内容确实错了、而页面上又必须显示这块真实像素时。
+**什么时候不许用**：
+- 不许拿裁图替代可编辑的 HTML 文本 / 表格 / 纯 CSS 按钮——那本来就该用代码画；
+- 不许为了"更像"把一整块版面裁成大图贴上去（会按整屏截图拒收）；
+- 单轮最多 2 条、全局最多 6 条，超出的会被直接拒收；
+- `[x, y, w, h]` 是**原图绝对像素**，任一边小于 16px 会被判退化拒收。
+- 覆盖已有切片后，**同一轮不要再写 `<img>` 的 width/height 去改它的显示尺寸**：
+  切片已经是 1:1 像素，按原尺寸贴回原位即可。
 
 `find` 必须是**下面那份源码里逐字出现**的片段（含空白与属性顺序），且全篇**恰好一次**。
 出现 0 次或多次，该条会被丢弃并记进下一轮提示词——所以宁可复制长一点的片段，
@@ -1337,7 +1673,6 @@ _LOOP_RULES = """\
 #: 截断处会显式标注，模型就不会在看不见的区域乱写 patch。
 LOOP_SOURCE_MAX_CHARS = 60000
 
-
 def _source_block(html: str, limit: int = LOOP_SOURCE_MAX_CHARS) -> str:
     text = str(html or "")
     if len(text) <= limit:
@@ -1348,6 +1683,36 @@ def _source_block(html: str, limit: int = LOOP_SOURCE_MAX_CHARS) -> str:
         + "\n<!-- … 中间省略 %d 字符（不要在这段范围内写 patch）… -->\n" % (len(text) - limit)
         + text[-keep_tail:]
     )
+
+
+def asset_inventory_lines(pack: dict, limit: int = 14) -> list[str]:
+    """素材清单：文件名 + 类型 + 原图真值框 + 声明尺寸。
+
+    模型能看见 `<img src="assets/…">`，但看不见"这张图**应该**来自原图哪一块"。
+    p5 活靶实测：模型诊断出了「品牌位不是 TEMU logo」，却因为不知道
+    `brand_logo.png` 该对应原图哪个矩形，只能去改 HTML 尺寸——素材本身仍是错的。
+    """
+    rows: list[str] = []
+    for asset in pack.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        path = str(asset.get("path") or "")
+        if not path.startswith("assets/"):
+            continue
+        kind = str(asset.get("kind") or "asset")
+        if kind == "media":
+            continue  # media 有自己的 media_issues 段，别在这里重复
+        box = asset.get("box")
+        size = "%d×%d" % (int(asset.get("width") or 0), int(asset.get("height") or 0))
+        where = (
+            "原图框=(%d,%d,%d,%d)" % tuple(int(v) for v in box)
+            if isinstance(box, list) and len(box) == 4
+            else "原图框未知（看参考图定位）"
+        )
+        rows.append("- `%s`  kind=%s  %s  %s" % (path, kind, size, where))
+        if len(rows) >= limit:
+            break
+    return rows
 
 
 def build_loop_messages(
@@ -1529,9 +1894,18 @@ def build_loop_messages(
     icon_assets = [
         item
         for item in (pack.get("assets") or [])
-        if str(item.get("kind") or "") in ("icon", "illustration") and item.get("path")
+        # logo 也要在这里露面：p5 的 `brand_logo.png` 切成了黑色公告条，
+        # 不给它一行清单，模型只会去改 `<img>` 的宽度，不会想到重裁素材。
+        if str(item.get("kind") or "") in ("icon", "illustration", "logo")
+        and item.get("path")
     ]
     if icon_assets:
+        # 当前渲染框：判断"这张图摆错地方/被拉成整屏"的唯一硬依据
+        rendered_boxes = {
+            str(row.get("src") or ""): row.get("box")
+            for row in ((best.get("structure") or {}).get("crop_images") or [])
+            if isinstance(row, dict)
+        }
         icon_lines = []
         for item in icon_assets[:12]:
             box = item.get("box") or []
@@ -1540,6 +1914,9 @@ def build_loop_messages(
                 if isinstance(box, list) and len(box) == 4
                 else "  " + str(item.get("placement") or "")
             )
+            rendered = rendered_boxes.get(str(item.get("path") or ""))
+            if isinstance(rendered, list) and len(rendered) == 4:
+                where += "  当前渲染框=(%d,%d,%d,%d)" % tuple(int(v) for v in rendered)
             if item.get("baked_badges"):
                 where += "  badge=%s(切片自带，勿重画)" % "/".join(item["baked_badges"])
             icon_lines.append(
@@ -1557,6 +1934,9 @@ def build_loop_messages(
             + "\n".join(icon_lines)
             + "\n修复图标时**先用这些 `<img>`**，不要重画；`src` 写全 `assets/…` 路径，"
             "尺寸按上面的宽高。"
+            "\n**如果某张切片的内容本身就是错的**（logo 切成了公告条、图标切到了邻图、"
+            "刻度被切掉），先 `re_crop_asset` 按上面给的原图框重裁，再去调 `<img>` 尺寸；"
+            "只改尺寸不会让内容变对。"
         )
 
     if ph_items:
@@ -2402,6 +2782,7 @@ def run_loop(
     stream: bool = True,
     loop_routes: list[dict] | None = None,
     escalation_route: dict | None = None,
+    recrop: RecropConfig | None = None,
 ) -> dict:
     """从一份已打分的 Round 1 稿出发，跑 N 轮"诊断 → 手术 → 验收"。
 
@@ -2410,6 +2791,9 @@ def run_loop(
     """
     out_dir = Path(out_dir)
     ref_path = core.ref_path_for(out_dir)
+    recrop_cfg = recrop or RecropConfig()
+    recrop_used = 0
+    recrop_total = int(recrop_cfg.max_total_ops)
     best = dict(baseline)
     best["html_text"] = Path(best["html"]).read_text(encoding="utf-8")
     if not best.get("inline_svg"):
@@ -2502,9 +2886,33 @@ def run_loop(
                 continue
             r, u, i = payload[0], payload[1], payload[2]
             o, pe = parse_patches(r)
+            html_ops = [item for item in o if str(item.get("op")) not in RECROP_OPS]
+            recrop_ops = [item for item in o if str(item.get("op")) in RECROP_OPS]
+            recrop = plan_recrop_ops(
+                recrop_ops,
+                canvas=(width, height),
+                assets_dir=out_dir / "assets",
+                config=recrop_cfg,
+                remaining_total=max(0, recrop_total - recrop_used),
+            )
+            plan_pack = pack
+            plan_out = out_dir
+            sandbox: Path | None = None
+            recrop_results: list[dict] = []
+            if recrop["actions"]:
+                # 含重裁的候选一律进独立沙箱：双路并发不能同时原地覆写 assets/
+                sandbox = prepare_sandbox(out_dir, index, tag)
+                recrop_results = apply_recrop_actions(
+                    recrop["actions"],
+                    ref_img=imread_cached(ref_path),
+                    assets_dir=sandbox / "assets",
+                    canvas=(width, height),
+                )
+                plan_pack = recrop_pack(pack, recrop_results)
+                plan_out = sandbox
             ah = (
-                apply_patches(best["html_text"], o)
-                if o
+                apply_patches(best["html_text"], html_ops)
+                if html_ops
                 else {"applied": [], "rejected": [], "unit_fixes": 0}
             )
             plans.append(
@@ -2517,19 +2925,24 @@ def run_loop(
                     "parse_error": pe,
                     "applied": ah,
                     "candidate": None,
+                    "out_dir": plan_out,
+                    "pack": plan_pack,
+                    "sandbox": sandbox,
+                    "recrop": recrop,
+                    "recrop_results": recrop_results,
                 }
             )
         if len(plans) > 1:
             for plan in plans:
-                if not plan["applied"]["applied"]:
+                if not plan["applied"]["applied"] and not plan.get("recrop_results"):
                     continue
                 cand = score_html(
-                    plan["applied"]["html"],
-                    out_dir=out_dir,
+                    plan["applied"]["html"] or best["html_text"],
+                    out_dir=plan["out_dir"],
                     label="loop_r%d_%s" % (index, plan["tag"]),
                     width=width,
                     height=height,
-                    pack=pack,
+                    pack=plan["pack"],
                     background=background,
                     nav_expected=nav_expected,
                     cfg=cfg,
@@ -2587,6 +3000,11 @@ def run_loop(
                     structure_info=plan["structure"],
                 )
             chosen = _choose_plan(plans)
+            # 落选的候选连沙箱一起丢：它的 loop_*.png 不能留在主目录变成孤儿
+            for plan in plans:
+                if plan is not chosen and plan.get("sandbox"):
+                    drop_sandbox(plan["sandbox"])
+                    plan["sandbox"] = None
             entry_alt = {
                 "picked": chosen["tag"],
                 "main_model": (call_info or {}).get("model"),
@@ -2628,7 +3046,11 @@ def run_loop(
         vlm_seconds = round(time.time() - vlm_started, 2)
         diagnosis = parse_diagnosis(raw)
         if not applied_html.get("applied"):
-            applied_html = apply_patches(best["html_text"], ops)
+            # 重裁指令不走 HTML patch，纯 recrop 轮次也要能进打分
+            applied_html = apply_patches(
+                best["html_text"],
+                [item for item in ops if str(item.get("op")) not in RECROP_OPS],
+            )
 
         entry: dict[str, Any] = {
             "round": index,
@@ -2672,8 +3094,35 @@ def run_loop(
             }
         if empty_retries:
             entry["empty_retries"] = int(empty_retries)
+        # 重裁留痕：操作、目标文件、前后框、状态（拒收的在 plan_recrop 里已判定）
+        recrop_trace = [
+            {
+                "op": row.get("op"),
+                "target": row.get("target"),
+                "box": row.get("box"),
+                "prev_box": row.get("prev_box"),
+                "status": "pending" if row.get("applied") else "rejected",
+                "sha256": row.get("sha256"),
+                "reason": row.get("reason"),
+            }
+            for row in (chosen.get("recrop_results") or [])
+        ]
+        recrop_trace.extend(
+            {
+                "op": item.get("op"),
+                "target": item.get("target") or item.get("asset") or item.get("name"),
+                "box": item.get("box"),
+                "prev_box": None,
+                "status": "rejected",
+                "reason": item.get("reason"),
+            }
+            for item in ((chosen.get("recrop") or {}).get("rejected") or [])
+        )
+        if recrop_trace:
+            entry["recrop_ops"] = recrop_trace
 
-        if parse_error or not applied_html["applied"]:
+        recrop_applied = bool(chosen.get("recrop_results"))
+        if parse_error or (not applied_html["applied"] and not recrop_applied):
             detail = parse_error or "没有一条 patch 通过严格匹配"
             if empty_round:
                 detail = "空输出（已自动重试 %d 次）" % empty_retries
@@ -2683,6 +3132,10 @@ def run_loop(
                 "detail": detail,
                 "deltas": {},
             }
+            for row in recrop_trace:
+                if row["status"] == "pending":
+                    row["status"] = "rolled-back"
+            drop_sandbox(chosen.get("sandbox"))
             entry["seconds"] = round(time.time() - round_started, 2)
             trace.append(entry)
             history.append(
@@ -2714,12 +3167,12 @@ def run_loop(
             candidate = prebuilt
         else:
             candidate = score_html(
-                applied_html["html"],
-                out_dir=out_dir,
+                applied_html["html"] or best["html_text"],
+                out_dir=chosen.get("out_dir") or out_dir,
                 label="loop_r%d" % index,
                 width=width,
                 height=height,
-                pack=pack,
+                pack=chosen.get("pack") or pack,
                 background=background,
                 nav_expected=nav_expected,
                 cfg=cfg,
@@ -2898,6 +3351,20 @@ def run_loop(
         if decision["accept"]:
             accepted_rounds += 1
             patience = 0
+            if recrop_applied:
+                # 只有胜出且被采纳的候选才把资产变更写回主目录：
+                # 输掉的那一路连字节都没碰过主目录（沙箱隔离），天然无副作用。
+                committed = commit_sandbox_assets(
+                    chosen["sandbox"],
+                    out_dir,
+                    [row["target"] for row in chosen["recrop_results"] if row.get("applied")],
+                )
+                recrop_used += len(committed)
+                # 同步真值框，否则下一轮 media-drift / crop-drift 会拿旧框误报
+                pack = recrop_pack(pack, chosen["recrop_results"])
+                for row in recrop_trace:
+                    if row["status"] == "pending":
+                        row["status"] = "accepted"
             best = candidate
             cooldown = set()
             history.append(
@@ -2905,6 +3372,12 @@ def run_loop(
             )
         else:
             patience += 1
+            if recrop_applied:
+                # 回滚：删沙箱即可，主目录从未被写，旧 PNG 字节 100% 还原
+                drop_sandbox(chosen.get("sandbox"))
+                for row in recrop_trace:
+                    if row["status"] == "pending":
+                        row["status"] = "rolled-back"
             if should_escalate(patience, bool(escalation_route), escalated_once):
                 escalated_once = True
                 escalate_next = True
