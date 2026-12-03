@@ -329,3 +329,97 @@ def test_loop_prompt_documents_recrop_tools():
     assert "crop_from_ref" in text
     assert "assets/loop_<短名>.png" in text
     assert "只改尺寸永远不会让内容变对" in text
+
+
+# ── asset-content 传感器 ─────────────────────────────────────────────────
+
+
+def _sensor_images() -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    """构造 ref / cur：一块彩色 logo 区域 + 一条会平移的图标。
+
+    - (10,10,60,40)：ref 是四色块，cur 换成灰白条纹 → 内容确实不同（应命中）
+    - (100,10,40,30)：cur 相对 ref 整体右移 12px → 只是排版偏移（不应命中）
+    """
+    ref = np.full((120, 220, 3), 245, np.uint8)
+    ref[10:50, 10:70] = (255, 140, 0)          # 橙色 logo
+    ref[10:50, 10:40] = (40, 40, 200)          # 左半蓝
+    ref[10:40, 100:140] = (20, 160, 60)        # 绿色图标
+
+    cur = ref.copy()
+    cur[10:50, 10:70] = (230, 230, 230)        # 内容被换成灰条
+    cur[10:50, 10:70:6] = (30, 30, 30)
+    cur[10:40, 100:140] = 245                  # 先擦掉
+    cur[10:40, 112:152] = (20, 160, 60)        # 右移 12px 重画
+
+    boxes = [
+        {"src": "assets/brand_logo.png", "box": [10, 10, 60, 40], "target": [10, 10, 60, 40]},
+        {"src": "assets/crop_9.png", "box": [100, 10, 40, 30], "target": [100, 10, 40, 30]},
+    ]
+    return ref, cur, boxes
+
+
+def test_asset_content_flags_recropped_png():
+    ref, cur, boxes = _sensor_images()
+    rows = loop.asset_content_mismatches(
+        {"asset_boxes": boxes}, ref, cur, (220, 120)
+    )
+    assert [row["src"] for row in rows] == ["assets/brand_logo.png"]
+    assert rows[0]["content_diff"] > loop.RecropConfig().content_mismatch_min_diff
+    assert rows[0]["orig_box"] == [10, 10, 60, 40]
+    # ROI 要外扩，方便模型照着网格读坐标
+    assert rows[0]["box"][2] > 60 and rows[0]["box"][3] > 40
+
+
+def test_asset_content_ignores_small_css_shift():
+    """只偏移 12px（< 容忍 16px）的正常图标不能报内容错。"""
+    ref, cur, boxes = _sensor_images()
+    rows = loop.asset_content_mismatches(
+        {"asset_boxes": [boxes[1]]}, ref, cur, (220, 120)
+    )
+    assert rows == []
+
+
+def test_asset_content_config_can_tighten_tolerance():
+    """把容忍降到 4px 后，同一个 12px 偏移会被判成内容错——参数确实在生效。"""
+    ref, cur, boxes = _sensor_images()
+    cfg = loop.RecropConfig(content_shift_tolerance_px=4)
+    rows = loop.asset_content_mismatches(
+        {"asset_boxes": [boxes[1]]}, ref, cur, (220, 120), config=cfg
+    )
+    assert [row["src"] for row in rows] == ["assets/crop_9.png"]
+
+
+def test_asset_content_roi_score_sits_between_crop_and_placeholder():
+    cfg = loop.RecropConfig()
+    assert loop.CROP_ROI_SCORE < cfg.content_roi_score < 950
+    assert 900 <= cfg.content_roi_score <= 950
+
+
+def test_recrop_config_new_fields_default_and_override():
+    cfg = loop.RecropConfig()
+    assert cfg.content_shift_tolerance_px == 16
+    assert cfg.content_mismatch_min_diff == 32.0
+    custom = loop.RecropConfig.from_mapping(
+        {"content_mismatch_min_diff": 48, "content_roi_score": 940}
+    )
+    assert custom.content_mismatch_min_diff == 48
+    assert custom.content_roi_score == 940
+    assert custom.content_shift_tolerance_px == 16
+
+
+def test_asset_content_rois_sort_by_diff_and_cap():
+    ref = np.full((120, 220, 3), 245, np.uint8)
+    cur = ref.copy()
+    # 两块内容都错，差得更多的排前面
+    cur[10:50, 10:70] = 0
+    cur[60:100, 10:70] = 120
+    boxes = [
+        {"src": "assets/a.png", "box": [10, 10, 60, 40]},
+        {"src": "assets/b.png", "box": [10, 60, 60, 40]},
+    ]
+    cfg = loop.RecropConfig(content_max_rois=1)
+    rows = loop.asset_content_mismatches(
+        {"asset_boxes": boxes}, ref, cur, (220, 120), config=cfg
+    )
+    assert len(rows) == 1
+    assert rows[0]["src"] == "assets/a.png"

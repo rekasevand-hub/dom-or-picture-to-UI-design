@@ -4944,6 +4944,27 @@ def structure_gate(
     crop = crop_placement_issues(structure, canvas, crop_targets, row_bands)
     if crop["count"] and "crop-placement" not in warnings:
         warnings.append("crop-placement")
+    # 资产全景：闭环的 `asset-content` 传感器要拿"渲染框 + 原图真值框"逐张比像素，
+    # 光有"漂移了的那些"（issues）不够——内容错但位置对的图恰恰不会进 issues。
+    asset_targets = {
+        str(item.get("path") or ""): item.get("box")
+        for item in (list(crop_targets or []) + list(media_targets or []))
+        if isinstance(item, dict)
+    }
+    asset_boxes: list[dict] = []
+    for source in ("crop_images", "media_images"):
+        for item in structure.get(source) or []:
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("src") or "")
+            box = item.get("box")
+            if not (src and isinstance(box, list) and len(box) == 4):
+                continue
+            row = {"src": src, "box": [int(v) for v in box]}
+            target = asset_targets.get(src)
+            if isinstance(target, list) and len(target) == 4:
+                row["target"] = [int(v) for v in target]
+            asset_boxes.append(row)
 
     hard_reasons = [reason for reason in reasons if reason in HARD_REASONS]
     soft_reasons = [reason for reason in reasons if reason in SOFT_REASONS]
@@ -4955,6 +4976,7 @@ def structure_gate(
         "warnings": warnings,
         "media_issues": media,
         "crop_issues": crop,
+        "asset_boxes": asset_boxes,
         "absolute_ratio": round(ratio, 3),
         "absolute_elements": int(structure.get("absolute_elements") or 0),
         "visible_elements": int(structure.get("visible_elements") or 0),

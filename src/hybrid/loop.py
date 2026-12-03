@@ -879,6 +879,181 @@ def roi_category(reason: str) -> str:
     return str(reason or "").split()[0] if str(reason or "").strip() else "unknown"
 
 
+def _sizes_comparable(
+    render_box: list[int], orig_box: list[int], ratio: float
+) -> bool:
+    """渲染尺寸与真值尺寸是否可比（缩放过的图不能拿来做像素内容比对）。"""
+    if ratio <= 0:
+        return True
+    for now, ref in ((render_box[2], orig_box[2]), (render_box[3], orig_box[3])):
+        if int(ref) <= 0:
+            return False
+        if abs(float(now) / float(ref) - 1.0) > ratio:
+            return False
+    return True
+
+
+def _visible_box(box: list[int], shape) -> list[int] | None:
+    """把框裁进画布；可见面积不足 60% 就放弃判定（半截出画布的图没有可比性）。"""
+    if shape is None:
+        return None
+    height, width = shape[:2]
+    x, y, w, h = (int(v) for v in box)
+    left, top = max(0, x), max(0, y)
+    right, bottom = min(width, x + w), min(height, y + h)
+    if right <= left or bottom <= top:
+        return None
+    area = float(w * h) or 1.0
+    if (right - left) * (bottom - top) / area < 0.6:
+        return None
+    return [left, top, right - left, bottom - top]
+
+
+def _shifted_min_diff(
+    ref,
+    cur,
+    box: list[int],
+    *,
+    tolerance: int,
+    stride: int = 8,
+    box_in_ref: list[int] | None = None,
+) -> float:
+    """在 ref 侧窗口周围 ±tolerance 的**粗网格**里找与 cur[box] 的最小局部均差。
+
+    为什么要搜：CSS 把同一张图挪了 3px、字号差 1px 都会让死坐标比较飙到 30+，
+    那不是"内容错了"。搜完之后仍很大的，才是真的把别的东西切进来了。
+    先用 `stride` 粗搜（省 96% 的比对），再在最佳点附近 ±stride 做 1px 精修。
+
+    `box_in_ref`：ref 侧的搜索原点（真值框）。给了它就等于"拿当前渲染的这块
+    去 REF 的真值位置找同款内容"——位置漂移被彻底排除，只剩内容差异。
+    """
+    if ref is None or cur is None:
+        return 255.0
+    x, y, w, h = (int(v) for v in box)
+    ch, cw = cur.shape[:2]
+    if w < 4 or h < 4 or x < 0 or y < 0 or x + w > cw or y + h > ch:
+        return 255.0
+    target = cur[y : y + h, x : x + w]
+    ox, oy = (int(box_in_ref[0]), int(box_in_ref[1])) if box_in_ref else (x, y)
+    rh, rw = ref.shape[:2]
+    best = 255.0
+    best_at = (0, 0)
+    steps = list(range(-tolerance, tolerance + 1, max(1, stride)))
+    for dy in steps:
+        for dx in steps:
+            sx, sy = ox + dx, oy + dy
+            if sx < 0 or sy < 0 or sx + w > rw or sy + h > rh:
+                continue
+            value = _mean_abs_diff(ref[sy : sy + h, sx : sx + w], target)
+            if value < best:
+                best, best_at = value, (dx, dy)
+    # 精修：粗搜最优点附近逐像素走一遍，避免步长正好跨过真正的最小值。
+    # 窗口必须**夹回 tolerance**，否则精修会悄悄把容忍度撑大（tolerance=4 时
+    # 精修能走到 ±12，参数就形同虚设，单测正是这么抓到的）。
+    bx, by = best_at
+    for dy in range(max(-tolerance, by - stride), min(tolerance, by + stride) + 1):
+        for dx in range(max(-tolerance, bx - stride), min(tolerance, bx + stride) + 1):
+            sx, sy = ox + dx, oy + dy
+            if sx < 0 or sy < 0 or sx + w > rw or sy + h > rh:
+                continue
+            value = _mean_abs_diff(ref[sy : sy + h, sx : sx + w], target)
+            if value < best:
+                best = value
+    return round(float(best), 2)
+
+
+def asset_content_mismatches(
+    gate: dict,
+    ref_img,
+    cur_img,
+    canvas: tuple[int, int],
+    *,
+    config: RecropConfig | None = None,
+) -> list[dict]:
+    """`asset-content` 传感器：找出"PNG 内容本身和原图对不上"的资产。
+
+    这是给重裁工具配的眼睛。没有它，模型只能看到"这块看起来不对"，然后把
+    内容错归因成位置错、去改 `<img>` 尺寸——p5 的 `brand_logo` 连跑 4 次都没被重裁。
+
+    判据只有一条，且全部参数走 `RecropConfig`：在渲染框附近
+    `±content_shift_tolerance_px` 的网格里找**最小**局部均差，仍大于
+    `content_mismatch_min_diff` 的就是内容错（挪几像素也对不上）。
+    """
+    cfg = config or RecropConfig()
+    targets = {
+        str(item.get("src") or ""): item.get("target")
+        for item in (
+            (gate.get("crop_issues") or {}).get("items") or []
+        ) + ((gate.get("media_issues") or {}).get("items") or [])
+        if isinstance(item, dict)
+    }
+    rows: list[dict] = []
+    for item in gate.get("asset_boxes") or []:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("src") or "")
+        box = item.get("box")
+        if not (src and isinstance(box, list) and len(box) == 4):
+            continue
+        orig = item.get("target") or targets.get(src)
+        if isinstance(orig, list) and len(orig) == 4:
+            # **有真值框**：直接比"当前渲染出来的这块"与"REF 在真值框处的那块"。
+            # 这样比的是**内容**而不是位置——图贴对了、位置挪了几十像素也照样对得上，
+            # 正好避开"合法重排被判成内容错"的误报（t3 的 crop_1 就是这么误报的）。
+            # 先过尺寸守卫：尺寸差太多说明是被缩放，不是内容换人。
+            if not _sizes_comparable(box, orig, float(cfg.content_size_tolerance_ratio)):
+                continue
+            visible = _visible_box([int(v) for v in box], cur_img.shape)
+            if visible is None:
+                continue
+            diff = _shifted_min_diff(
+                ref_img,
+                cur_img,
+                visible,
+                tolerance=int(cfg.content_shift_tolerance_px),
+                box_in_ref=[int(v) for v in orig][:4],
+            )
+            limit = float(cfg.content_mismatch_min_diff)
+        else:
+            # **无真值框**（logo 这类）：只能在同坐标附近找最小差，
+            # 判定要更保守——容忍度加倍、门槛抬高，避免尺寸差异被判成内容错。
+            visible = _visible_box([int(v) for v in box], cur_img.shape)
+            if visible is None:
+                continue
+            diff = _shifted_min_diff(
+                ref_img,
+                cur_img,
+                visible,
+                tolerance=int(cfg.content_shift_tolerance_px) * 2,
+            )
+            limit = float(cfg.content_mismatch_wildcard_min_diff)
+        if diff <= limit:
+            continue
+        union = [int(v) for v in box]
+        if isinstance(orig, list) and len(orig) == 4:
+            union = [
+                min(box[0], orig[0]),
+                min(box[1], orig[1]),
+                max(box[0] + box[2], orig[0] + orig[2]) - min(box[0], orig[0]),
+                max(box[1] + box[3], orig[1] + orig[3]) - min(box[1], orig[1]),
+            ]
+        pad = 28  # 外扩一点，模型照着切图上的 100px 网格才数得清坐标
+        roi = _expand(union, pad, canvas)
+        rows.append(
+            {
+                "reason": "asset-content",
+                "box": roi,
+                "score": float(cfg.content_roi_score),
+                "src": src,
+                "render_box": [int(v) for v in box],
+                "orig_box": [int(v) for v in orig] if isinstance(orig, list) and len(orig) == 4 else None,
+                "content_diff": diff,
+            }
+        )
+    rows.sort(key=lambda row: -float(row.get("content_diff") or 0))
+    return rows[: max(1, int(cfg.content_max_rois))]
+
+
 def build_focus_pack(
     ref_path: Path,
     render_path: Path,
@@ -888,6 +1063,7 @@ def build_focus_pack(
     *,
     round_index: int,
     deprioritise: set[str] | None = None,
+    recrop: RecropConfig | None = None,
 ) -> dict:
     """每轮渲染完就生成一次"视觉焦点包"：ROI + 对照切图 + 定位缩略图。
 
@@ -908,6 +1084,13 @@ def build_focus_pack(
         for item in (
             gate_rois(gate, canvas)
             + placeholder_rois(placeholder["items"], canvas)
+            + asset_content_mismatches(
+                gate,
+                imread_cached(ref_path),
+                imread_cached(render_path),
+                canvas,
+                config=recrop,
+            )
             + media_rois((gate.get("media_issues") or {}).get("items") or [], canvas)
             + media_rois(
                 (gate.get("crop_issues") or {}).get("items") or [],
@@ -927,9 +1110,9 @@ def build_focus_pack(
         if roi_category(item.get("reason")) in cooldown
     ]
     for item in fixed:
-        if item.get("reason") in {"layout-drift"} or str(item.get("reason") or "").startswith(
-            ("media-", "crop-")
-        ):
+        if item.get("reason") in {"layout-drift", "asset-content"} or str(
+            item.get("reason") or ""
+        ).startswith(("media-", "crop-")):
             item["ref_bg"] = _median_hex(ref_path, item["box"])
             item["now_bg"] = _median_hex(render_path, item["box"])
     dynamic = diff_rois(ref_path, render_path, canvas, limit=ROI_TOP_K)
@@ -978,6 +1161,13 @@ def build_focus_pack(
                 "score": round(float(item.get("score") or 0), 3),
                 "mean_diff": mean_diff,
                 "pair": str(pair) if pair else None,
+                # `asset-content` 专属：必须把资产路径与两个框带到提示词里，
+                # 否则模型只知道"这块不对"，改的还是 HTML 尺寸
+                **{
+                    key: item.get(key)
+                    for key in ("src", "render_box", "orig_box", "content_diff")
+                    if item.get(key) is not None
+                },
             }
         )
     if not rois:
@@ -1234,6 +1424,22 @@ class RecropConfig:
     max_total_ops: int = 6
     #: 是否允许 `crop_from_ref`（新裁素材）。只允许改已有切片时置 False。
     allow_new_crop: bool = True
+    #: `asset-content` 传感器：局部最小像素差超过它 → 判定"PNG 内容本身切错了"。
+    #: 口径与 `local_ref_diff` 一致（0~255 的通道均差，已扣除平移对齐）。
+    content_mismatch_min_diff: float = 32.0
+    #: 没有真值框的资产（logo 这类）用更严的门槛：只能在同坐标附近比，
+    #: 尺寸差异本身就会抬高分，阈值低了一定误报（实测 erp/t2 的 logo 在 33~36）。
+    content_mismatch_wildcard_min_diff: float = 90.0
+    #: 真值框分支的尺寸守卫：当前渲染尺寸与真值尺寸差超过这个比例就跳过判定
+    #: —— 那是"缩放"，不是"内容错"，比像素没有意义（p5 的 media 宽 462 vs 357）。
+    content_size_tolerance_ratio: float = 0.25
+    #: 平移容忍：CSS 挪了几像素不算内容错，只在这个半径内找最小差（粗网格步长 8）。
+    content_shift_tolerance_px: int = 16
+    #: `asset-content` ROI 的优先级分值：要稳稳压过像素热点、挤进 top-5，
+    #: 又不能高过假图标（950），否则会把真正的画错区挤掉。
+    content_roi_score: float = 930.0
+    #: 单轮最多报几个 `asset-content` ROI（再多会把 5 个坑位占满）。
+    content_max_rois: int = 3
 
     @classmethod
     def from_mapping(cls, data: dict | None) -> "RecropConfig":
@@ -1890,6 +2096,35 @@ def build_loop_messages(
         max_patches=LOOP_MAX_PATCHES,
     )
     prompt += "\n\n## 当前状态\n" + "\n".join(gate_lines)
+    # 素材内容失配：这一节必须与资产路径强绑定。只说"这块不对"模型会去改尺寸，
+    # 说"assets/brand_logo.png 的像素本身与 REF 不符，改尺寸没用"它才会重裁。
+    content_rois = [
+        roi for roi in rois if str(roi.get("reason") or "") == "asset-content"
+    ]
+    content_block = ""
+    if content_rois:
+        lines = []
+        for roi in content_rois[:4]:
+            orig = roi.get("orig_box")
+            lines.append(
+                "- ROI #%d  `%s`  REF 里这块的内容与你现在的图**根本对不上**"
+                "（最小局部差 %.1f/255，已扣掉 ±16px 平移）"
+                % (roi["index"], roi.get("src"), float(roi.get("content_diff") or 0))
+            )
+            lines.append(
+                "    当前渲染框=%s  原图真值框=%s"
+                % (roi.get("render_box") or roi.get("box"), orig if orig else "未知（按参考图定位）")
+            )
+        content_block = (
+            "\n\n## 素材内容失配（必须重裁，改尺寸/定位无效）\n"
+            + "\n".join(lines)
+            + "\n这些 `<img>` 引用的 PNG **本身就是错的**：改 `width/height`、改 flex、"
+            "换位置都不会让图像内容变对。正确动作是 `re_crop_asset`："
+            '`{{"op":"re_crop_asset","asset":"<上面的路径>","box":[x,y,w,h]}}`，'
+            "`box` 用切图上 100px 网格读出的 REF 坐标（有真值框就照抄真值框）。"
+            "重裁后如显示尺寸也不对，同一轮再用 `replace_html` 把 `<img>` 的宽高改回原尺寸。"
+        )
+    prompt += content_block
     prompt += "\n\n## 本轮焦点区（共 %d 块）\n" % len(rois) + ("\n".join(roi_lines) or "- 无")
     icon_assets = [
         item
@@ -2820,6 +3055,7 @@ def run_loop(
             out_dir,
             round_index=index,
             deprioritise=cooldown,
+            recrop=recrop_cfg,
         )
         if not focus.get("count"):
             stop_reason = "no-roi"
