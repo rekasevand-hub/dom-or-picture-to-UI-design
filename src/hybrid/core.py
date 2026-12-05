@@ -527,6 +527,7 @@ def _extract_asset_crops(
     texts: list[dict] | None = None,
     skip_boxes: list[list[int]] | None = None,
     boxes_out: list[list[int]] | None = None,
+    profile=None,
 ) -> list[dict]:
     """从原图里挑"真实位图素材"并裁出来（Logo / 头像 / 插画）。
 
@@ -537,6 +538,7 @@ def _extract_asset_crops(
     import cv2
     import numpy as np
 
+    knobs = _perc_knobs(profile)
     h, w = image.shape[:2]
     rgb = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.shape[2] == 3 else image
     # 局部方差图：平坦底色方差近 0，Logo/插画/照片明显更高。
@@ -557,7 +559,7 @@ def _extract_asset_crops(
         x, y, bw, bh, area = stats[index]
         if bw < 12 or bh < 12:
             continue
-        if area < ASSET_MIN_AREA or area > w * h * ASSET_MAX_AREA_RATIO:
+        if area < knobs.asset_min_area or area > w * h * ASSET_MAX_AREA_RATIO:
             continue
         # 整页级别的"连通域"不是素材，是背景：白底页上文字+控件会连成一整片，
         # 一旦把它裁成 assets/crop_0.png，模型就会 <img> 铺满全页拿到 99.86 分的
@@ -584,10 +586,10 @@ def _extract_asset_crops(
             continue
         if patch.size and _sparse_glyph(patch, box):
             continue  # 按钮里的 `→`、单个字形的碎片，不是可复用素材
-        if _contains_readable_text(box, texts or []):
+        if _contains_readable_text(box, texts or [], profile=profile):
             continue  # 纯色红底 `充值` / `议价` 这类含字按钮：贴进侧栏当图标就废了
         kept.append(box)
-        if len(kept) >= ASSET_MAX_COUNT:
+        if len(kept) >= knobs.asset_max_count:
             break
     assets_dir = out_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -640,6 +642,7 @@ def _extract_media_assets(
     *,
     skip_boxes: list[list[int]] | None = None,
     texts: list[dict] | None = None,
+    profile=None,
 ) -> tuple[list[dict], list[list[int]]]:
     """切出"必须嵌原图才不失真"的中大型视觉区（零 Token、纯确定性）。
 
@@ -659,6 +662,7 @@ def _extract_media_assets(
     import cv2
     import numpy as np
 
+    knobs = _perc_knobs(profile)
     height, width = int(canvas[0]), int(canvas[1])
     if image is None or getattr(image, "size", 0) == 0:
         return [], []
@@ -706,12 +710,12 @@ def _extract_media_assets(
         gx, gy, gw, gh, _area = (int(v) for v in stats[index])
         x, y = gx * cell, gy * cell
         bw, bh = min(w - x, gw * cell), min(h - y, gh * cell)
-        if bw < MEDIA_MIN_SIDE or bh < max(MEDIA_MIN_SIDE, 90):
+        if bw < knobs.media_min_side or bh < max(knobs.media_min_side, 90):
             continue
         ratio = (bw * bh) / canvas_area
-        if ratio < MEDIA_MIN_AREA_RATIO or ratio > MEDIA_MAX_AREA_RATIO:
+        if ratio < knobs.media_min_area_ratio or ratio > knobs.media_max_area_ratio:
             continue
-        if max(bw / float(bh), bh / float(bw)) > MEDIA_MAX_ASPECT:
+        if max(bw / float(bh), bh / float(bw)) > knobs.media_max_aspect:
             continue
         if x + bw >= width - 24 and bw <= MEDIA_EDGE_STRIP_WIDTH:
             continue  # 贴右边极窄条：滚动条 / 贴边工具条
@@ -744,7 +748,9 @@ def _extract_media_assets(
     # （t3 底部横幅的二维码就是这么丢的）。
     headline_boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
     for parent in headline_boxes[:5]:
-        for child in _sub_regions_after_masking(image, edges, parent, text_boxes or [], canvas_area):
+        for child in _sub_regions_after_masking(
+            image, edges, parent, text_boxes or [], canvas_area, profile=profile
+        ):
             if any(_overlap_ratio(child, other) > 0.5 for other in skip):
                 continue
             candidates.append(child)
@@ -753,8 +759,10 @@ def _extract_media_assets(
     # v2.1：先沿竖直沟槽把"多卡合并块"拆开，再滤掉平涂彩底的横幅残片，
     # 最后**重新按面积排序**——拆出来的碎片必须先跟原候选一起比面积，
     # 否则邻卡的大图会被碎片的先占位挤掉（p5 的 3 SETS 商品卡就是这么丢的）。
-    candidates = _split_media_grooves(image, candidates)
-    candidates = [box for box in candidates if not _looks_like_flat_panel(image, box)]
+    candidates = _split_media_grooves(image, candidates, profile=profile)
+    candidates = [
+        box for box in candidates if not _looks_like_flat_panel(image, box, profile=profile)
+    ]
     candidates.sort(key=lambda b: b[2] * b[3], reverse=True)
     picked: list[list[int]] = []
     for box in candidates:
@@ -963,6 +971,8 @@ def _sub_regions_after_masking(
     parent: list[int],
     text_boxes: list[list[int]],
     canvas_area: float,
+    *,
+    profile=None,
 ) -> list[list[int]]:
     """把父块里的 OCR 文本挖空，再在剩余区域做子连通域（找二维码/样机/图表）。
 
@@ -972,6 +982,7 @@ def _sub_regions_after_masking(
     import cv2
     import numpy as np
 
+    knobs = _perc_knobs(profile)
     px, py, pw, ph = [int(v) for v in parent]
     if pw < 80 or ph < 60:
         return []
@@ -994,11 +1005,11 @@ def _sub_regions_after_masking(
     out: list[list[int]] = []
     for index in range(1, count):
         x, y, w, h, _area = (int(v) for v in stats[index])
-        if w < MEDIA_MIN_SIDE or h < MEDIA_MIN_SIDE:
+        if w < knobs.media_min_side or h < knobs.media_min_side:
             continue
-        if max(w / float(h), h / float(w)) > MEDIA_MAX_ASPECT:
+        if max(w / float(h), h / float(w)) > knobs.media_max_aspect:
             continue
-        if (w * h) / canvas_area < MEDIA_MIN_AREA_RATIO:
+        if (w * h) / canvas_area < knobs.media_min_area_ratio:
             continue
         gx, gy = px + x, py + y
         if float((crop[y : y + h, x : x + w] > 0).mean()) < MEDIA_EDGE_MIN:
@@ -1084,7 +1095,25 @@ MEDIA_GROOVE_MAX_WIDTH_RATIO = 0.16
 MEDIA_GROOVE_FRAGMENT_MIN_RATIO = 0.18
 
 
-def _looks_like_flat_panel(image, box: list[int]) -> bool:
+def _perc_knobs(profile) -> "PerceptionKnobs":
+    """感知层旋钮：给了 profile 就用它的，没给就新建一份默认（值等于模块常量）。
+
+    刻意**不**写回模块级常量：R1 四路 / Loop 两路并发时，任何一次写全局都会
+    污染同批其他候选。默认值与模块常量的一致性由 `test_v24_tuning_profile.py` 绑定。
+    """
+    from src.tuning.profile import PerceptionKnobs
+
+    return profile.perception if profile is not None else PerceptionKnobs()
+
+
+def _gate_knobs(profile) -> "GateKnobs":
+    """门禁 / 选优层旋钮（同上：显式透传，不碰全局）。"""
+    from src.tuning.profile import GateKnobs
+
+    return profile.gate if profile is not None else GateKnobs()
+
+
+def _looks_like_flat_panel(image, box: list[int], *, profile=None) -> bool:
     """这块是不是"平涂彩底 + 文字"的 UI 横幅（而不是图形素材）。
 
     只做色彩统计，不做连通域：横幅的彩底会被白色标题切成好几段，按"最大
@@ -1094,6 +1123,7 @@ def _looks_like_flat_panel(image, box: list[int]) -> bool:
     import cv2
     import numpy as np
 
+    knobs = _perc_knobs(profile)
     x, y, w, h = (int(v) for v in box[:4])
     if w <= 0 or h <= 0:
         return False
@@ -1105,12 +1135,12 @@ def _looks_like_flat_panel(image, box: list[int]) -> bool:
     colours, counts = np.unique(quant.reshape(-1, 3), axis=0, return_counts=True)
     order = np.argsort(-counts)
     share = counts[order] / float(counts.sum())
-    if float(share[:2].sum()) < MEDIA_FLAT_TOP2_MIN:
+    if float(share[:2].sum()) < knobs.media_flat_top2_min:
         return False
     if int(np.searchsorted(np.cumsum(share), 0.95) + 1) > MEDIA_FLAT_COLOURS_MAX:
         return False
     for rank, index in enumerate(order[:3]):
-        if float(share[rank]) < MEDIA_FLAT_CHROMA_SHARE_MIN:
+        if float(share[rank]) < knobs.media_flat_chroma_share_min:
             continue
         hsv = cv2.cvtColor(np.uint8([[colours[index]]]), cv2.COLOR_RGB2HSV)[0, 0]
         if float(hsv[1]) / 255.0 >= MEDIA_FLAT_CHROMA_MIN:
@@ -1155,14 +1185,15 @@ def _media_grooves(crop) -> list[tuple[int, int]]:
     return grooves
 
 
-def _split_media_grooves(image, boxes: list[list[int]]) -> list[list[int]]:
+def _split_media_grooves(image, boxes: list[list[int]], *, profile=None) -> list[list[int]]:
     """宽连通域沿竖直沟槽拆成多块；过窄的边缘碎片直接丢弃。"""
     import cv2
 
+    knobs = _perc_knobs(profile)
     out: list[list[int]] = []
     for box in boxes:
         x, y, w, h = (int(v) for v in box[:4])
-        if w <= 0 or h <= 0 or (w / float(h)) <= MEDIA_GROOVE_ASPECT_MIN:
+        if w <= 0 or h <= 0 or (w / float(h)) <= knobs.media_groove_aspect_min:
             out.append(list(box))
             continue
         crop = image[y : y + h, x : x + w]
@@ -1233,10 +1264,11 @@ BADGE_MAX_ICON_SIDE = 120
 BADGE_MAX_ICON_AREA = 14000
 
 
-def _is_badge_text_box(box: list[int], item: dict) -> bool:
+def _is_badge_text_box(box: list[int], item: dict, *, profile=None) -> bool:
     """这条 OCR 文本是不是候选框内的一枚角标（几何判据，不看具体文案）。"""
     import re
 
+    knobs = _perc_knobs(profile)
     text = str((item or {}).get("text") or "").strip()
     if not text or len(text) > BADGE_TEXT_MAX_CHARS:
         return False
@@ -1249,7 +1281,7 @@ def _is_badge_text_box(box: list[int], item: dict) -> bool:
     if th <= 0 or tw <= 0:
         return False
     bx, by, bw, bh = (int(v) for v in box[:4])
-    if max(bw, bh) > BADGE_MAX_ICON_SIDE or bw * bh > BADGE_MAX_ICON_AREA:
+    if max(bw, bh) > knobs.badge_max_icon_side or bw * bh > BADGE_MAX_ICON_AREA:
         return False  # 插画/横幅里的短字是画作内容，不是角标
     if th > min(BADGE_TEXT_MAX_HEIGHT, max(18, int(0.55 * bh))):
         return False
@@ -1259,10 +1291,12 @@ def _is_badge_text_box(box: list[int], item: dict) -> bool:
     inside_y = min(by + bh, ty + th) - max(by, ty)
     if inside_x <= 0 or inside_y <= 0:
         return False
-    return (inside_x * inside_y) / float(tw * th) >= BADGE_MIN_INSIDE
+    return (inside_x * inside_y) / float(tw * th) >= knobs.badge_min_inside
 
 
-def _contains_readable_text(box: list[int], texts: list[dict]) -> bool:
+def _contains_readable_text(
+    box: list[int], texts: list[dict], *, profile=None
+) -> bool:
     """这个候选框里是否"本身就是一段字"（含字按钮/角标），而不是图标。
 
     纯色红底、白字的 `充值` 按钮，和一枚红色图标在像素上几乎一样；区别只有 OCR
@@ -1280,7 +1314,7 @@ def _contains_readable_text(box: list[int], texts: list[dict]) -> bool:
             continue
         # 角标是"图标上贴着的小胶囊"，不是这块素材本身的文字：它把整枚图标
         # 判成含字按钮，t3 的"家具维修"就是这么被吞掉的（徽章 OCR = 热门）。
-        if _is_badge_text_box(box, item):
+        if _is_badge_text_box(box, item, profile=profile):
             continue
         try:
             tx, ty, tw, th = (int(v) for v in item.get("box") or [])
@@ -2292,7 +2326,7 @@ SIDEBAR_TOP_SLACK = 6.0
 
 
 def _sidebar_span_texts(
-    texts: list[dict], macro: dict, canvas: tuple[int, int]
+    texts: list[dict], macro: dict, canvas: tuple[int, int], *, profile=None
 ) -> list[dict]:
     """侧栏跨度内的全部 OCR 文本，按 y 排序（纯几何，不看文案）。
 
@@ -2302,6 +2336,7 @@ def _sidebar_span_texts(
     `nav-missing` 也就跟着漏判。侧栏一旦被 `macro_layout` 检出宽度，归属就该
     按几何确定性决定，不该交给容器聚类。
     """
+    knobs = _perc_knobs(profile)
     sidebar = macro.get("sidebar") or {}
     side_w = float(sidebar.get("width") or 0)
     if side_w <= 0 or not texts:
@@ -2322,7 +2357,7 @@ def _sidebar_span_texts(
             continue
         if x + w / 2.0 > side_w:
             continue  # 中心已越出侧栏跨度：主区内容
-        if x + w > side_w * (1.0 + SIDEBAR_SPAN_SLACK):
+        if x + w > side_w * (1.0 + knobs.sidebar_span_slack):
             continue  # 主体越界：跨栏块，不能整条塞进侧栏
         if y + h / 2.0 < top_h - SIDEBAR_TOP_SLACK:
             continue  # 顶栏通高：品牌字标/账号区属于 header
@@ -2344,8 +2379,11 @@ def _sidebar_span_texts(
     return picked
 
 
-def _inside_sidebar_span(box: list[int], macro: dict, canvas: tuple[int, int]) -> bool:
+def _inside_sidebar_span(
+    box: list[int], macro: dict, canvas: tuple[int, int], *, profile=None
+) -> bool:
     """容器是不是整个落在侧栏跨度里（落在里面的已被 `_sidebar_span_texts` 接管）。"""
+    knobs = _perc_knobs(profile)
     sidebar = macro.get("sidebar") or {}
     side_w = float(sidebar.get("width") or 0)
     if side_w <= 0:
@@ -2356,7 +2394,7 @@ def _inside_sidebar_span(box: list[int], macro: dict, canvas: tuple[int, int]) -
         x, y, w, _h = (float(v) for v in box[:4])
     except (TypeError, ValueError):
         return False
-    return x + w <= side_w * (1.0 + SIDEBAR_SPAN_SLACK) and y >= top_h - 2
+    return x + w <= side_w * (1.0 + knobs.sidebar_span_slack) and y >= top_h - 2
 
 
 def _link_sections_to_bands(outline: list[dict], bands: list[dict]) -> None:
@@ -2375,7 +2413,9 @@ def _link_sections_to_bands(outline: list[dict], bands: list[dict]) -> None:
                 break
 
 
-def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any]:
+def build_grounding_pack(
+    image_path: str | Path, out_dir: Path, *, profile=None
+) -> dict[str, Any]:
     """阶段一：确定性真值资产包（不调模型，~5s）。"""
     from src.app.services.structure.physical_perception import build_physical_plan
 
@@ -2423,7 +2463,7 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
     sections: list[dict] = []
     # v2.1：侧栏跨度内的文本先按几何确定性圈定，容器分组不再有机会把它们
     # 抢去当"卡片"（激活态高亮条会把侧栏切成两截，下半截菜单就是这么丢的）。
-    sidebar_texts = _sidebar_span_texts(texts, macro, canvas)
+    sidebar_texts = _sidebar_span_texts(texts, macro, canvas, profile=profile)
     used.update(id(it) for it in sidebar_texts)
     detected = (
         _detect_table(texts, canvas)
@@ -2445,7 +2485,7 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
     for order, node in enumerate(containers, start=1):
         box = [int(v) for v in node["bbox"]]
         # 侧栏跨度内的容器已被 `sidebar_texts` 接管，再认领一次只会生成一个空段。
-        if sidebar_texts and _inside_sidebar_span(box, macro, canvas):
+        if sidebar_texts and _inside_sidebar_span(box, macro, canvas, profile=profile):
             continue
         inside = _texts_inside(texts, box, used)
         used.update(id(it) for it in inside)
@@ -2515,6 +2555,7 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         canvas,
         skip_boxes=skip_boxes,
         texts=texts,
+        profile=profile,
     )
     asset_boxes: list[list[int]] = []
     crop_records = _extract_asset_crops(
@@ -2525,6 +2566,7 @@ def build_grounding_pack(image_path: str | Path, out_dir: Path) -> dict[str, Any
         texts=texts,
         skip_boxes=skip_boxes + media_boxes,
         boxes_out=asset_boxes,
+        profile=profile,
     )
     assets = media_assets + ([logo_record] if logo_record else []) + crop_records
     # 已烘焙进 crop 的短标签（`热门` / `涨薪` / `免费发布`）不能再出现在文案清单里：
@@ -4718,6 +4760,7 @@ def gate_with_anchors(
     pack: dict,
     ocr_texts: list[dict],
     nav_expected: list[str] | None = None,
+    profile=None,
 ) -> dict:
     """结构门禁 + 锚点几何差分的**唯一实现**（R1 候选与 Loop 产物共用）。
 
@@ -4740,6 +4783,7 @@ def gate_with_anchors(
             for band in (pack.get("row_bands") or [])
             if isinstance(band, dict)
         ],
+        profile=profile,
     )
     # 锚点几何差分：REF 的 OCR 锚点 ↔ NOW 的可见文本块（确定性匹配，零 Token）
     # 落在 logo/media/crop 框里的文本整体剔除：它们是图片像素，不是页面文本。
@@ -4772,6 +4816,7 @@ def structure_gate(
     media_targets: list[dict] | None = None,
     crop_targets: list[dict] | None = None,
     row_bands: list[list[int]] | None = None,
+    profile=None,
 ) -> dict:
     """结构门禁：覆盖率 + 绝对定位 + 导航完整性 + 文本/控件碰撞。
 
@@ -4788,11 +4833,12 @@ def structure_gate(
     total_widgets = sum(widgets.values())
     ratio = float(structure.get("absolute_ratio") or 0.0)
     coverage = float(coverage)
+    knobs = _gate_knobs(profile)
     reasons: list[str] = []
     warnings: list[str] = []
-    if coverage < TEXT_COVERAGE_MIN:
+    if coverage < knobs.text_coverage_min:
         reasons.append("text-coverage")
-    if ratio > ABSOLUTE_RATIO_MAX:
+    if ratio > knobs.absolute_ratio_max:
         reasons.append("absolute-ratio")
     # 画布溢出：内容比画布高/宽，下游 DOM 采集会把它当画布（Figma 画板被拉伸），
     # 评分时再被压回原尺寸——整页纵向压扁，是"看起来对但分数掉一截"的典型原因。
@@ -5063,6 +5109,7 @@ def _generate_and_score(
     label: str,
     background: str = "",
     route: dict | None = None,
+    profile=None,
 ) -> dict:
     """一次 VLM 生成 + 渲染 + 打分 + 结构门禁（Round 1/2 共用）。
 
@@ -5136,6 +5183,7 @@ def _generate_and_score(
         (width, height),
         pack,
         _ocr_texts_for(out_dir),
+        profile=profile,
     )
     return {
         "round": index,
@@ -5290,7 +5338,7 @@ def _icon_reuse(entry: dict, assets: list[dict]) -> tuple[int, int]:
     return (used, len(names))
 
 
-def _layout_drift_penalty(median_err_px: float, flagged: bool) -> float:
+def _layout_drift_penalty(median_err_px: float, flagged: bool, knobs=None) -> float:
     """`layout-drift` 的扣分：从 `LAYOUT_DRIFT_MEDIAN_PX` 到 `LAYOUT_DRIFT_FULL_PX`
     线性递增，封顶 `LAYOUT_DRIFT_PENALTY_MAX`。
 
@@ -5299,23 +5347,27 @@ def _layout_drift_penalty(median_err_px: float, flagged: bool) -> float:
     渐进之后 225px 的稿要比 71px 的多扣 1.7 分，才配得上"骨架错得更狠"。
     判据触发但中位误差没到阈值（成片同向 >25px 那条）时，仍按起步价扣。
     """
-    if median_err_px <= LAYOUT_DRIFT_MEDIAN_PX and not flagged:
+    knobs = knobs or _gate_knobs(None)
+    start = float(knobs.layout_drift_median_px)
+    if median_err_px <= start and not flagged:
         return 0.0
-    span = max(1.0, LAYOUT_DRIFT_FULL_PX - LAYOUT_DRIFT_MEDIAN_PX)
-    ratio = min(1.0, max(0.0, (median_err_px - LAYOUT_DRIFT_MEDIAN_PX) / span))
-    return round(
-        LAYOUT_DRIFT_PENALTY + (LAYOUT_DRIFT_PENALTY_MAX - LAYOUT_DRIFT_PENALTY) * ratio,
-        3,
-    )
+    span = max(1.0, float(knobs.layout_drift_full_px) - start)
+    ratio = min(1.0, max(0.0, (median_err_px - start) / span))
+    base = float(knobs.layout_drift_penalty)
+    return round(base + (float(knobs.layout_drift_penalty_max) - base) * ratio, 3)
 
 
-def _pick_best(entries: list[dict], assets: list[dict] | None = None) -> tuple[dict, bool]:
+def _pick_best(
+    entries: list[dict], assets: list[dict] | None = None, *, profile=None
+) -> tuple[dict, bool]:
     """硬失败一票否决；软失败只扣分，不再无条件压倒分数更高的候选。
 
     旧策略是"只要有稿子过门禁，就只在过门禁的里面挑"。OOD 实测这条会主动降分：
     AtomGit 的 r1a1/r1a2 只是轻微超框（85.11 / 85.67），却因为 r1a3 干干净净
     （85.10）而被整体排除，最后选了最低分。
     """
+    knobs = _gate_knobs(profile)
+
     def hard(entry: dict) -> list[str]:
         gate = entry.get("gate") or {}
         return list(gate.get("hard_reasons") or [])
@@ -5359,22 +5411,28 @@ def _pick_best(entries: list[dict], assets: list[dict] | None = None) -> tuple[d
             w30 = float(metrics.get("within30") or 0.0)
         except (TypeError, ValueError):
             w30 = 0.0
-        score = 0.6 * w30 + 0.4 * within15(entry)
-        if best15 - within15(entry) > W15_COLLAPSE_DROP:
-            score -= W15_COLLAPSE_PENALTY
+        score = float(knobs.composite_w30) * w30 + float(knobs.composite_w15) * within15(entry)
+        if best15 - within15(entry) > knobs.w15_collapse_drop:
+            score -= knobs.w15_collapse_penalty
         # 媒体贴错（重贴/叠字/漂移）是"看得见的假"，一票扣分但不否决。
         # v2.2 起给总量封顶：逐条 3 分在密集页会堆到 -30，把 30 分的版面差距
         # 整个淹掉（p5 实测选了"媒体零错误但版面更差"的稿）。
         media = (entry.get("gate") or {}).get("media_issues") or {}
         issues = int(media.get("count") or 0)
         aspect_issues = int((media.get("kinds") or {}).get("media-aspect") or 0)
-        media_penalty = MEDIA_ISSUE_PENALTY * issues + MEDIA_ASPECT_PENALTY * aspect_issues
-        score -= min(MEDIA_ISSUE_PENALTY_CAP, media_penalty)
+        media_penalty = (
+            float(knobs.media_issue_penalty) * issues
+            + float(knobs.media_aspect_penalty) * aspect_issues
+        )
+        score -= min(float(knobs.media_issue_penalty_cap), media_penalty)
         # 切片错位：单条轻扣 + 总封顶，只影响选优排序，不进任何门禁。
         crop_issues = (entry.get("gate") or {}).get("crop_issues") or {}
         crop_count = int(crop_issues.get("count") or 0)
         if crop_count > 0:
-            score -= min(CROP_DRIFT_PENALTY_CAP, CROP_DRIFT_PENALTY * crop_count)
+            score -= min(
+                float(knobs.crop_drift_penalty_cap),
+                float(knobs.crop_drift_penalty) * crop_count,
+            )
         # 整页系统性漂移：中位误差超阈值（或成片同向 >25px）说明骨架错位，
         # 不是"某一行差两像素"，必须让它赢不过骨架正确的稿子。
         anchors = _anchors(entry)
@@ -5382,30 +5440,34 @@ def _pick_best(entries: list[dict], assets: list[dict] | None = None) -> tuple[d
         score -= _layout_drift_penalty(
             median_err,
             "layout-drift" in ((entry.get("gate") or {}).get("soft_reasons") or []),
+            knobs=knobs,
         )
         # 弃用真实切片：同批里别人用了 8 张、这一稿一张没用 → 说明它在画纯色方块。
         if assets and best_icons:
             used, _total = _icon_reuse(entry, assets)
             missing = max(0, best_icons - used)
             if missing >= 2:
-                score -= min(ICON_REUSE_PENALTY_CAP, ICON_REUSE_PENALTY * missing)
+                score -= min(
+                    float(knobs.icon_reuse_penalty_cap),
+                    float(knobs.icon_reuse_penalty) * missing,
+                )
         # 锚点几何：把底栏挤出画布、或大批锚点对不上的稿子，不能靠留白拿高分
         anchors = _anchors(entry)
         if anchors:
             offscreen = int(anchors.get("offscreen_anchors") or 0)
-            score -= ANCHOR_OFFSCREEN_PENALTY * offscreen
+            score -= float(knobs.anchor_offscreen_penalty) * offscreen
             rate = float(anchors.get("anchor_match_rate") or 0)
             if best_rate and best_rate - rate > 0.08:
-                score -= ANCHOR_RATE_PENALTY
+                score -= knobs.anchor_rate_penalty
             med = float(anchors.get("median_err_px") or 0)
             if best_med and med - best_med > 40:
-                score -= ANCHOR_ERR_PENALTY
+                score -= knobs.anchor_err_penalty
         return score
 
     winner = max(
         pool,
         key=lambda entry: (
-            composite(entry) - SOFT_REASON_PENALTY * soft_count(entry),
+            composite(entry) - float(knobs.soft_reason_penalty) * soft_count(entry),
             -len((entry.get("gate") or {}).get("warnings") or []),
             entry["metrics"].get("within30", 0),
         ),
@@ -5467,6 +5529,7 @@ def _generate_round1_parallel(
     background: str = "",
     tail_slack: float = R1_TAIL_SLACK_SECONDS,
     log_prefix: str = "r1",
+    profile=None,
 ) -> tuple[list[dict], dict]:
     """R1 多路并发 + 长尾软超时 + 单路异常兜底。
 
@@ -5495,6 +5558,7 @@ def _generate_round1_parallel(
             label="%s%d" % (log_prefix, index),
             background=background,
             route=route,
+            profile=profile,
         )
         futures[fut] = route
     pending = set(futures)
@@ -5568,6 +5632,7 @@ def compose_html(
     rounds: int,
     cfg,
     routes: list[dict] | None = None,
+    profile=None,
 ) -> dict:
     """跑 1~2 轮合成；返回胜出稿与逐轮成绩。
 
@@ -5584,7 +5649,15 @@ def compose_html(
     concurrent_telemetry: dict = {}
     if routes:
         entries, concurrent_telemetry = _generate_round1_parallel(
-            pack, image_uri, out_dir, width, height, cfg, routes, background=background
+            pack,
+            image_uri,
+            out_dir,
+            width,
+            height,
+            cfg,
+            routes,
+            background=background,
+            profile=profile,
         )
         for entry in entries:
             rounds_report.append(entry)
@@ -5624,6 +5697,7 @@ def compose_html(
             cfg,
             label=f"r1a{attempt}",
             background=background,
+            profile=profile,
         )
         rounds_report.append(entry)
         print(
@@ -5645,7 +5719,7 @@ def compose_html(
             )
         )
 
-    best, gate_passed = _pick_best(rounds_report, pack.get("assets") or [])
+    best, gate_passed = _pick_best(rounds_report, pack.get("assets") or [], profile=profile)
 
     if rounds > 1:
         previous_png = Path(best["browser_png"])
@@ -5898,6 +5972,7 @@ def _loop_phase(
     loop_routes: list[dict] | None = None,
     escalation_route: dict | None = None,
     recrop=None,
+    profile=None,
 ) -> dict:
     """把 Round 1 胜出稿交给多轮自主闭环，并把结果并回 composition。
 
@@ -5949,6 +6024,7 @@ def _loop_phase(
         loop_routes=loop_routes,
         escalation_route=escalation_route,
         recrop=recrop,
+        profile=profile,
     )
 
     final = result["final"]
@@ -6114,6 +6190,7 @@ def run_once(
     loop_routes: list[dict] | None = None,
     escalation_route: dict | None = None,
     tier_info: dict | None = None,
+    profile=None,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
@@ -6167,6 +6244,8 @@ def run_once(
                     stream=bool(LLM_OPTIONS["stream"]),
                     loop_routes=loop_routes,
                     escalation_route=escalation_route,
+                    profile=profile,
+                    recrop=(profile.recrop_config() if profile is not None else None),
                 )
             return _emit_phase(
                 image_path, out_dir, pack, composition, previous, emit, started,
@@ -6182,7 +6261,7 @@ def run_once(
             print(f"[pack ] 复用 {pack_path.name}（--loop-from-html）")
         else:
             print(f"[pack ] {image_path} -> {out_dir}")
-            pack = build_grounding_pack(image_path, out_dir)
+            pack = build_grounding_pack(image_path, out_dir, profile=profile)
         baseline = _loop_baseline_from_html(Path(loop_from_html), out_dir, pack, cfg)
         composition = {
             "final_html": str(out_dir / "final.html"),
@@ -6204,6 +6283,8 @@ def run_once(
             stream=bool(LLM_OPTIONS["stream"]),
             loop_routes=loop_routes,
             escalation_route=escalation_route,
+            profile=profile,
+            recrop=(profile.recrop_config() if profile is not None else None),
         )
         result: dict[str, Any] = {
             "schema_version": "hybrid-prototype/2.0",
@@ -6212,6 +6293,7 @@ def run_once(
             "pack": pack["meta"],
             "pack_schema": pack.get("schema_version"),
             "llm": llm_info or {},
+            "profile": (profile.to_dict() if profile is not None else {"name": "default"}),
             "composition": composition,
             "total_seconds": round(time.time() - started, 2),
             "emit": {},
@@ -6221,7 +6303,7 @@ def run_once(
             axure_twice=axure_twice,
         )
     print(f"[pack ] {image_path} -> {out_dir}")
-    pack = build_grounding_pack(image_path, out_dir)
+    pack = build_grounding_pack(image_path, out_dir, profile=profile)
     print(
         "[pack ] %.2fs  texts=%d sections=%d tables=%d assets=%d  coords_in_prompt=%s"
         % (
@@ -6234,7 +6316,13 @@ def run_once(
         )
     )
     composition = compose_html(
-        pack, image_path, out_dir, rounds=rounds, cfg=cfg, routes=r1_routes
+        pack,
+        image_path,
+        out_dir,
+        rounds=rounds,
+        cfg=cfg,
+        routes=r1_routes,
+        profile=profile,
     )
     if loop_rounds:
         composition = _loop_phase(
@@ -6249,6 +6337,8 @@ def run_once(
             stream=bool(LLM_OPTIONS["stream"]),
             loop_routes=loop_routes,
             escalation_route=escalation_route,
+            profile=profile,
+            recrop=(profile.recrop_config() if profile is not None else None),
         )
     result: dict[str, Any] = {
         "schema_version": "hybrid-prototype/2.0",
@@ -6257,6 +6347,7 @@ def run_once(
         "pack": pack["meta"],
         "pack_schema": pack.get("schema_version"),
         "llm": llm_info or {},
+        "profile": (profile.to_dict() if profile is not None else {"name": "default"}),
         "tier": tier_info or None,
         "cost": _cost_ledger(composition, tier_info) if tier_info else None,
         "composition": composition,

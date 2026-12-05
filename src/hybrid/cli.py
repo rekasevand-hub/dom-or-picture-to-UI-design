@@ -168,6 +168,7 @@ def run_hybrid(
     loop_from_html: str = "",
     cfg: Any = None,
     tier: str = "",
+    profile: Any = None,
 ) -> dict:
     """程序化入口：`src.main --route hybrid` 与 CLI 共用这一条路径。
 
@@ -258,6 +259,7 @@ def run_hybrid(
         loop_routes=loop_routes,
         escalation_route=escalation_route,
         tier_info=tier_info,
+        profile=profile,
     )
 
 
@@ -281,6 +283,16 @@ def loop_rounds_from_args(args) -> int | None:
             return 0
         return None
     return max(0, int(value))
+
+
+def _profile_from_args(args):
+    """`--profile` → `TuningProfile`；没传返回 None（默认行为，与 v2.3.0 等价）。"""
+    raw = str(getattr(args, "profile", "") or "").strip()
+    if not raw:
+        return None
+    from src.tuning.profile import TuningProfile
+
+    return TuningProfile.load(raw)
 
 
 def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
@@ -321,6 +333,7 @@ def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
             loop_effort=getattr(args, "loop_reasoning_effort", "") or "",
             loop_max_tokens=int(getattr(args, "loop_max_tokens", 0) or 0),
             loop_from_html=getattr(args, "loop_from_html", "") or "",
+            profile=_profile_from_args(args),
         )
     except Exception as exc:  # noqa: BLE001 - 主链接线要给出可读原因
         print(f"[hybrid] 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
@@ -388,6 +401,11 @@ def _parser() -> argparse.ArgumentParser:
     """薄 CLI 入口（向下兼容历史命令）。"""
     parser = argparse.ArgumentParser(description="混合路线（图 → 真值包 → VLM → dom 发射）")
     parser.add_argument("--image", required=True, type=Path)
+    parser.add_argument(
+        "--profile",
+        default="",
+        help="调参档案（.json/.yaml）；不传 = 默认档案（与 v2.3.0 逐位等价）",
+    )
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument(
         "--preset",
@@ -535,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
             llm_info=llm_info,
             axure_twice=True,  # 历史行为：原型脚本的 axure 永远跑两次做逐字节比对
+            profile=_profile_from_args(args),
         )
     except Exception as exc:  # noqa: BLE001 - 原型失败要能看到原因
         print(f"[FAIL] {type(exc).__name__}: {exc}", file=sys.stderr)

@@ -163,12 +163,35 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="直接从这份 HTML 起跑闭环（跳过 Round 1 生成，做零噪声单变量测试）",
     )
+    parser.add_argument(
+        "--profile",
+        default="",
+        help="调参档案（.json/.yaml）。不传 = 默认档案，与 v2.3.0 行为逐位等价",
+    )
     parser.add_argument("--debug", action="store_true", help="打印更多日志")
     return parser
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return _build_parser().parse_args(argv)
+
+
+def _load_profile_arg(parser, path: str):
+    """`--profile` 的唯一读取点：不传就返回 None（= 默认档案 = v2.3.0 行为）。
+
+    这里刻意返回 `None` 而不是 `TuningProfile.default()`：下游所有旋钮解析都用
+    `if profile is not None` 分支，`None` 走的是模块常量那条老路，逐位等价有保证。
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    from src.tuning.profile import ProfileError, TuningProfile
+
+    try:
+        return TuningProfile.load(raw)
+    except ProfileError as exc:
+        parser.error(str(exc))
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -278,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
                 prefer_editable=bool(getattr(args, "prefer_editable", False)),
                 prefer_speed=bool(getattr(args, "prefer_speed", False)),
                 refine=bool(getattr(args, "auto_refine", False)),
+                profile=_load_profile_arg(parser, getattr(args, "profile", "")),
             )
             for line in format_decision(auto_decision):
                 print(line)

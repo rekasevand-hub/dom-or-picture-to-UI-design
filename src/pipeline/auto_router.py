@@ -142,10 +142,20 @@ def decide_route(
     prefer_editable: bool = False,
     prefer_speed: bool = False,
     refine: bool = False,
+    profile=None,
 ) -> RouteDecision:
-    """判定这张图该走哪条引擎。显式意图 > 视觉特征。"""
+    """判定这张图该走哪条引擎。显式意图 > 视觉特征。
+
+    `profile` 给定时，三条分流阈值与命中门限都从 `profile.router` 读；
+    不给时走模块常量（= `TuningProfile.default()`，两者由单测绑定）。
+    """
     features = extract_features(image_path)
     preset = "refine" if refine else "fast"
+    knobs = profile.router if profile is not None else None
+    icon_dense = float(knobs.icon_field_dense) if knobs else ICON_FIELD_DENSE
+    edge_dense = float(knobs.edge_dense) if knobs else EDGE_DENSE
+    colorful_high = float(knobs.colorful_high) if knobs else COLORFUL_HIGH
+    omni_threshold = int(knobs.omni_score_threshold) if knobs else OMNI_SCORE_THRESHOLD
 
     if str(tool or "").lower() == "axure":
         return RouteDecision(
@@ -183,21 +193,21 @@ def decide_route(
 
     score = 0
     reasons: list[str] = []
-    if float(features["icon_density"]) >= ICON_FIELD_DENSE:
+    if float(features["icon_density"]) >= icon_dense:
         score += 1
         reasons.append(
-            "彩色图标场密集（%.1f ≥ %.1f 个/10万像素）" % (features["icon_density"], ICON_FIELD_DENSE)
+            "彩色图标场密集（%.1f ≥ %.1f 个/10万像素）" % (features["icon_density"], icon_dense)
         )
-    if float(features["edge_density"]) >= EDGE_DENSE:
+    if float(features["edge_density"]) >= edge_dense:
         score += 1
         reasons.append(
-            "视觉杂乱度高（边缘占比 %.3f ≥ %.3f）" % (features["edge_density"], EDGE_DENSE)
+            "视觉杂乱度高（边缘占比 %.3f ≥ %.3f）" % (features["edge_density"], edge_dense)
         )
-    if float(features["colorful_ratio"]) >= COLORFUL_HIGH:
+    if float(features["colorful_ratio"]) >= colorful_high:
         score += 1
-        reasons.append("高彩区域占比大（%.3f ≥ %.3f）" % (features["colorful_ratio"], COLORFUL_HIGH))
+        reasons.append("高彩区域占比大（%.3f ≥ %.3f）" % (features["colorful_ratio"], colorful_high))
 
-    if score >= OMNI_SCORE_THRESHOLD:
+    if score >= omni_threshold:
         return RouteDecision(
             selected_route="omni-cv",
             hybrid_preset="",
@@ -220,7 +230,7 @@ def decide_route(
         mode="balanced",
         features=features,
         reasons=reasons + (structured or ["结构化/文字主导 → 可编辑 HTML"])
-        + ["富媒体判据 %d/%d → hybrid" % (score, OMNI_SCORE_THRESHOLD)],
+        + ["富媒体判据 %d/%d → hybrid" % (score, omni_threshold)],
         score=score,
     )
 

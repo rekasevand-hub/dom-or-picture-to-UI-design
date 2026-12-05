@@ -115,9 +115,15 @@ TEXT_CLIP_TOLERANCE_PX = 8
 EARLY_STOP_PATIENCE = 2
 
 
-def should_escalate(patience: int, has_route: bool, done: bool) -> bool:
+def should_escalate(
+    patience: int,
+    has_route: bool,
+    done: bool,
+    *,
+    patience_limit: int = EARLY_STOP_PATIENCE,
+) -> bool:
     """连续回滚触顶时，是否把本轮让给 opus-medium 破局（只给一次）。"""
-    return patience >= EARLY_STOP_PATIENCE and bool(has_route) and not done
+    return patience >= int(patience_limit) and bool(has_route) and not done
 
 LOOP_EFFORT_DEFAULT = "low"
 LOOP_MAX_TOKENS_DEFAULT = 16384
@@ -150,15 +156,27 @@ def thinking_enabled(enabled: bool = True):
         core.LLM_OPTIONS["disable_thinking"] = previous
 
 
-def composite_score(metrics: dict) -> float:
+def _loop_knobs(profile):
+    """Loop 层旋钮：给了 profile 就用，没给新建默认（值等于模块常量）。"""
+    from src.tuning.profile import LoopKnobs
+
+    return profile.loop if profile is not None else LoopKnobs()
+
+
+def composite_score(metrics: dict, profile=None) -> float:
     """综合视觉分：`0.6*within30 + 0.4*within15`。
 
     within30 是"像素级像"，within15 是"细节像"。只盯 within30 会让模型倾向于
     把整块区域涂成平均色；带上 within15 才能压住"糊成一片"的偷懒解。
     """
+    gate = profile.gate if profile is not None else None
+    if gate is not None:
+        weight30, weight15 = float(gate.composite_w30), float(gate.composite_w15)
+    else:
+        weight30, weight15 = COMPOSITE_W30, COMPOSITE_W15
     return round(
-        COMPOSITE_W30 * float(metrics.get("within30") or 0.0)
-        + COMPOSITE_W15 * float(metrics.get("within15") or 0.0),
+        weight30 * float(metrics.get("within30") or 0.0)
+        + weight15 * float(metrics.get("within15") or 0.0),
         3,
     )
 
@@ -1064,6 +1082,7 @@ def build_focus_pack(
     round_index: int,
     deprioritise: set[str] | None = None,
     recrop: RecropConfig | None = None,
+    profile=None,
 ) -> dict:
     """每轮渲染完就生成一次"视觉焦点包"：ROI + 对照切图 + 定位缩略图。
 
@@ -1235,6 +1254,8 @@ def measure_roi_gains(
     ref_path: Path,
     render_path: Path,
     rois: list[dict],
+    *,
+    profile=None,
 ) -> dict:
     """量"这一轮补丁在被展示的 ROI 里到底改好了多少"。
 
@@ -1242,6 +1263,7 @@ def measure_roi_gains(
     差值就是局部收益。大画布上修一枚 24px 图标，全局 within30 只动 0.00x，
     只有按 ROI 看才知道模型真的改对了。
     """
+    knobs = _loop_knobs(profile)
     items: list[dict] = []
     best_gain = 0.0
     improved = 0
@@ -1252,7 +1274,7 @@ def measure_roi_gains(
         before = float(roi.get("mean_diff") or 0.0)
         after = _roi_mean_diff(ref_path, render_path, box)
         gain = round(before - after, 2)
-        if gain >= ROI_ACCEPT_DIFF_GAIN:
+        if gain >= knobs.roi_accept_diff_gain:
             improved += 1
         best_gain = max(best_gain, gain)
         items.append(
@@ -1863,6 +1885,7 @@ _LOOP_RULES = """\
 - 不许为了"更像"把一整块版面裁成大图贴上去（会按整屏截图拒收）；
 - 单轮最多 2 条、全局最多 6 条，超出的会被直接拒收；
 - `[x, y, w, h]` 是**原图绝对像素**，任一边小于 16px 会被判退化拒收。
+{profile_clauses}
 - 覆盖已有切片后，**同一轮不要再写 `<img>` 的 width/height 去改它的显示尺寸**：
   切片已经是 1:1 像素，按原尺寸贴回原位即可。
 
@@ -1928,6 +1951,7 @@ def build_loop_messages(
     focus: dict,
     best: dict,
     history: list[dict],
+    profile=None,
 ) -> list[dict]:
     """拼这一轮的请求：文字事实 + ROI 对照切图 + 全页定位图。"""
     canvas = pack.get("canvas") or {}
@@ -2094,6 +2118,7 @@ def build_loop_messages(
         w30=metrics.get("within30"),
         w15=metrics.get("within15"),
         max_patches=LOOP_MAX_PATCHES,
+        profile_clauses=(profile.clause_block() if profile is not None else ""),
     )
     prompt += "\n\n## 当前状态\n" + "\n".join(gate_lines)
     # 素材内容失配：这一节必须与资产路径强绑定。只说"这块不对"模型会去改尺寸，
@@ -2121,9 +2146,19 @@ def build_loop_messages(
             + "\n这些 `<img>` 引用的 PNG **本身就是错的**：改 `width/height`、改 flex、"
             "换位置都不会让图像内容变对。正确动作是 `re_crop_asset`："
             '`{{"op":"re_crop_asset","asset":"<上面的路径>","box":[x,y,w,h]}}`，'
-            "`box` 用切图上 100px 网格读出的 REF 坐标（有真值框就照抄真值框）。"
-            "重裁后如显示尺寸也不对，同一轮再用 `replace_html` 把 `<img>` 的宽高改回原尺寸。"
+            "`box` 用切图上 100px 网格读出的 REF 坐标"
+            + (
+                "；**真值框只作位置参考，尺寸按图形本身的视觉边界重新收紧**。"
+                if profile is not None and profile.clause("recrop_tight_boundary")
+                else "（有真值框就照抄真值框）。"
+            )
+            + "重裁后如显示尺寸也不对，同一轮再用 `replace_html` 把 `<img>` 的宽高改回原尺寸。"
         )
+        if profile is not None and profile.clause("recrop_tight_boundary"):
+            content_block += (
+                "\n`box` 必须按 REF 里该图形的**真实视觉紧致边界**重新量，"
+                "不许沿用当前 `<img>` 的旧宽高，也不许把相邻的文字/按钮框进来。"
+            )
     prompt += content_block
     prompt += "\n\n## 本轮焦点区（共 %d 块）\n" % len(rois) + ("\n".join(roi_lines) or "- 无")
     icon_assets = [
@@ -2505,6 +2540,7 @@ def decide(
     media_info: dict | None = None,
     anchor_info: dict | None = None,
     structure_info: dict | None = None,
+    profile=None,
 ) -> dict:
     """单调准入判定。返回 `{accept, reason, detail, deltas}`。
 
@@ -2518,12 +2554,20 @@ def decide(
     它与 `asset-reuse` 走同一条**单调减少**通道：一道 24px 的假图标对全局像素分
     几乎无影响，按"净提升"判永远是空转回滚。
     """
+    knobs = _loop_knobs(profile)
+    gate_knobs = profile.gate if profile is not None else None
+    coverage_min = (
+        float(gate_knobs.text_coverage_min) if gate_knobs is not None else core.TEXT_COVERAGE_MIN
+    )
+    abs_ratio_max = (
+        float(gate_knobs.absolute_ratio_max) if gate_knobs is not None else core.ABSOLUTE_RATIO_MAX
+    )
     best_gate = best.get("gate") or {}
     cand_gate = candidate.get("gate") or {}
     best_metrics = best.get("metrics") or {}
     cand_metrics = candidate.get("metrics") or {}
-    best_score = composite_score(best_metrics)
-    cand_score = composite_score(cand_metrics)
+    best_score = composite_score(best_metrics, profile)
+    cand_score = composite_score(cand_metrics, profile)
     deltas = {
         "composite": round(cand_score - best_score, 3),
         "within30": round(
@@ -2564,7 +2608,7 @@ def decide(
         }
     coverage_best = float(best_gate.get("text_coverage") or 0)
     coverage_cand = float(cand_gate.get("text_coverage") or 0)
-    if coverage_cand < core.TEXT_COVERAGE_MIN:
+    if coverage_cand < coverage_min:
         return {
             "accept": False,
             "reason": "rollback",
@@ -2592,11 +2636,11 @@ def decide(
         drop = float(text_info.get("coverage_before") or 0) - float(
             text_info.get("coverage_after") or 0
         )
-        if drop > TEXT_COVERAGE_FLOOR_DROP:
+        if drop > knobs.text_coverage_floor_drop:
             return {
                 "accept": False,
                 "reason": "rollback",
-                "detail": "覆盖率下跌 %.4f > %.3f" % (drop, TEXT_COVERAGE_FLOOR_DROP),
+                "detail": "覆盖率下跌 %.4f > %.3f" % (drop, knobs.text_coverage_floor_drop),
                 "deltas": deltas,
             }
 
@@ -2604,7 +2648,7 @@ def decide(
     # 丢的——`.c3` 撑宽把 `.c4` 挤成两行，发射端按 lines 出字只剩第二行。分数反而涨了。
     clip_before = int(((best_gate.get("text_clip") or {}).get("px")) or 0)
     clip_after = int(((cand_gate.get("text_clip") or {}).get("px")) or 0)
-    if clip_after > clip_before + TEXT_CLIP_TOLERANCE_PX:
+    if clip_after > clip_before + knobs.text_clip_tolerance_px:
         samples = [
             str(item.get("text") or "")
             for item in ((cand_gate.get("text_clip") or {}).get("samples") or [])[:2]
@@ -2657,7 +2701,7 @@ def decide(
                 "deltas": deltas,
             }
 
-    if float(cand_gate.get("absolute_ratio") or 0) > core.ABSOLUTE_RATIO_MAX:
+    if float(cand_gate.get("absolute_ratio") or 0) > abs_ratio_max:
         return {
             "accept": False,
             "reason": "rollback",
@@ -2683,7 +2727,7 @@ def decide(
         cleared.append("canvas-overflow")
     if (best_gate.get("nav_missing") or []) and not (cand_gate.get("nav_missing") or []):
         cleared.append("nav-missing")
-    if cleared and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+    if cleared and deltas["within30"] >= -knobs.soft_accept_w30_drop:
         return {
             "accept": True,
             "reason": "accept",
@@ -2692,7 +2736,7 @@ def decide(
         }
 
     # 2b) 素材复用"单调减少"：18→12 也算进展，否则永远清不到 0（每轮只 6 条）
-    if reuse_before > reuse_after >= 0 and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+    if reuse_before > reuse_after >= 0 and deltas["within30"] >= -knobs.soft_accept_w30_drop:
         return {
             "accept": True,
             "reason": "accept",
@@ -2707,7 +2751,7 @@ def decide(
     if placeholder_info:
         ph_before = max(0, int(placeholder_info.get("before") or 0))
         ph_after = max(0, int(placeholder_info.get("after") or 0))
-        if ph_before > ph_after and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+        if ph_before > ph_after and deltas["within30"] >= -knobs.soft_accept_w30_drop:
             return {
                 "accept": True,
                 "reason": "accept",
@@ -2778,7 +2822,7 @@ def decide(
                     and (med_before - med_after) / med_before >= 0.15
                 )
             )
-            if converged and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+            if converged and deltas["within30"] >= -knobs.soft_accept_w30_drop:
                 return {
                     "accept": True,
                     "reason": "accept",
@@ -2792,7 +2836,7 @@ def decide(
     if media_info:
         md_before = max(0, int(media_info.get("before") or 0))
         md_after = max(0, int(media_info.get("after") or 0))
-        if md_before > md_after and deltas["within30"] >= -SOFT_ACCEPT_W30_DROP:
+        if md_before > md_after and deltas["within30"] >= -knobs.soft_accept_w30_drop:
             return {
                 "accept": True,
                 "reason": "accept",
@@ -2805,7 +2849,7 @@ def decide(
     #     「全局涨 0.05」对一枚 24px 图标是天文数字（占画布 0.02%），按全局判永远是
     #     空转回滚。这里改成看被展示的那几块：只要有一块明显变好、全局不倒退，就算数。
     if roi_gains and int(roi_gains.get("improved") or 0) >= 1:
-        if deltas["within30"] >= ROI_ACCEPT_W30_FLOOR:
+        if deltas["within30"] >= knobs.roi_accept_w30_floor:
             return {
                 "accept": True,
                 "reason": "accept",
@@ -2819,7 +2863,7 @@ def decide(
             }
 
     # 3) 净提升（含等号：+0.05 也是净提升，别按噪声掐掉）
-    if deltas["composite"] >= ACCEPT_GAIN:
+    if deltas["composite"] >= knobs.accept_gain:
         return {
             "accept": True,
             "reason": "accept",
@@ -2832,7 +2876,8 @@ def decide(
     return {
         "accept": False,
         "reason": "rollback",
-        "detail": "无净提升（综合分 %+.2f，阈值 %.2f）" % (deltas["composite"], ACCEPT_GAIN),
+        "detail": "无净提升（综合分 %+.2f，阈值 %.2f）"
+        % (deltas["composite"], knobs.accept_gain),
         "deltas": deltas,
     }
 
@@ -2851,6 +2896,7 @@ def score_html(
     background: str = "",
     nav_expected: dict | None = None,
     cfg=None,
+    profile=None,
 ) -> dict:
     """把一份（已 patch 的）HTML 走一遍渲染 + 打分 + 门禁。
 
@@ -2875,6 +2921,7 @@ def score_html(
         pack,
         core._ocr_texts_for(Path(out_dir)),
         nav_expected=nav_expected,
+        profile=profile,
     )
     return {
         "round": 0,
@@ -2900,7 +2947,7 @@ def score_html(
     }
 
 
-def _choose_plan(plans: list[dict]) -> dict:
+def _choose_plan(plans: list[dict], *, profile=None) -> dict:
     """两路候选里择优：过护栏的优先，其次综合分高，最后才看手术条数。
 
     两路都渲染过、都过了 `decide`，这里只做排序，不再产生任何副作用。
@@ -2917,7 +2964,9 @@ def _choose_plan(plans: list[dict]) -> dict:
         media = int((gate.get("media_issues") or {}).get("count") or 0)
         ph = int(plan.get("ph_after") or 0)
         accept = 1 if (plan.get("decision") or {}).get("accept") else 0
-        comp = float(cand.get("composite") or composite_score(cand.get("metrics") or {}))
+        comp = float(
+            cand.get("composite") or composite_score(cand.get("metrics") or {}, profile)
+        )
         # 媒体贴错/假图标各扣一点，避免"像素对了但图贴串"的稿子赢
         return (accept, comp - 3.0 * media - 1.0 * ph, len((plan.get("applied") or {}).get("applied") or []))
 
@@ -3018,6 +3067,7 @@ def run_loop(
     loop_routes: list[dict] | None = None,
     escalation_route: dict | None = None,
     recrop: RecropConfig | None = None,
+    profile=None,
 ) -> dict:
     """从一份已打分的 Round 1 稿出发，跑 N 轮"诊断 → 手术 → 验收"。
 
@@ -3026,6 +3076,7 @@ def run_loop(
     """
     out_dir = Path(out_dir)
     ref_path = core.ref_path_for(out_dir)
+    knobs = _loop_knobs(profile)
     recrop_cfg = recrop or RecropConfig()
     recrop_used = 0
     recrop_total = int(recrop_cfg.max_total_ops)
@@ -3056,6 +3107,7 @@ def run_loop(
             round_index=index,
             deprioritise=cooldown,
             recrop=recrop_cfg,
+            profile=profile,
         )
         if not focus.get("count"):
             stop_reason = "no-roi"
@@ -3073,7 +3125,12 @@ def run_loop(
         md_before = int((focus.get("media") or {}).get("count") or 0)
         anchor_before = (best.get("gate") or {}).get("anchors") or {}
         messages = build_loop_messages(
-            round_index=index, pack=pack, focus=focus, best=best, history=history
+            round_index=index,
+            pack=pack,
+            focus=focus,
+            best=best,
+            history=history,
+            profile=profile,
         )
         vlm_started = time.time()
         main_route = loop_routes[0] if loop_routes else None
@@ -3182,6 +3239,7 @@ def run_loop(
                     background=background,
                     nav_expected=nav_expected,
                     cfg=cfg,
+                    profile=profile,
                 )
                 cand["round"] = index
                 cand["html_text"] = plan["applied"]["html"]
@@ -3194,7 +3252,7 @@ def run_loop(
                 cand["rois"] = focus.get("rois")
                 plan["candidate"] = cand
                 plan["roi"] = measure_roi_gains(
-                    ref_path, Path(str(cand["browser_png"])), focus.get("rois") or []
+                    ref_path, Path(str(cand["browser_png"])), focus.get("rois") or [], profile=profile
                 )
                 plan["text"] = text_delta(
                     best["html_text"],
@@ -3234,8 +3292,9 @@ def run_loop(
                         ),
                     },
                     structure_info=plan["structure"],
+                    profile=profile,
                 )
-            chosen = _choose_plan(plans)
+            chosen = _choose_plan(plans, profile=profile)
             # 落选的候选连沙箱一起丢：它的 loop_*.png 不能留在主目录变成孤儿
             for plan in plans:
                 if plan is not chosen and plan.get("sandbox"):
@@ -3386,7 +3445,12 @@ def run_loop(
                 continue
             patience += 1
             if patience >= EARLY_STOP_PATIENCE:
-                if should_escalate(patience, bool(escalation_route), escalated_once):
+                if should_escalate(
+                    patience,
+                    bool(escalation_route),
+                    escalated_once,
+                    patience_limit=knobs.early_stop_patience,
+                ):
                     escalated_once = True
                     escalate_next = True
                     patience = 0
@@ -3412,6 +3476,7 @@ def run_loop(
                 background=background,
                 nav_expected=nav_expected,
                 cfg=cfg,
+                profile=profile,
             )
         candidate["round"] = index
         candidate["html_text"] = applied_html["html"]
@@ -3431,7 +3496,10 @@ def run_loop(
             decision = chosen["decision"]
         else:
             roi_gains = measure_roi_gains(
-                ref_path, Path(str(candidate["browser_png"])), focus.get("rois") or []
+                ref_path,
+                Path(str(candidate["browser_png"])),
+                focus.get("rois") or [],
+                profile=profile,
             )
             text_info = text_delta(
                 best["html_text"],
@@ -3465,6 +3533,7 @@ def run_loop(
                 "after": int(((candidate.get("gate") or {}).get("media_issues") or {}).get("count") or 0),
             },
             structure_info=structure_info,
+            profile=profile,
         )
 
         # 文本护栏拦下时，先摘掉"会挤压文本的 CSS"再试一次：整批否掉会把同一轮里
@@ -3486,6 +3555,7 @@ def run_loop(
                         background=background,
                         nav_expected=nav_expected,
                         cfg=cfg,
+                profile=profile,
                     )
                     retry_candidate["round"] = index
                     retry_candidate["html_text"] = retry_html["html"]
@@ -3504,6 +3574,7 @@ def run_loop(
                         ref_path,
                         Path(str(retry_candidate["browser_png"])),
                         focus.get("rois") or [],
+                        profile=profile,
                     )
                     retry_text = text_delta(
                         best["html_text"],
@@ -3534,6 +3605,7 @@ def run_loop(
                         text_info=retry_text,
                         placeholder_info={"before": ph_before, "after": retry_ph},
                         structure_info=retry_structure,
+                        profile=profile,
                     )
                     retry_note = {
                         "dropped_patch_indices": sorted(drop),
@@ -3549,17 +3621,15 @@ def run_loop(
                         ph_after = retry_ph
                         applied_html = {**applied_html, **retry_candidate["patch"]}
         entry["metrics"] = candidate["metrics"]
-        entry["composite"] = composite_score(candidate["metrics"])
-        entry["gate"] = {
-            "ok": candidate["gate"].get("ok"),
-            "reasons": candidate["gate"].get("reasons"),
-            "warnings": candidate["gate"].get("warnings"),
-            "absolute_ratio": candidate["gate"].get("absolute_ratio"),
-            "text_coverage": candidate["gate"].get("text_coverage"),
-            "canvas_overflow": candidate["gate"].get("canvas_overflow"),
-            "nav_missing": candidate["gate"].get("nav_missing"),
-            "asset_reuse": candidate["gate"].get("asset_reuse"),
-        }
+        entry["composite"] = composite_score(candidate["metrics"], profile)
+        # v2.4：**完整** gate 落盘（以前瘦身成 8 键，离线重放 decide() 时
+        # anchor / media / crop / semantic_widgets / text_clip 全部丢失）。
+        # 只多写元数据，推理与渲染路径完全没动。
+        entry["gate"] = dict(candidate["gate"])
+        # 候选 HTML/PNG 的路径显式记下来：`loop_rN_pT` 命名约定不足以还原
+        # （单路是 `loop_rN`、重试是 `loop_rN_retry`，会撞名）。
+        entry["html"] = str(candidate.get("html") or "")
+        entry["browser_png"] = str(candidate.get("browser_png") or "")
         entry["placeholder"] = {
             **entry["placeholder"],
             "confirmed_after": ph_after,
@@ -3596,6 +3666,9 @@ def run_loop(
                     [row["target"] for row in chosen["recrop_results"] if row.get("applied")],
                 )
                 recrop_used += len(committed)
+                # 留痕以"**真正写回主目录的文件**"为准：`recrop_results` 只覆盖
+                # 当前计划解析出的动作，重试/换解析路径时可能有漏记。
+                entry["recrop_committed"] = list(committed)
                 # 同步真值框，否则下一轮 media-drift / crop-drift 会拿旧框误报
                 pack = recrop_pack(pack, chosen["recrop_results"])
                 for row in recrop_trace:
@@ -3614,7 +3687,12 @@ def run_loop(
                 for row in recrop_trace:
                     if row["status"] == "pending":
                         row["status"] = "rolled-back"
-            if should_escalate(patience, bool(escalation_route), escalated_once):
+            if should_escalate(
+                patience,
+                bool(escalation_route),
+                escalated_once,
+                patience_limit=knobs.early_stop_patience,
+            ):
                 escalated_once = True
                 escalate_next = True
                 patience = 0
@@ -3696,7 +3774,12 @@ def run_loop(
         },
         "baseline": {
             "metrics": baseline.get("metrics") or {},
-            "composite": composite_score(baseline.get("metrics") or {}),
+            "composite": composite_score(baseline.get("metrics") or {}, profile),
             "inline_svg": int(baseline.get("inline_svg") or 0),
+            # v2.4：首轮 `best` 的 gate 也要在——`decide()` 的第一轮比较基准是它，
+            # 缺了就只剩 metrics，锚点/媒体守卫无从重放。
+            "gate": dict(baseline.get("gate") or {}),
+            "html": str(baseline.get("html") or ""),
+            "browser_png": str(baseline.get("browser_png") or ""),
         },
     }
