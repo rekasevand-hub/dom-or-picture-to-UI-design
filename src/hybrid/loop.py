@@ -115,6 +115,27 @@ TEXT_CLIP_TOLERANCE_PX = 8
 EARLY_STOP_PATIENCE = 2
 
 
+def _has_geometry_defect(best: dict, focus: dict, knobs) -> bool:
+    """这一轮值不值得升档：只看**几何/结构**硬伤，不看内容措辞。
+
+    升档（换 opus-medium）一次就是 $0.06~0.08，只有当门禁真的量出了"位置错了"
+    ——锚点中位误差超门槛，或焦点区里还挂着 media-drift / layout-drift——
+    才付这笔钱。覆盖率不够、少两句文案这类问题，换更强的模型也救不回来。
+    """
+    anchors = (best.get("gate") or {}).get("anchors") or {}
+    try:
+        median_err = float(anchors.get("median_err_px") or 0.0)
+    except (TypeError, ValueError):
+        median_err = 0.0
+    if median_err >= float(knobs.escalation_min_median_err_px):
+        return True
+    for roi in focus.get("rois") or []:
+        reason = str(roi.get("reason") or "")
+        if "media-drift" in reason or "layout-drift" in reason or "crop-drift" in reason:
+            return True
+    return False
+
+
 def should_escalate(
     patience: int,
     has_route: bool,
@@ -2146,19 +2167,10 @@ def build_loop_messages(
             + "\n这些 `<img>` 引用的 PNG **本身就是错的**：改 `width/height`、改 flex、"
             "换位置都不会让图像内容变对。正确动作是 `re_crop_asset`："
             '`{{"op":"re_crop_asset","asset":"<上面的路径>","box":[x,y,w,h]}}`，'
-            "`box` 用切图上 100px 网格读出的 REF 坐标"
-            + (
-                "；**真值框只作位置参考，尺寸按图形本身的视觉边界重新收紧**。"
-                if profile is not None and profile.clause("recrop_tight_boundary")
-                else "（有真值框就照抄真值框）。"
-            )
-            + "重裁后如显示尺寸也不对，同一轮再用 `replace_html` 把 `<img>` 的宽高改回原尺寸。"
+            "`box` 用切图上 100px 网格读出的 REF 坐标（有真值框就照抄真值框）。"
+            "重裁后如显示尺寸也不对，同一轮再用 `replace_html` 把 `<img>` 的宽高改回原尺寸。"
         )
-        if profile is not None and profile.clause("recrop_tight_boundary"):
-            content_block += (
-                "\n`box` 必须按 REF 里该图形的**真实视觉紧致边界**重新量，"
-                "不许沿用当前 `<img>` 的旧宽高，也不许把相邻的文字/按钮框进来。"
-            )
+
     prompt += content_block
     prompt += "\n\n## 本轮焦点区（共 %d 块）\n" % len(rois) + ("\n".join(roi_lines) or "- 无")
     icon_assets = [
@@ -2608,6 +2620,11 @@ def decide(
         }
     coverage_best = float(best_gate.get("text_coverage") or 0)
     coverage_cand = float(cand_gate.get("text_coverage") or 0)
+    # 覆盖率底线改成**相对基线**：富媒体/长文页的起点稿天然可能低于全局下限，
+    # 用绝对 0.60 一刀切会把后续所有合法的重裁与补丁全部锁死（整页 4 轮 0 采纳）。
+    # 只要"不比当前最佳稿差太多"，就交给后面的相对跌幅与文案丢失硬门禁去判。
+    if coverage_best > 0:
+        coverage_min = min(coverage_min, coverage_best - float(knobs.text_coverage_floor_drop))
     if coverage_cand < coverage_min:
         return {
             "accept": False,
@@ -2973,6 +2990,30 @@ def _choose_plan(plans: list[dict], *, profile=None) -> dict:
     return max(pool, key=rank)
 
 
+def _is_rate_limited(exc: Exception) -> bool:
+    """上游网关限流判定（`429` / `RateLimitError` / 文案带速率关键词）。"""
+    name = type(exc).__name__
+    if "RateLimit" in name:
+        return True
+    text = str(exc)
+    return "429" in text or "rate limit" in text.lower() or "限流" in text
+
+
+def _call_patch_with_backoff(messages, cfg, route, max_tokens, effort, stream):
+    """限流时**短退避重试一次**，还不行就立刻抛出去让调用方切备路。
+
+    旧行为是让 openai 客户端自己重试（每次 1~2s，连续多次），单路 429 能把一轮
+    拖到 5 分钟还拿不到结果；这里改成"0.8s 一次 + 立即失败"，把时间让给可用备路。
+    """
+    try:
+        return _call_patch(messages, cfg, route, max_tokens, effort, stream)
+    except Exception as exc:  # noqa: BLE001 - 只对限流做退避，其他错误原样抛
+        if not _is_rate_limited(exc):
+            raise
+        time.sleep(0.8)
+        return _call_patch(messages, cfg, route, max_tokens, effort, stream)
+
+
 def _call_patch(messages, cfg, route, max_tokens, effort, stream):
     """跑一次 patch 生成。`route` 给定时按 route 的模型/思考档发，否则沿用旧全局开关。
 
@@ -3040,7 +3081,7 @@ def _dual_patch(messages, cfg, main_route, alt_route, max_tokens, effort, stream
 
     if main_payload is None and alt_payload is None:
         route = core._fallback_route()
-        main_payload = _call_patch(messages, cfg, route, max_tokens, effort, stream)
+        main_payload = _call_patch_with_backoff(messages, cfg, route, max_tokens, effort, stream)
         errors.append("fallback: deepseek(none)")
     if main_payload is None:
         main_payload, alt_payload = alt_payload, None
@@ -3091,6 +3132,8 @@ def run_loop(
     # 否则 `opus-medium` 永远轮不到（v1.9 实机 t3 两轮回滚直接 no-progress 就是这个）。
     escalated_once = False
     escalate_next = False
+    escalations_used = 0
+    gate_deadlock = False
     stop_reason = "rounds-exhausted"
     history: list[dict] = []
     # 上一轮把分拉低的门禁类别：下一轮让位（只让一轮，之后自动恢复）
@@ -3098,6 +3141,9 @@ def run_loop(
 
     for index in range(1, max(0, int(rounds)) + 1):
         round_started = time.time()
+        # 每轮先置空：后面的门禁死锁判定会读它，而解析失败/空输出路径会提前 continue，
+        # 不初始化就会踩 UnboundLocalError（旧单测就是这么报出来的）。
+        decision: dict = {}
         focus = build_focus_pack(
             ref_path,
             Path(str(best["browser_png"])),
@@ -3137,13 +3183,17 @@ def run_loop(
         alt_route = None
         if loop_routes and len(loop_routes) > 1:
             alt_route = loop_routes[1]
-            # flagship 破局升档：连续两轮没进展、或本轮还在报顽固漂移，就把第二路换成 opus-medium
-            if escalation_route and (
-                escalate_next
-                or patience >= 2
-                or any("drift" in str(r.get("reason") or "") for r in (focus.get("rois") or []))
-            ):
-                alt_route = escalation_route
+            # 破局升档（换 opus-medium）必须同时满足三条，缺一不升：
+            #   1. 还没用满单页硬顶 `flagship_max_escalations`；
+            #   2. **有明确几何/结构硬伤**——锚点中位误差超门槛，或焦点里还挂着
+            #      未清零的 media-drift / layout-drift；
+            #   3. 不是门禁死锁（上一轮整轮被判回滚且原因只有覆盖率/文案缺失，
+            #      换更强的模型也救不了，只会烧钱）。
+            if escalation_route and escalations_used < knobs.flagship_max_escalations:
+                hard_defect = _has_geometry_defect(best, focus, knobs)
+                if escalate_next and hard_defect and not gate_deadlock:
+                    alt_route = escalation_route
+                    escalations_used += 1
             escalate_next = False
         try:
             if alt_route is not None:
@@ -3154,7 +3204,7 @@ def run_loop(
                 if route_errors:
                     print("[loop] 单路降级：%s" % " | ".join(route_errors))
             else:
-                raw, usage, call_info = _call_patch(
+                raw, usage, call_info = _call_patch_with_backoff(
                     messages, cfg, main_route, max_tokens, effort, stream
                 )
                 alt_payload = None
@@ -3443,6 +3493,11 @@ def run_loop(
             if empty_round:
                 # 接口抽风不等于"改不动"：不耗 patience，也别把这一轮当成早停证据
                 continue
+            # 门禁死锁：回滚原因只由覆盖率/文案缺失引起——这类问题换更强模型无效
+            detail = str((decision or {}).get("detail") or "")
+            gate_deadlock = any(
+                token in detail for token in ("覆盖率", "丢失文案", "文本截断")
+            )
             patience += 1
             if patience >= EARLY_STOP_PATIENCE:
                 if should_escalate(

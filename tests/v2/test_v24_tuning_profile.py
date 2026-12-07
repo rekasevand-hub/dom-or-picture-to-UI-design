@@ -166,32 +166,41 @@ def test_recrop_config_passthrough(tmp_path):
     assert config.min_side_px == 16
 
 
-def test_example_experiment_profile_only_toggles_clause():
+def test_experiment_profile_is_retired():
+    """v2.5：`recrop_tight_boundary` 4 次实证无效，示例档案随之下线。"""
     path = Path("profiles") / "exp_tight_recrop.json"
-    if not path.is_file():
-        pytest.skip("示例档案不在当前工作目录")
-    profile = TuningProfile.load(path)
-    assert profile.clause("recrop_tight_boundary") is True
-    assert profile.gate == GateKnobs()
-    assert profile.loop == LoopKnobs()
-    assert profile.perception == PerceptionKnobs()
+    assert not path.is_file()
+    with pytest.raises(ProfileError):
+        TuningProfile.default().with_clause("recrop_tight_boundary", True)
 
 
 # ── 3. 提示词条款 ───────────────────────────────────────────────────────
 
-def test_clause_block_is_generic_and_opt_in():
+def test_clause_block_is_generic_and_opt_in(monkeypatch):
+    """条款机制本身要能用；生产条款在 v2.5 已全部下线（只留空底座）。
+
+    这里用一个**测试专用**条款验证机制：登记 id + 文案 → 开启后进提示词，
+    关闭时 `default` 的提示词逐字不变。
+    """
+    from src.tuning import profile as profile_mod
+
+    monkeypatch.setattr(profile_mod, "CLAUSE_IDS", ("test_clause",))
+    monkeypatch.setattr(
+        profile_mod, "_CLAUSE_TEXTS", {"test_clause": "- 测试条款：只用于机制验证。"}
+    )
+
     default_text = loop._LOOP_RULES.format(
         round=1, w30=90.0, w15=80.0, max_patches=12, profile_clauses=""
     )
     assert "本档案额外约束" not in default_text
 
-    profile = TuningProfile.default().with_clause("recrop_tight_boundary", True)
+    profile = TuningProfile.default().with_clause("test_clause", True)
     enabled = loop._LOOP_RULES.format(
         round=1, w30=90.0, w15=80.0, max_patches=12, profile_clauses=profile.clause_block()
     )
     assert "本档案额外约束" in enabled
-    assert "视觉边界" in enabled
-    # 通用条款：不许出现页面名或写死像素
+    assert "测试条款" in enabled
+    # 条款文案不许出现页面名或写死像素
     for banned in ("p5", "p4", "t3", "416", "110"):
         assert banned not in enabled
 
@@ -718,7 +727,7 @@ def test_profile_override_actually_changes_composite():
 
 # ── 11. 条款真的进了 Loop 提示词 ────────────────────────────────────────
 
-def test_build_loop_messages_injects_clause_only_when_enabled(tmp_path):
+def test_build_loop_messages_injects_clause_only_when_enabled(tmp_path, monkeypatch):
     """`profile` 一路传到 `build_loop_messages`，条款才会出现在提示词里。"""
     focus = {
         "count": 1,
@@ -738,10 +747,16 @@ def test_build_loop_messages_injects_clause_only_when_enabled(tmp_path):
     )
     assert "本档案额外约束" not in json.dumps(base, ensure_ascii=False)
 
-    profile = TuningProfile.default().with_clause("recrop_tight_boundary", True)
+    from src.tuning import profile as profile_mod
+
+    monkeypatch.setattr(profile_mod, "CLAUSE_IDS", ("test_clause",))
+    monkeypatch.setattr(
+        profile_mod, "_CLAUSE_TEXTS", {"test_clause": "- 测试条款：只用于机制验证。"}
+    )
+    profile = TuningProfile.default().with_clause("test_clause", True)
     with_clause = loop.build_loop_messages(
         round_index=1, pack={"assets": []}, focus=focus, best=best, history=[], profile=profile
     )
     flattened = json.dumps(with_clause, ensure_ascii=False)
     assert "本档案额外约束" in flattened
-    assert "视觉边界" in flattened
+    assert "测试条款" in flattened

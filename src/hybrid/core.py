@@ -2478,7 +2478,9 @@ def build_grounding_pack(
                 "_sort": min(float(it["box"][1]) for it in members),
                 "section": "数据表格" if not table.get("empty") else "空表（仅表头）",
                 "role": "table",
-                "table": table,
+                # 列宽占比 + 对齐：确定性几何量，零 Token。R1 提示词拿它约束
+                # `table-layout: fixed` + `<colgroup>`，避免模型自己猜列宽。
+                "table": {**table, "column_profile": _table_column_profile(texts, table, members)},
             }
         )
 
@@ -2660,6 +2662,9 @@ def build_grounding_pack(
             "brand_logo": bool(logo_record),
             # 逐框清单（logo / media / crop）：锚点差分与闭环守卫按它剔除"图片里的字"
             "image_asset_boxes": [[int(v) for v in box] for box in image_asset_boxes],
+            # 完全落在图片资产框内的 OCR 文案：它们由 `<img>` 像素承担，
+            # 不该出现在 HTML 覆盖率的分母里（否则富媒体页会被永久扣分）。
+            "media_baked_texts": _texts_inside_boxes(texts, image_asset_boxes),
             "sidebar_rows_pixel": int(pixel_sidebar_rows),
             # 这句是给验收的人看的：v2 的提示词里没有逐条像素坐标。
             "coordinates_in_prompt": False,
@@ -2823,6 +2828,30 @@ __COLUMNS_RULE__
     作为**独立顶层块**放置——`position:absolute` 贴到它的真实位置，或 `position:sticky`；
     **不要**塞进底部普通文档流，否则会把下方正文整体挤上去。
     `absolute` 只给这类浮层用，其余布局仍用 flex/grid/table。
+
+【数据表格】
+- 一律 `table-layout:fixed` + `<colgroup><col style="width:N%">`，列宽按真值包
+  `column_profile.col_widths_pct` **显式分配**（合计 100%）；没有给就用等分，
+  **禁止**让浏览器自动算列宽——自动算在导出端会把右侧列挤没。
+- 表头与单元格分别设 `text-align`：真值包给了 `header_align` 就照它，
+  没给就表头居中、正文左对齐；**不要**整表统一用一种对齐。
+- 单元格里放多个操作项（图标 + 文字）时用 `display:flex; gap:8px;`，
+  不许让它们首尾相顶或叠在一起。
+
+【多列表单与原生控件】
+- 多列表单优先 `display:grid`，标签列用固定比例（如 `grid-template-columns: 120px 1fr`）
+  并 `text-align:right`，控件列占满剩余宽度。
+- 下拉框用原生 `<select>` + `appearance:none`，箭头用**内联 `<svg>`** 绝对定位；
+  **禁止**用 CSS border 三角形或渐变画箭头（导出端会静默丢失或变灰块）。
+- 未勾选复选框：干净白底 + 浅灰 1px 边框 + `appearance:none`，不要用字符符号冒充。
+
+【矢量图标卫生】
+- 常规 UI 图标（菜单、工具栏、排序、操作列、状态）一律用**极简单 `<path>` 的
+  24×24 内联 `<svg>`**，`fill="none" stroke="currentColor"`，随文字颜色走。
+- **严禁**拿汉字（如 `山`、`文`）、空方框（`□`、`■`）、几何符号（`▲`、`※`、`▣`）
+  冒充图标——它们在导出端要么变成缺字空洞，要么变成色块。
+- **严禁**用 `border-x-transparent` 之类的零宽高边框三角形画装饰；
+  需要三角就用 `<svg><path d="…"/></svg>`。
 
 【提交前自检】
 - 卡片、表单、表格里有没有 `position:absolute`？有 → 改成 flex/grid/table。
@@ -5071,7 +5100,7 @@ def text_coverage(html: str, pack: dict) -> float:
     再整条包含判定。**不做模糊匹配**——`¥1.16` 与 `￥1.16`、`1017 新版` 与
     `1017新版` 视为同一条，但"两个字的差异"仍然算漏。
     """
-    texts = _outline_texts(pack)
+    texts = _outline_texts(pack, exclude=set((pack.get("meta") or {}).get("media_baked_texts") or []))
     if not texts:
         return 1.0
     haystack = _normalise_text(html)
@@ -5079,8 +5108,89 @@ def text_coverage(html: str, pack: dict) -> float:
     return round(hit / float(len(texts)), 3)
 
 
-def _outline_texts(pack: dict) -> list[str]:
-    """把 `content_outline` 还原成原始文案列表（去重前先去空白、丢掉单字符噪声）。"""
+def _texts_inside_boxes(texts: list[dict], boxes: list[list[int]]) -> list[str]:
+    """返回整体落在 `boxes` 里的 OCR 文案（通用几何判定，不做任何页面特判）。
+
+    判定用"框中心点 + 四角"：只要 OCR 框完全被某个图片资产框包住就算烘焙文字。
+    只做包含关系，不做重叠比例，避免把跨在切片边界上的标题误排除。
+    """
+    if not boxes:
+        return []
+    kept: list[str] = []
+    for item in texts or []:
+        raw = str(item.get("text") or "").strip()
+        if len(raw) < 2:
+            continue
+        try:
+            x, y, w, h = (float(v) for v in (item.get("box") or [])[:4])
+        except (TypeError, ValueError):
+            continue
+        for box in boxes:
+            try:
+                bx, by, bw, bh = (float(v) for v in box[:4])
+            except (TypeError, ValueError):
+                continue
+            if x >= bx and y >= by and x + w <= bx + bw and y + h <= by + bh:
+                kept.append(raw)
+                break
+    return kept
+
+
+def _table_column_profile(
+    texts: list[dict], table: dict, members: list[dict]
+) -> dict[str, Any]:
+    """表头/正文 OCR 框 → 每列宽度占比与对齐（纯几何，零模型）。
+
+    做法：取表头文案在 OCR 里的真实框，按 x 升序排；列边界 = 相邻表头 x 中点，
+    首列左边界取表头框左沿、末列右边界取表头框右沿。这样即使表格没有线框，
+    也能得到一组**加起来正好 100%** 的列宽。
+    """
+    columns = [str(name) for name in (table.get("columns") or [])]
+    if len(columns) < 2:
+        return {}
+    by_text = {}
+    for item in texts or []:
+        raw = str(item.get("text") or "").strip()
+        if raw and raw not in by_text:
+            by_text[raw] = [int(v) for v in (item.get("box") or [])[:4]]
+    picked: list[tuple[float, float, float, str]] = []  # (x0, x1, center, name)
+    for name in columns:
+        box = by_text.get(name)
+        if not box or len(box) != 4:
+            continue
+        x, _y, w, _h = box
+        picked.append((float(x), float(x + w), float(x) + w / 2.0, name))
+    if len(picked) < 2:
+        return {}
+    picked.sort(key=lambda row: row[0])
+    # 列边界：相邻两列交界取两个表头中线的中点
+    boundaries = [picked[0][0]]
+    for left, right in zip(picked, picked[1:]):
+        boundaries.append((left[2] + right[2]) / 2.0)
+    boundaries.append(picked[-1][1])
+    widths = [max(0.0, boundaries[i + 1] - boundaries[i]) for i in range(len(picked))]
+    total = sum(widths) or 1.0
+    pct = [round(width * 100.0 / total, 1) for width in widths]
+    # 对齐：表头文字中心与列中心偏差 < 12% 列宽 → center，否则 left
+    align_h: list[str] = []
+    for index, (_x0, _x1, center, _name) in enumerate(picked):
+        column_center = (boundaries[index] + boundaries[index + 1]) / 2.0
+        span = max(1.0, boundaries[index + 1] - boundaries[index])
+        align_h.append("center" if abs(center - column_center) <= span * 0.12 else "left")
+    return {
+        "col_count": len(picked),
+        "col_widths_pct": pct,
+        "header_align": align_h,
+        "columns": [row[3] for row in picked],
+    }
+
+
+def _outline_texts(pack: dict, exclude: set[str] | None = None) -> list[str]:
+    """把 `content_outline` 还原成原始文案列表（去重前先去空白、丢掉单字符噪声）。
+
+    `exclude` 是"已经烘焙进位图切片"的文案（见 `meta.media_baked_texts`）：
+    它们本来就该由 `<img>` 承担，算进 HTML 覆盖率分母只会永远扣分。
+    """
     raw: list[str] = []
     for section in pack.get("content_outline") or []:
         table = section.get("table")
@@ -5095,7 +5205,11 @@ def _outline_texts(pack: dict) -> list[str]:
             items = card.get("items") if isinstance(card, dict) else card
             for item in items or []:
                 raw.extend(part.strip() for part in str(item).split("｜"))
-    return [text for text in raw if len(text.strip()) >= 2]
+    texts = [text for text in raw if len(text.strip()) >= 2]
+    if exclude:
+        normalized = {_normalise_text(item) for item in exclude}
+        texts = [text for text in texts if _normalise_text(text) not in normalized]
+    return texts
 
 
 def _generate_and_score(
@@ -6214,6 +6328,8 @@ def run_once(
         if pack_path.is_file() and report_path.is_file() and final_html_path.is_file():
             print(f"[pack ] resume：复用 {pack_path.name} 与 final.html")
             previous = json.loads(report_path.read_text(encoding="utf-8"))
+            # 标记"这一轮是复用发射"：`_emit_phase` 据此不覆盖首跑的真实墙钟。
+            previous["reuse"] = True
             pack = json.loads(pack_path.read_text(encoding="utf-8"))
             composition = previous["composition"]
             # **不要覆盖首次生成的 `llm` 块**：补发 axure 时通常不带 --hybrid-model，
@@ -6459,7 +6575,36 @@ def _emit_phase(
     if composition.get("loop_trace") is not None:
         # 闭环留痕单独一块：ROI / Patch / 采纳判定 / 分数轨迹 / token。
         result["loop_trace"] = composition["loop_trace"]
-    result["total_seconds"] = round(time.time() - started, 2)
+    # 两条零成本质量指标：必须在 `12_design.json` **写完之后**读——放在发射前会永远
+    # 读到上一轮的旧树（首跑时甚至不存在）。白底大页面靠 w30 会掩盖文本塌陷。
+    design_path = out_dir / "run_figma" / "12_design.json"
+    if design_path.is_file():
+        try:
+            from src.tuning import metrics as quality_metrics
+
+            result.setdefault("emit", {})
+            result["emit"]["quality"] = quality_metrics.quality_report(
+                json.loads(design_path.read_text(encoding="utf-8")),
+                int((pack.get("meta") or {}).get("text_count") or 0),
+            )
+        except Exception as exc:  # noqa: BLE001 - 指标失败不能影响发射
+            result.setdefault("emit", {})["quality_error"] = "%s: %s" % (
+                type(exc).__name__,
+                str(exc)[:120],
+            )
+
+    # 复用发射（`--hybrid-reuse`，典型是补发 Axure）**不许覆盖主流程的真实墙钟**：
+    # 那一轮只花了十几秒，覆盖上去会让成本/耗时账本失真（同一页两次记成 20s）。
+    # 复用耗时单独记在 `reuse_runs`，主流程墙钟保留首跑值。
+    elapsed = round(time.time() - started, 2)
+    previous_total = result.get("total_seconds")
+    if previous_total and result.get("reuse"):
+        runs = list(result.get("reuse_runs") or [])
+        runs.append({"emit": sorted(emit), "seconds": elapsed})
+        result["reuse_runs"] = runs
+        result.setdefault("axure_seconds", elapsed if "axure" in emit else None)
+    else:
+        result["total_seconds"] = elapsed
     (out_dir / "hybrid_report.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

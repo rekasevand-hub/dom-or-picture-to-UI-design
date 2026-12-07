@@ -40,6 +40,34 @@ DEFAULT_BROWSER_ENGINE = "chromium"
 SUPPORTED_BROWSER_ENGINES = ("chromium", "webkit", "firefox")
 
 
+def clip_box_in_rect_space(
+    left: float,
+    top: float,
+    rect_width: float,
+    rect_height: float,
+    offset_width: float,
+    offset_height: float,
+    client_width: float,
+    client_height: float,
+    border_left: float = 0.0,
+    border_top: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """把 overflow 祖先的 padding box 换算进 `getBoundingClientRect()` 的坐标空间。
+
+    这是 `DOM_JS` 里 `clipOf()` 那段换算的 **Python 镜像**：浏览器在 CSS `zoom != 1`
+    时返回两套坐标——rect 是缩放后的视觉坐标，`offsetWidth` / `clientWidth` 是缩放前的
+    布局盒尺寸。直接 `rect.left + clientWidth` 会在 `zoom > 1` 时把裁剪右边界压在
+    未缩放宽度上，整页右侧被切掉；`zoom == 1` 时缩放比恒为 1，结果与旧口径逐位相同。
+
+    返回 `(x0, y0, x1, y1)`，均为 rect 空间（缩放后）坐标。
+    """
+    sx = rect_width / offset_width if offset_width else 1.0
+    sy = rect_height / offset_height if offset_height else 1.0
+    x0 = float(left) + float(border_left) * sx
+    y0 = float(top) + float(border_top) * sy
+    return (x0, y0, x0 + float(client_width) * sx, y0 + float(client_height) * sy)
+
+
 def normalize_browser_engine(value: str | None) -> str:
     engine = str(value or DEFAULT_BROWSER_ENGINE).strip().lower()
     if engine not in SUPPORTED_BROWSER_ENGINES:
@@ -312,10 +340,18 @@ DOM_JS = r"""
       const pcs = getComputedStyle(p);
       if (pcs.overflowX !== 'visible' || pcs.overflowY !== 'visible') {
         const pr = p.getBoundingClientRect();
-        const bl = parseFloat(pcs.borderLeftWidth) || 0;
-        const bt = parseFloat(pcs.borderTopWidth) || 0;
+        // CSS `zoom` 下两套坐标是不同空间：`getBoundingClientRect()` 报**缩放后**
+        // 的视觉坐标，而 `offsetWidth/clientWidth` 报**缩放前**的布局盒尺寸。
+        // 直接相加会把裁剪矩形建在未缩放宽高上——zoom=1.242 时整页右侧 19.5%
+        // 连同比 2048 更靠右的列（含固定列与它的阴影）被整体裁掉。
+        // 用 rect÷offset 实测出缩放比，把 border 与 client 尺寸换算进 rect 空间；
+        // zoom==1 时 sx/sy 恒为 1，数值与旧口径**逐位相同**。
+        const sx = p.offsetWidth > 0 ? pr.width / p.offsetWidth : 1;
+        const sy = p.offsetHeight > 0 ? pr.height / p.offsetHeight : 1;
+        const bl = (parseFloat(pcs.borderLeftWidth) || 0) * sx;
+        const bt = (parseFloat(pcs.borderTopWidth) || 0) * sy;
         const bx0 = pr.left + bl, by0 = pr.top + bt;
-        const bx1 = bx0 + p.clientWidth, by1 = by0 + p.clientHeight;
+        const bx1 = bx0 + p.clientWidth * sx, by1 = by0 + p.clientHeight * sy;
         res = res ? [Math.max(res[0], bx0), Math.max(res[1], by0),
                      Math.min(res[2], bx1), Math.min(res[3], by1)]
                   : [bx0, by0, bx1, by1];

@@ -31,11 +31,13 @@ PROFILE_LAYERS = ("router", "perception", "gate", "loop", "recrop", "clauses")
 
 #: 已实现的布尔条款。**默认全部 False** —— `default` profile 与 v2.3.0 逐位等价
 #: 的前提就是这里没有一条默认开着的条款。
-CLAUSE_IDS = (
-    #: 重裁 `box` 必须按 REF 中目标图形的真实视觉紧致边界重新估测，不许沿用
-    #: 当前 `<img>` 的旧宽高、也不许把相邻 HTML 文字/按钮一起框进来。
-    "recrop_tight_boundary",
-)
+#: 已实现的布尔条款。
+#:
+#: v2.5 起**不再有生产条款**：`recrop_tight_boundary` 在 Flash 与 Claude 上共 4 次
+#: 实测均无效（模型照抄真值框，416×110 一格没收），已下线。保留这个空底座是为了
+#: 让 `TuningProfile.clauses` 的机制（加载/校验/渲染）继续可用，后续实验条款
+#: 只需在这里登记 id 与 `_CLAUSE_TEXTS` 文案。
+CLAUSE_IDS: tuple[str, ...] = ()
 
 
 class ProfileError(ValueError):
@@ -124,6 +126,11 @@ class LoopKnobs:
     # G12
     early_stop_w30: float = 96.5
     early_stop_patience: int = 2
+    # G13 破局（升档 opus）控制：单页硬顶 + 触发门槛
+    #: 单页最多升档几次。超过这个数就是"用最强模型反复重画"，成本会顶穿毛利红线。
+    flagship_max_escalations: int = 1
+    #: 只有"锚点中位误差超过这个像素"或"仍有未清零的 media/layout drift"才值得升档。
+    escalation_min_median_err_px: float = 25.0
 
 
 #: `RecropConfig` 的 11 个字段默认值。这里放一份纯 dict 而不是直接持有
@@ -355,15 +362,8 @@ def _merge_clauses(raw: Any, *, strict: bool) -> dict[str, bool]:
 
 # ── 条款渲染（100% 通用表述，不含页面名与像素常数）────────────────────────
 
-_CLAUSE_TEXTS: dict[str, str] = {
-    "recrop_tight_boundary": (
-        "- **重裁框必须紧贴目标本身**：`re_crop_asset` / `crop_from_ref` 的 `box` 要按参考图里"
-        "**该图形的真实视觉边界**重新量宽高，不许沿用当前 `<img>` 的旧 `width/height`"
-        "（哪怕它现在被 CSS 定死了）。若上面给了「原图真值框」，它只说明这块内容**大概在**"
-        "那一带，**不是**可以直接照抄的尺寸：仍要按图形本身收紧，把框内属于相邻文字、按钮、"
-        "下一块内容的部分全部让出去。切边宁可收紧一两个像素，也不要把邻元素吞进切片。"
-    ),
-}
+#: 条款 id → 提示词文案。生产代码里**不许**出现具体页面名或写死像素。
+_CLAUSE_TEXTS: dict[str, str] = {}
 
 
 def render_clauses(clauses: Mapping[str, bool] | None) -> str:

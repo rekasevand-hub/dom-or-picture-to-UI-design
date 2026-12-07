@@ -133,6 +133,9 @@ class PlatformFontProbe:
             except Exception:  # noqa: BLE001 - cleanup is best effort
                 pass
         summary = apply_platform_font_provenance(node_list, rows)
+        # 先按 CDP 证据落字族，再对整批含 CJK 的节点做可渲染字族兜底：
+        # 没有 probe 证据的节点 `fontFamily` 还是整条 CSS 栈，Figma 认不出来。
+        summary.update(ensure_cjk_font_family(node_list))
         summary["errors"] = errors
         summary["status"] = (
             "pass"
@@ -142,6 +145,104 @@ class PlatformFontProbe:
             else "partial"
         )
         return summary
+
+
+#: CJK 文本判定：汉字（含扩展 A / 兼容区）、假名、谚文。只要命中一个字就算 CJK 节点。
+_CJK_RE = re.compile(
+    "[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    "\u3040-\u30ff\uac00-\ud7af]"
+)
+#: 支持中日韩字形的字体族关键字（小写匹配，去引号与空格后比较）。
+_CJK_FONT_HINTS = (
+    "notosanssc",
+    "notosanscjk",
+    "notoserifcjk",
+    "sourcehansans",
+    "sourcehanserif",
+    "pingfangsc",
+    "pingfang",
+    "microsoftyahei",
+    "微软雅黑",
+    "hiraginosansgb",
+    "hiragino",
+    "simhei",
+    "simsun",
+    "songti",
+    "heiti",
+    "dengxian",
+    "等线",
+    "苹方",
+    "黑体",
+    "宋体",
+    "思源黑体",
+    "思源宋体",
+)
+#: 请求栈里一个 CJK 字体都没有时的兜底。Figma 云端原生带这个字族。
+CJK_FALLBACK_FAMILY = "Noto Sans SC"
+
+
+def has_cjk_text(value: Any) -> bool:
+    """文本里有没有中日韩字符。空白与纯拉丁/符号一律返回 False。"""
+    return bool(_CJK_RE.search(str(value or "")))
+
+
+def _family_tokens(stack: Any) -> list[str]:
+    """把 CSS `font-family` 栈切成字体族名（去引号，保留原始大小写）。"""
+    tokens = []
+    for raw in re.split(r"\s*,\s*", str(stack or "")):
+        name = raw.strip().strip("\"'").strip()
+        if name:
+            tokens.append(name)
+    return tokens
+
+
+def is_cjk_capable_family(name: Any) -> bool:
+    """这个字体族名是否属于"带中日韩字形"的那一类。"""
+    key = re.sub(r"[\s\-\_]+", "", str(name or "").lower())
+    return any(hint in key for hint in _CJK_FONT_HINTS)
+
+
+def resolve_cjk_font_family(requested: Any, text: Any) -> str | None:
+    """含 CJK 文本时，从请求栈里挑出**首个支持 CJK 的字体族**。
+
+    返回 `None` 表示"不需要改写"（纯拉丁文本，调用方保持原行为）。
+    请求栈全是纯拉丁字体（例如只有 `Arial`）时回退 `CJK_FALLBACK_FAMILY`
+    —— 否则 Figma 会按首个拉丁字族渲染，中日韩字符全成空洞。
+    """
+    if not has_cjk_text(text):
+        return None
+    for family in _family_tokens(requested):
+        if is_cjk_capable_family(family):
+            return family
+    return CJK_FALLBACK_FAMILY
+
+
+def ensure_cjk_font_family(nodes: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """对**所有**含 CJK 的节点补齐可渲染字族（不改纯拉丁节点的任何值）。
+
+    `apply_platform_font_provenance` 只在 CDP 有证据时才落 `fontFamily`，而真实站点里
+    大量节点拿不到 probe 结果、`fontFamily` 仍是整条 CSS 栈。Figma 只认单个字族名，
+    整条栈送进去等于没指定，最终按首个拉丁字族回退 → 中文留空洞。
+    """
+    inspected = 0
+    changed = 0
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        text = node.get("text") or node.get("placeholder") or node.get("value")
+        if not has_cjk_text(text):
+            continue
+        inspected += 1
+        requested = node.get("fontFamily") or node.get("fontFamilyRequested")
+        resolved = resolve_cjk_font_family(requested, text)
+        if not resolved:
+            continue
+        if str(node.get("fontFamily") or "") != resolved:
+            node.setdefault("fontFamilyRequested", requested)
+            node["fontFamily"] = resolved
+            node["fontFamilyResolution"] = "cjk-stack-preference"
+            changed += 1
+    return {"cjk_node_count": inspected, "cjk_resolved_count": changed}
 
 
 def is_generic_font_stack(value: Any) -> bool:
