@@ -674,13 +674,24 @@ DOM_JS = r"""
     // （text/search/... 与不带 type）。checkbox/radio 的 value="on" 与密码框的
     // 圆点都不是可见文本，采进来会污染 text。
     const textTypes = /^(|text|search|email|number|tel|url|date|datetime-local|month|week|time)$/;
+    // 原生 <select> 的可见文本是"当前选中项的文字"，不是 `value`（那是 option 的
+    // value 属性，常是编号）也不是 `textContent`（会把全部 option 连成一长串）。
+    // 漏了它，下拉框在导出端就是一只空白盒子。
+    const isSelect = el.tagName === 'SELECT';
     const isTextField = el.tagName === 'TEXTAREA'
-      || (el.tagName === 'INPUT' && textTypes.test((el.getAttribute('type') || '').toLowerCase()));
-    const fieldValue = (isTextField && typeof el.value === 'string')
-      ? el.value.trim().slice(0, 200) : '';
+      || (el.tagName === 'INPUT' && textTypes.test((el.getAttribute('type') || '').toLowerCase()))
+      || isSelect;
+    const selectedText = isSelect && el.options && el.selectedIndex >= 0
+      && el.options[el.selectedIndex]
+      ? String(el.options[el.selectedIndex].text || '').trim().slice(0, 200)
+      : '';
+    const fieldValue = isSelect
+      ? selectedText
+      : ((isTextField && typeof el.value === 'string') ? el.value.trim().slice(0, 200) : '');
     // 可见文本：叶子元素取 textContent，输入类元素退回 value（textarea 的可见内容
-    // 通常只存在于 value 里），两者都没有才是空文本。
-    const visible = rawText || fieldValue;
+    // 通常只存在于 value 里），两者都没有才是空文本。`<select>` 反过来——优先选中项
+    // 文本，没有 option 时才退回 textContent。
+    const visible = isSelect ? (fieldValue || rawText) : (rawText || fieldValue);
     const hasText = visible.length > 0;
     const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 200);
     // 文本排版盒（textBox）：输入类是“内容盒里放一行行框”的位置（placeholder/value
@@ -1168,6 +1179,18 @@ DOM_JS = r"""
     if (overflowY !== 'visible') rec.overflowY = overflowY;
     if (textOverflow !== 'clip') rec.textOverflow = textOverflow;
     const clipsToBounds = overflowX !== 'visible' || overflowY !== 'visible';
+    if (el.tagName === 'INPUT') {
+      const itype = (el.getAttribute('type') || '').toLowerCase();
+      if (itype === 'checkbox' || itype === 'radio') {
+        // `accent-color` 驱动的选中填充在导出端最容易被吃掉：这里把"已选中"与
+        // 实际 accent 颜色一起记下来，编译层据此上色（未选中保持原样）。
+        rec.checked = !!el.checked;
+        if (el.checked) {
+          const accent = cs.accentColor && cs.accentColor !== 'auto' ? cs.accentColor : '';
+          if (accent) rec.checkedFill = accent;
+        }
+      }
+    }
     if (clipsToBounds) rec.clipToBounds = true;
     if (clipsToBounds || el.scrollWidth > el.clientWidth + 1
         || el.scrollHeight > el.clientHeight + 1) {

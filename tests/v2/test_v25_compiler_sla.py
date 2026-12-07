@@ -241,3 +241,70 @@ def test_quality_metrics_on_design_tree():
 def test_quality_metrics_handle_empty_design():
     assert quality_metrics.editability({"elements": []}) == 0.0
     assert quality_metrics.text_completeness({"elements": []}, 0) == 1.0
+
+
+# ── 8. 原生 select 文本 / checkbox 选中态（采集端）────────────────────────
+
+def test_select_uses_selected_option_text():
+    from src.app.services.structure.capture import DOM_JS
+
+    assert "selectedIndex" in DOM_JS
+    assert "options[el.selectedIndex]" in DOM_JS
+    # 选中项文本优先于 textContent（后者会把全部 option 连成一长串）
+    assert "isSelect ? (fieldValue || rawText)" in DOM_JS
+
+
+def test_checked_checkbox_records_accent_fill():
+    from src.app.services.structure.capture import DOM_JS
+
+    assert "rec.checked" in DOM_JS
+    assert "checkedFill" in DOM_JS
+    assert "accentColor" in DOM_JS
+
+
+def test_dom_style_applies_checked_fill():
+    """已勾选的复选框要拿到 accent 底色；未勾选保持原样。"""
+    from src.app.services.structure.providers.dom import _apply_checked_fill
+
+    style = _apply_checked_fill({"fillColor": "#ffffff"}, {"checked": True, "checkedFill": "rgb(18, 191, 193)"})
+    assert style["fillColor"] == "rgb(18, 191, 193)"
+    assert style["borderColor"] == "rgb(18, 191, 193)"
+
+    untouched = _apply_checked_fill({"fillColor": "#ffffff"}, {"checked": False, "checkedFill": "rgb(18, 191, 193)"})
+    assert untouched["fillColor"] == "#ffffff"
+
+
+# ── 9. 收费档降级记账 ───────────────────────────────────────────────────
+
+def _tier(name: str, families: list[str]) -> dict:
+    routes = [{"channel": fam, "family": fam} for fam in families]
+    return {"tier": name, "r1_routes": routes, "loop_routes": routes}
+
+
+def _composition(models: list[str]) -> dict:
+    return {
+        "rounds": [{"call": {"model": model}} for model in models],
+        "loop_trace": {"rounds": []},
+    }
+
+
+def test_tier_degraded_when_no_claude_call_succeeded():
+    info = _tier("flagship", ["opus", "sonnet"])
+    result = core.tier_degradation(info, _composition(["deepseek-v4.1-flash"] * 4))
+    assert result["tier_degraded"] is True
+    assert "Claude" in result["degraded_reason"]
+    assert result["tier"] == "flagship"
+
+
+def test_tier_not_degraded_when_claude_ran():
+    info = _tier("flagship", ["opus", "sonnet"])
+    result = core.tier_degradation(
+        info, _composition(["claude-opus-5-5-medium", "deepseek-v4.1-flash"])
+    )
+    assert result["tier_degraded"] is False
+
+
+def test_economy_tier_is_never_degraded():
+    info = _tier("economy", ["deepseek"])
+    result = core.tier_degradation(info, _composition(["deepseek-v4.1-flash"]))
+    assert result["tier_degraded"] is False

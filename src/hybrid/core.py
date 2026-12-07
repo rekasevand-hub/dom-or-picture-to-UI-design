@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import argparse
 import base64
 import hashlib
@@ -40,6 +42,8 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+_log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "hybrid-grounding-pack/2.5"
 # 提示词里给模型看的附图最大边长。v2.5 附图带 40px 外置刻度尺，刻度数字就是
@@ -6510,6 +6514,66 @@ def _dedupe_rounds(rounds: list[dict]) -> list[dict]:
     return kept
 
 
+def _models_used(composition: dict) -> list[str]:
+    """把这一页真实调用过的模型名收集起来（R1 候选 + Loop 轮次）。"""
+    models: list[str] = []
+    for entry in composition.get("rounds") or []:
+        call = entry.get("call") or {}
+        name = str(call.get("model") or "")
+        if name:
+            models.append(name)
+    for row in (composition.get("loop_trace") or {}).get("rounds") or []:
+        call = row.get("call") or {}
+        for key in ("model", "main_model", "alt_model"):
+            name = str(call.get(key) or "")
+            if name:
+                models.append(name)
+        for plan in (row.get("concurrency") or {}).get("plans") or []:
+            name = str(plan.get("model") or "")
+            if name:
+                models.append(name)
+    return models
+
+
+def tier_degradation(tier_info: dict | None, composition: dict) -> dict:
+    """收费档是否"静默降级"：档位要求 Claude，实际一个都没用上。
+
+    502/503/429 时链路会自动落回 deepseek 兜底，稿子照样出得来，但**收费档的
+    卖点（更强模型）根本没发生**。这里如实记账，不改退出码、不改单测预期。
+    """
+    if not tier_info:
+        return {}
+    tier = str(tier_info.get("tier") or "").lower()
+    expected = set()
+    for key in ("r1_routes", "loop_routes"):
+        for route in tier_info.get(key) or []:
+            family = str(route.get("family") or route.get("channel") or "").lower()
+            if family in ("opus", "sonnet", "claude"):
+                expected.add(family)
+    escalation = tier_info.get("escalation") or {}
+    if str(escalation.get("channel") or "").lower() in ("opus", "sonnet"):
+        expected.add(str(escalation.get("channel")).lower())
+    if not expected:
+        return {"tier": tier, "tier_degraded": False}
+    used = _models_used(composition)
+    claude_calls = [name for name in used if "claude" in name.lower()]
+    if claude_calls:
+        return {
+            "tier": tier,
+            "tier_degraded": False,
+            "tier_models": sorted({name for name in used}),
+        }
+    return {
+        "tier": tier,
+        "tier_degraded": True,
+        "degraded_reason": (
+            "档位要求 %s，但整页没有任何一次 Claude 调用成功（上游 502/503/429），"
+            "已全部回退兜底模型" % "/".join(sorted(expected))
+        ),
+        "tier_models": sorted({name for name in used}),
+    }
+
+
 def _emit_phase(
     image_path: Path,
     out_dir: Path,
@@ -6528,6 +6592,13 @@ def _emit_phase(
     # 仍显示旧成本）。tier 信息沿用报告里的。
     if result.get("tier"):
         result["cost"] = _cost_ledger(composition, result.get("tier"))
+        # 收费档静默兜底必须记账 + 打告警：否则旗舰档卖的是 flash 的活。
+        degradation = tier_degradation(result.get("tier"), composition)
+        result.update(degradation)
+        if degradation.get("tier_degraded"):
+            _log.warning(
+                "[tier] %s 降级：%s", degradation.get("tier"), degradation.get("degraded_reason")
+            )
     canvas = pack.get("canvas") or {}
     viewport = (int(canvas.get("width") or 0), int(canvas.get("height") or 0))
     if viewport[0] and viewport[1]:

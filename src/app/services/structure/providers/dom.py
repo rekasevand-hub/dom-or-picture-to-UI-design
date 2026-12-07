@@ -171,6 +171,19 @@ def strip_icon_glyphs(
     return cleaned if preserve_whitespace else cleaned.strip()
 
 
+def _apply_checked_fill(style: dict, node: dict) -> dict:
+    """已勾选的原生复选框/单选框 → 用 accent 颜色覆盖底色。
+
+    `accent-color` 的实心填充在导出端最容易被吃掉，只剩白底空心框——语义直接反掉
+    （"已读"变"未读"）。未选中节点保持原样，纯 CSS 自绘的方框不受影响。
+    """
+    if node.get("checked") and node.get("checkedFill"):
+        fill = str(node.get("checkedFill"))
+        style["fillColor"] = fill
+        style["borderColor"] = fill
+    return style
+
+
 def _first_layer(node: dict, key: str):
     """取 `backgroundLayers[0]` 的某个字段（size / repeat / position）。
 
@@ -220,6 +233,7 @@ def _style_from_node(
         bg_repeat=_first_layer(node, "repeat"),
         box=(node.get("w"), node.get("h")),
     )
+    _apply_checked_fill(style, node)
     font_style = str(node.get("fontStyle") or "").strip().lower()
     if font_style and font_style != "normal":
         style["fontStyle"] = font_style
