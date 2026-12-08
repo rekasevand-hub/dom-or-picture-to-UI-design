@@ -6554,17 +6554,19 @@ def tier_degradation(tier_info: dict | None, composition: dict) -> dict:
     if str(escalation.get("channel") or "").lower() in ("opus", "sonnet"):
         expected.add(str(escalation.get("channel")).lower())
     if not expected:
-        return {"tier": tier, "tier_degraded": False}
+        return {"tier_name": tier, "tier_degraded": False}
     used = _models_used(composition)
     claude_calls = [name for name in used if "claude" in name.lower()]
     if claude_calls:
         return {
-            "tier": tier,
+            "tier_name": tier,
             "tier_degraded": False,
             "tier_models": sorted({name for name in used}),
         }
     return {
-        "tier": tier,
+        # 键名必须避开 `tier`：`result["tier"]` 存的是档位**配置字典**，
+        # 用同名字段 update 会把字典覆盖成字符串，`_cost_ledger` 随即崩。
+        "tier_name": tier,
         "tier_degraded": True,
         "degraded_reason": (
             "档位要求 %s，但整页没有任何一次 Claude 调用成功（上游 502/503/429），"
@@ -6597,7 +6599,9 @@ def _emit_phase(
         result.update(degradation)
         if degradation.get("tier_degraded"):
             _log.warning(
-                "[tier] %s 降级：%s", degradation.get("tier"), degradation.get("degraded_reason")
+                "[tier] %s 降级：%s",
+                degradation.get("tier_name"),
+                degradation.get("degraded_reason"),
             )
     canvas = pack.get("canvas") or {}
     viewport = (int(canvas.get("width") or 0), int(canvas.get("height") or 0))

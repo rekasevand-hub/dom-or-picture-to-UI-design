@@ -293,7 +293,7 @@ def test_tier_degraded_when_no_claude_call_succeeded():
     result = core.tier_degradation(info, _composition(["deepseek-v4.1-flash"] * 4))
     assert result["tier_degraded"] is True
     assert "Claude" in result["degraded_reason"]
-    assert result["tier"] == "flagship"
+    assert result["tier_name"] == "flagship"
 
 
 def test_tier_not_degraded_when_claude_ran():
