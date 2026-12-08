@@ -308,3 +308,54 @@ def test_economy_tier_is_never_degraded():
     info = _tier("economy", ["deepseek"])
     result = core.tier_degradation(info, _composition(["deepseek-v4.1-flash"]))
     assert result["tier_degraded"] is False
+
+
+# ── 10. 居中/右对齐不得二次位移（textEmBox 与容器盒的对齐口径）──────────────
+
+def _render_text(spec, local):
+    from src.app.services.rendering.figma_adapter import FigmaBridgeAdapter
+
+    return FigmaBridgeAdapter._text_render_spec(None, spec, local, (0, 0))
+
+
+@pytest.mark.parametrize("align", ["center", "right", "end"])
+def test_box_aligned_text_keeps_container_x(align):
+    """`textEmBox[0]` 已被浏览器居中/右移，再交给 Figma 对齐就是二次位移。"""
+    spec = {
+        "text": "物料名称",
+        "x": 742, "y": 715, "width": 383, "height": 72,
+        "fontSize": 18, "textEmLines": 1,
+        "textEmBox": [889, 735, 88, 32],
+        "style": {"textAlign": align},
+    }
+    out = _render_text(spec, dict(spec))
+    assert out["x"] == 742          # 容器盒左缘，不是墨迹起点
+    assert out["width"] == 383
+
+
+def test_left_aligned_text_still_uses_ink_origin():
+    """左对齐的墨迹起点就是落笔点，保持旧行为。"""
+    spec = {
+        "text": "T020206-003",
+        "x": 587, "y": 807, "width": 135, "height": 32,
+        "fontSize": 18, "textEmLines": 1,
+        "textEmBox": [595, 815, 120, 20],
+        "style": {"textAlign": "left"},
+    }
+    out = _render_text(spec, dict(spec))
+    assert out["x"] == 595
+
+
+def test_wide_cell_short_text_center_stays_centered():
+    """宽单元格 + 短文案（W=308）是二次居中偏移最明显的场景。"""
+    spec = {
+        "text": "状态",
+        "x": 100, "y": 0, "width": 308, "height": 48,
+        "fontSize": 16, "textEmLines": 1,
+        "textEmBox": [214, 12, 80, 24],   # 100 + (308-80)/2
+        "style": {"textAlign": "center"},
+    }
+    out = _render_text(spec, dict(spec))
+    assert out["x"] == 100
+    # 若回归成取墨迹起点，x 会是 214，最终右移 (308-80)=228px
+    assert out["x"] != 214

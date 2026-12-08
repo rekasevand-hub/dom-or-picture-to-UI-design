@@ -1195,9 +1195,20 @@ class FigmaBridgeAdapter(PrototypeAdapter):
         rich_origin = isinstance(rich_runs, list) and len(rich_runs) > 1
         font_size = float(local_spec.get("fontSize") or 0)
         offset = _dom_baseline_offset(spec, font_size) if browser_measured else None
+        # 居中/右对齐的文本**只能在容器盒里对齐一次**：
+        # `textEmBox[0]` 是浏览器已经按 `text-align` 排好的墨迹起点，拿它当 x、
+        # 再把整盒宽交给 Figma 的 CENTER/RIGHT，等于二次位移——宽单元格短文案
+        # 实测右移 (W - w)（`W=383` 的 `物料名称` 挪了 295px，正贴单元格右缘）。
+        # 左对齐没有这个问题（墨迹起点就是落笔点），保持原行为不动。
+        align_mode = str((spec.get("style") or {}).get("textAlign") or "").lower()
+        box_aligned = align_mode in ("center", "right", "end")
         rendered = {
             **local_spec,
-            "x": local_spec.get("x", 0) if rich_origin else measured[0],
+            "x": (
+                local_spec.get("x", 0)
+                if (rich_origin or box_aligned)
+                else measured[0]
+            ),
             # 基线校准：把节点顶边放到「浏览器基线 − 1em」，让 Figma 的首行基线
             # 与 Chromium 实测基线重合（`textEmBox` 只是 em 框顶边，不是基线）。
             "y": measured[1] if offset is None else int(round(measured[1] + offset)),
