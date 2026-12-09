@@ -87,6 +87,11 @@ def css_px_float(value) -> float | None:
     return float(m.group(1))
 
 
+#: `border-radius` 超过这个值就理解为"想画满圆"（Chromium 对 50% 的 used value
+#: 是 3.35544e+07px = 2^25）。落地时按 `min(w, h) / 2` 钳位。
+RADIUS_FULL_SENTINEL = 1_000_000
+
+
 def parse_border_radius(value) -> tuple[int, list[int] | None] | None:
     """computed `border-radius` → (标量半径, 四角 [tl,tr,br,bl] 或 None)。
 
@@ -106,10 +111,19 @@ def parse_border_radius(value) -> tuple[int, list[int] | None] | None:
     for part in parts:
         # computed 值都是 px（"14px" / "14px 14px 0px 0px"）；裸 0 是 CSS 简写的
         # 合法写法（手写 IR 会遇到），只放行这一种无单位形式。
-        m = re.match(r"^([\d.]+)(px)?$", part)
+        # Chromium 对 `rounded-full` / `border-radius: 50%` / `calc(infinity*1px)`
+        # 的 computed 值是 `3.35544e+07px`——带科学计数法。旧正则只认 `[\d.]`，
+        # 这种值直接判非法 → **全站 rounded-full 变直角**（胶囊按钮、头像框、
+        # 圆形图标无一幸免）。这里放行指数形式，并把超大值先收成一个哨兵，
+        # 交给 `build_style` 按盒子短边钳位。
+        m = re.match(r"^([\d.]+(?:e[+-]?\d+)?)(px)?$", part.lower())
         if not m or (m.group(2) is None and float(m.group(1)) != 0):
             return None
-        nums.append(int(round(float(m.group(1)))))
+        value = float(m.group(1))
+        if value >= RADIUS_FULL_SENTINEL:
+            nums.append(RADIUS_FULL_SENTINEL)
+        else:
+            nums.append(int(round(value)))
     if len(nums) == 1:
         corners = nums * 4
     elif len(nums) == 2:
@@ -342,6 +356,25 @@ def _gradient_stop_color(value) -> tuple[str, float] | None:
     return ("rgba(%d, %d, %d, %.3f)" % (red, green, blue, alpha), alpha)
 
 
+_INTERP_RE = re.compile(
+    r"\s+in\s+(?:srgb-linear|srgb|display-p3|a98-rgb|prophoto-rgb|rec2020|lab|lch|oklab|oklch|hsl|hwb)"
+    r"(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?",
+    re.IGNORECASE,
+)
+
+
+def _strip_color_interpolation(css: str) -> str:
+    """剥掉渐变函数里的 `in <color-space> [<hue-method> hue]` 修饰。
+
+    只改插值空间关键字，不动角度、色标与括号结构；`url()`/`color-mix()` 之类
+    不受影响。没有该修饰时原样返回（老产物逐字节不变）。
+    """
+    text = str(css or "")
+    if " in " not in text.lower():
+        return text
+    return _INTERP_RE.sub("", text)
+
+
 def parse_css_gradient(css):
     """`linear-gradient(...)` / `radial-gradient(...)` → 结构化的渐变描述。
 
@@ -360,6 +393,12 @@ def parse_css_gradient(css):
     body = str(css or "").strip()
     if not body or "color-mix(" in body.lower():
         return None
+    # CSS Color 4 的色彩插值修饰：`linear-gradient(in oklab, …)`、
+    # `to right in oklch shorter hue`。色标本身已经是 `rgb()`/hex，插值空间只
+    # 影响中间过渡色，因此**直接剥掉修饰语**复用现有通道即可。
+    # Tailwind v4 的 `bg-linear-to-*` 一律编译成带 `in oklab` 的形式——不剥就是
+    # 全站渐变（跨境电商首页的分隔线、渐变按钮、角标底）一条都进不来。
+    body = _strip_color_interpolation(body)
     layers = split_css_layers(body)
     gradient_layers = [layer for layer in layers if _GRADIENT_FN_RE.match(layer)]
     if not gradient_layers:
@@ -583,9 +622,21 @@ def build_style(
         style["shadows"] = shadows
     radius = parse_border_radius(borderRadius)
     if radius:
-        style["borderRadius"] = radius[0]
-        if radius[1]:
-            style["borderRadiusCorners"] = radius[1]
+        radius_value = radius[0]
+        corners = radius[1]
+        box_w, box_h = (int(box[0] or 0), int(box[1] or 0)) if box else (0, 0)
+        short_side = min(box_w, box_h) if box_w and box_h else 0
+        if radius_value >= RADIUS_FULL_SENTINEL and short_side > 0:
+            # 满圆哨兵：按短边一半落地，四角各自钳到不超过短边一半。
+            radius_value = int(short_side // 2) or 1
+            corners = [radius_value] * 4 if corners else None
+        elif short_side > 0:
+            radius_value = min(radius_value, int(short_side // 2) or radius_value)
+            if corners:
+                corners = [min(c, radius_value) for c in corners]
+        style["borderRadius"] = radius_value
+        if corners:
+            style["borderRadiusCorners"] = corners
     border_hex = css_color_to_hex(borderColor)
     bw = css_px(borderWidth)
     if border_hex and bw:

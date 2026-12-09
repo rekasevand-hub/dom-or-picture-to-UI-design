@@ -174,6 +174,50 @@ def _nowrap_measured_width(e: dict, width: int) -> int:
     return max(width, measured) if measured > width else width
 
 
+def _enforce_single_line_min_width(
+    item: dict,
+    etype: str,
+    style: dict,
+    x: int,
+    width: int,
+    box_x: int,
+    box_width: int,
+) -> int:
+    """单行内联文本的盒宽不许远小于浏览器实测宽。
+
+    典型：多字号价格里的小数片段（`.46`）。DOM 实测 `rect.width = 42`，编译期
+    却按字宽估成 8px，`maxLines` 又放宽到 25，于是三个字符各占一行竖排、捅进
+    下方的星级行。这里给一条**下限**：单行文本的盒宽不得小于"实测宽"的一半，
+    不足就回到浏览器实测的盒宽（起点也用盒起点）。
+
+    只对"没有显式折行、没有省略号"的文本生效；多行块与 nowrap 不做任何改动。
+    """
+    text = str(item.get("text") or "").strip()
+    if not text or etype not in {"text", "button", "input"}:
+        return width
+    if "\u2026" in text:
+        return width
+    em_box = item.get("textEmBox")
+    measured = 0
+    if isinstance(em_box, (list, tuple)) and len(em_box) == 4:
+        try:
+            measured = int(round(float(em_box[2])))
+        except (TypeError, ValueError):
+            measured = 0
+    dom_width = 0
+    try:
+        dom_width = int(round(float(item.get("w") or 0)))
+    except (TypeError, ValueError):
+        dom_width = 0
+    reference = max(measured, min(dom_width, box_width) if box_width else 0)
+    if reference <= 0:
+        return width
+    if width >= reference * 0.5:
+        return width
+    # 盒宽被估没了：整段落在浏览器实测盒里，让发射端按单行排。
+    return reference
+
+
 def _apply_clipped_text_lines(
     style: dict,
     *,
@@ -387,6 +431,78 @@ def _primary_text_element_ids(
         _, primary = max(candidates, key=priority)
         selected.add(primary.get("id"))
     return selected
+
+
+def _backdrop_image_corners(elements: list[dict]) -> int:
+    """给透明逃生舱位图垫上最近祖先容器的实心底色。
+
+    逃生舱 PNG 本身带 Alpha（四角 `rgba(0,0,0,0)`），但导出端把位图当**不透明图层**
+    铺进节点，透明角就露出画布/父级的深色，视觉上成了"黑角"。这里按几何找最近的
+    实心容器，把它的底色写到图片节点的 `fillColor` 上——透明角于是落到与页面一致的
+    底色上，不改变图片本身的像素。
+    """
+    containers = [
+        el
+        for el in elements
+        if el.get("type") == "container"
+        and str((el.get("style") or {}).get("fillColor") or "") not in ("", "transparent")
+    ]
+    fixed = 0
+    for el in elements:
+        if el.get("type") != "image":
+            continue
+        style = el.get("style")
+        if not isinstance(style, dict) or str(style.get("fillColor") or "") != "transparent":
+            continue
+        x, y = int(el.get("x") or 0), int(el.get("y") or 0)
+        w, h = int(el.get("width") or 0), int(el.get("height") or 0)
+        best = None
+        best_area = None
+        for c in containers:
+            cx, cy = int(c.get("x") or 0), int(c.get("y") or 0)
+            cw, ch = int(c.get("width") or 0), int(c.get("height") or 0)
+            if cx <= x and cy <= y and cx + cw >= x + w and cy + ch >= y + h:
+                area = cw * ch
+                if best_area is None or area < best_area:
+                    best, best_area = c, area
+        if best is None:
+            continue
+        style["fillColor"] = str((best.get("style") or {}).get("fillColor"))
+        fixed += 1
+    return fixed
+
+
+def _enforce_inline_width_floor(item: dict, element: dict, width: int) -> int:
+    """短内联文本的宽度下限取浏览器 `rect.width`。
+
+    像 `.46` 这种≤6 字符的片段，Range 会把 3 行盒宽合成 8px，但它们其实是一行
+    内联在跑（DOM rect 42px）。短文本以浏览器 rect 为准，避免被折成竖排。
+    """
+    text = str(item.get("text") or "").strip()
+    if not text or len(text) > 6 or "\u2026" in text or "\n" in text:
+        return width
+    try:
+        dom_w = int(round(float(item.get("w") or 0)))
+        dom_h = int(round(float(item.get("h") or 0)))
+    except (TypeError, ValueError):
+        return width
+    if dom_w <= 0 or width >= dom_w * 0.5:
+        return width
+    # 只有当 Range 盒**明显矮于** DOM 盒时，才说明它测的是"被折过的窄列"
+    # （`$9.46` 的 `.46`：Range 8×35，DOM 42×52）；真多行段落两者高度接近，
+    # 不会走进来。
+    em_h = 0
+    box = item.get("textEmBox")
+    if isinstance(box, (list, tuple)) and len(box) == 4:
+        try:
+            em_h = int(round(float(box[3])))
+        except (TypeError, ValueError):
+            em_h = 0
+    if dom_h > 0 and em_h >= dom_h * 0.7:
+        return width
+    element["width"] = dom_w
+    element["singleLine"] = True
+    return dom_w
 
 
 def _carry_asset_metadata(out: dict, item: dict) -> None:
@@ -1240,8 +1356,11 @@ def build_direct_design(
         style = c.get("style") or {}
         fill = style.get("fillColor")
         border = _border_fields(style)
+        container_gradient = style.get("gradient")
         is_overlay = bool(c.get("overlay", False))
-        if not fill and not border:
+        # 只有渐变、没有纯色底的容器（满色通栏、竖向渐变分隔条）：底色是透明的，
+        # 老条件 `not fill and not border` 会把它们整块丢掉。
+        if not fill and not border and not container_gradient:
             if (
                 is_overlay
                 and image_path
@@ -1325,6 +1444,12 @@ def build_direct_design(
         _carry_shape_extras(style, out_style)
         if style.get("shadows"):
             out_style["shadows"] = style["shadows"]
+        # 容器也要带渐变：元素分支的键白名单里有 `gradient`，容器分支原先只抄了
+        # 底色/描边/投影，于是**所有"只有渐变、没有纯色底"的通栏与卡片**
+        # （Tailwind `bg-linear-to-*` 编译出的 `linear-gradient(in oklab, …)`）
+        # 在设计树里全成了纯色块。SOM 侧本来就是解析成功的，别在这一步丢掉。
+        if container_gradient:
+            out_style["gradient"] = container_gradient
         drawn_containers += 1
         container_el = {
             "id": c["id"],
@@ -1445,9 +1570,11 @@ def build_direct_design(
         _carry_shape_extras(style, out_style)
         if style.get("shadows"):
             out_style["shadows"] = style["shadows"]
+        box_x, box_w = x, w
         x, y, w, h = _apply_measured_text_geometry(
             {**e, "type": etype}, x, y, w, h, out_style
         )
+        w = _enforce_single_line_min_width(e, etype, out_style, x, w, box_x, box_w)
         is_overlay = bool(e.get("overlay", False))
         element = {
             "id": str(e["id"]),
@@ -1586,6 +1713,9 @@ def build_direct_design(
                 w,
                 h,
             )
+            # 多行归一化写过宽度之后再兜一次"内联下限"：`.46` 这类短片段的
+            # Range 盒会被压成 8px，但它们其实是一行内联在跑（DOM rect 42px）。
+            w = _enforce_inline_width_floor(e, element, w)
         _carry_asset_metadata(element, e)
         # 裁剪：文字必须靠 clipPath（字形长度 ≠ 盒子），先看裁剪后的可见部分是不是
         # 整块被后画的浮层底板盖住——盖住就整个丢掉；形状则直接把盒子夹进裁剪矩形，
@@ -1880,11 +2010,15 @@ def build_direct_design(
     kept: list[dict] = []
     skipped_under_backdrop = 0
     for el in elements:
-        if _shadowed_by_backdrop(el, backdrops):
+        # 文字不参与"被像素底完全盖住"的丢弃：像素底是**某块区域在浮层之前的
+        # 快照**，浮层上的文字（如挂在负偏移角标里的短标签）本来就在它上面。
+        # 把文字一起丢掉会直接让整段标签消失（只剩底下的橙色条）。
+        if el.get("type") != "text" and _shadowed_by_backdrop(el, backdrops):
             skipped_under_backdrop += 1
             continue
         kept.append(el)
     elements = kept + backdrops
+    _backdrop_image_corners(elements)
     if _rule(profile, "direct_design", "merge_dividers"):
         elements, merged_dividers = _merge_collinear_dividers(elements)
     else:

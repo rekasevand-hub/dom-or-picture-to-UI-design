@@ -150,6 +150,22 @@ def _single_line_text(spec: dict[str, Any]) -> bool:
     except (TypeError, ValueError):
         return False
     lines = spec.get("lines")
+    # 多字号内联片段（`$9.46` 的 `.46`）：Range 会把它测成"窄列多行"（8×35），
+    # 但 DOM 盒是一行内联（42×52）。≤6 字符且 Range 盒明显矮于元素盒时按单行走，
+    # **必须排在 `lines` 否决之前**——否则上游算好的多条 line 会先把它判成多行。
+    text = str(spec.get("text") or "").strip()
+    if text and len(text) <= 6:
+        try:
+            width = float(spec.get("width") or 0)
+            font_size = float(spec.get("fontSize") or (spec.get("style") or {}).get("fontSize") or 0)
+        except (TypeError, ValueError):
+            width = font_size = 0.0
+        # 自然宽度粗估：数字/字母约 0.55em，汉字约 1em。盒宽不足自然宽的 60%
+        # 说明这个盒子根本装不下一行，Range 把"被挤成窄列"当成了折行。
+        if width > 0 and font_size > 0:
+            natural = len(text) * font_size * (1.0 if any("\u4e00" <= ch <= "\u9fff" for ch in text) else 0.55)
+            if width < natural * 0.6:
+                return True
     if isinstance(lines, list) and len(lines) > 1:
         return False
     return measured_lines == 1

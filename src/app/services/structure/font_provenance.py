@@ -233,7 +233,10 @@ def ensure_cjk_font_family(nodes: Iterable[dict[str, Any]]) -> dict[str, Any]:
         if not has_cjk_text(text):
             continue
         inspected += 1
-        requested = node.get("fontFamily") or node.get("fontFamilyRequested")
+        # **必须优先看请求栈**：`fontFamily` 这时候可能已经被 `platformFonts`
+        # 覆盖成具体字面名（`Noto Sans SC Thin`），它含 `notosanssc` 关键字会被
+        # 判成"支持 CJK"，于是这条归一化规则空转（v2.5 的 4 处缺字就是这么来的）。
+        requested = node.get("fontFamilyRequested") or node.get("fontFamily")
         resolved = resolve_cjk_font_family(requested, text)
         if not resolved:
             continue
@@ -243,6 +246,28 @@ def ensure_cjk_font_family(nodes: Iterable[dict[str, Any]]) -> dict[str, Any]:
             node["fontFamilyResolution"] = "cjk-stack-preference"
             changed += 1
     return {"cjk_node_count": inspected, "cjk_resolved_count": changed}
+
+
+#: 字面名尾部常见的字重/字形词：`Noto Sans SC Thin` 是"字面"不是"家族"。
+_FACE_WEIGHT_WORDS = {
+    "thin", "extralight", "ultralight", "light", "regular", "book", "medium",
+    "semibold", "demibold", "bold", "extrabold", "ultrabold", "black", "heavy",
+    "italic", "oblique",
+}
+
+
+def normalize_font_face_family(name: Any) -> str:
+    """把 `platformFonts` 报的具体字面名归一化回家族名。
+
+    CDP 的 `familyName` 会给出 `Noto Sans SC Thin` / `... Light` / `... Bold` 这种
+    带字重后缀的**字面名**（`isCustomFont: true`）。Figma 只有家族 `Noto Sans SC`，
+    直接拿字面名去建文本节点会整段缺字（真机实测 4 处中文空洞，glyphCount 恰好
+    等于缺字数）。这里按尾部字重词反复剥离，直到剩下家族名。
+    """
+    tokens = str(name or "").strip().split()
+    while len(tokens) > 1 and re.sub(r"[^a-z]", "", tokens[-1].lower()) in _FACE_WEIGHT_WORDS:
+        tokens.pop()
+    return " ".join(tokens)
 
 
 def is_generic_font_stack(value: Any) -> bool:
@@ -362,7 +387,7 @@ def apply_platform_font_provenance(
             if str(row.get("familyName") or "").strip()
         }
         if len(families) == 1:
-            resolved = next(iter(families))
+            resolved = normalize_font_face_family(next(iter(families)))
             node["fontFamilyRequested"] = requested
             node["fontFamily"] = resolved
             node["fontFamilyResolution"] = "browser-platform-font"

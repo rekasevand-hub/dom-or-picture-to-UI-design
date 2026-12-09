@@ -198,6 +198,17 @@ def _first_layer(node: dict, key: str):
     return None
 
 
+def _explicit_gradient_box(node: dict) -> bool:
+    """显式写了 `background-image: linear/radial-gradient(...)` 的节点一律当图元。
+
+    这类节点常常又细又窄（2~8px 的竖向渐变分隔条、细分割线），过不了面积/占比阈值，
+    但它们**是要画出来的东西**，不是背景噪声。只认 `bgPaint` 里真的是渐变函数的情况，
+    装饰性小图仍由 `gradient_is_decorative` 在样式层判断。
+    """
+    paint = str(node.get("bgPaint") or "")
+    return "gradient(" in paint
+
+
 def _style_from_node(
     node: dict, keep_page_color: bool = False, bg_under: str | None = None
 ) -> dict:
@@ -913,6 +924,7 @@ class DomProvider(BaseProvider):
             if (
                 _normalize_role(n) in CONTAINER_ROLES
                 or _distinct_bg(n)
+                or _explicit_gradient_box(n)
                 or _outlined_box(n)
                 or (
                     n["w"] * n["h"] > c_area
