@@ -128,3 +128,45 @@ def test_long_paragraph_is_not_forced_single_line():
 def test_measured_single_line_still_wins():
     spec = {"text": "任意长文本内容", "textEmLines": 1, "width": 400}
     assert _single_line_text(spec) is True
+
+
+# ── 5. 同框纯色副本去重（渐变容器的圆形/边框/子文字被盖死）────────────
+
+def test_flat_duplicate_container_is_dropped():
+    from src.app.services.som.direct_design import _drop_flat_duplicate_containers
+
+    rich = {
+        "type": "container", "x": 10, "y": 20, "width": 100, "height": 40,
+        "style": {"fillColor": "#fff8eb", "gradient": {"type": "linear"},
+                  "borderRadius": 20, "borderWidth": 2},
+    }
+    flat = {
+        "type": "container", "x": 10, "y": 20, "width": 100, "height": 40,
+        "style": {"fillColor": "#fff8eb"},
+    }
+    text = {"type": "text", "x": 12, "y": 24, "width": 60, "height": 20, "text": "标签"}
+    kept, dropped = _drop_flat_duplicate_containers([rich, flat, text])
+    assert dropped == 1
+    assert flat not in kept
+    assert rich in kept and text in kept
+
+
+def test_standalone_flat_container_is_kept():
+    """没有更完整同框兄弟的纯色容器是正常图元，不能误删。"""
+    from src.app.services.som.direct_design import _drop_flat_duplicate_containers
+
+    only = {"type": "container", "x": 0, "y": 0, "width": 50, "height": 50,
+            "style": {"fillColor": "#123456"}}
+    kept, dropped = _drop_flat_duplicate_containers([only])
+    assert dropped == 0 and kept == [only]
+
+
+def test_flat_container_with_different_rect_is_kept():
+    from src.app.services.som.direct_design import _drop_flat_duplicate_containers
+
+    rich = {"type": "container", "x": 0, "y": 0, "width": 100, "height": 40,
+            "style": {"fillColor": "#fff", "borderRadius": 8}}
+    other = {"type": "container", "x": 0, "y": 60, "width": 100, "height": 40,
+             "style": {"fillColor": "#fff"}}
+    kept, dropped = _drop_flat_duplicate_containers([rich, other])
+    assert dropped == 0 and len(kept) == 2

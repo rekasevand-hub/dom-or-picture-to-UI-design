@@ -433,43 +433,57 @@ def _primary_text_element_ids(
     return selected
 
 
-def _backdrop_image_corners(elements: list[dict]) -> int:
-    """给透明逃生舱位图垫上最近祖先容器的实心底色。
+def _drop_flat_duplicate_containers(elements: list[dict]) -> tuple[list[dict], int]:
+    """丢掉"同框纯色副本"：同 box 上另有一条更完整的容器时，只有底色的那条是噪声。
 
-    逃生舱 PNG 本身带 Alpha（四角 `rgba(0,0,0,0)`），但导出端把位图当**不透明图层**
-    铺进节点，透明角就露出画布/父级的深色，视觉上成了"黑角"。这里按几何找最近的
-    实心容器，把它的底色写到图片节点的 `fillColor` 上——透明角于是落到与页面一致的
-    底色上，不改变图片本身的像素。
+    采集侧会给带 `linear-gradient` 的节点同时产出一条 `dom:background-gradient`
+    的视觉资源记录，编译时它落成**只有 fillColor 的方形容器**；而真正的本体带着
+    渐变/圆角/描边。两者同框，副本排在后面 → 圆角被切成直角、边框被压平、
+    落在其上的文字（负偏移角标、卡片标题）被整块盖掉。
+
+    判定只看几何与样式丰富度，不做任何页面/角色特判：同一 rect 上若存在
+    "有渐变或有圆角或有描边"的容器，则丢弃只有 `fillColor` 的那一条。
     """
-    containers = [
-        el
-        for el in elements
-        if el.get("type") == "container"
-        and str((el.get("style") or {}).get("fillColor") or "") not in ("", "transparent")
-    ]
-    fixed = 0
+    rich: dict[tuple, dict] = {}
     for el in elements:
-        if el.get("type") != "image":
+        if el.get("type") != "container":
             continue
-        style = el.get("style")
-        if not isinstance(style, dict) or str(style.get("fillColor") or "") != "transparent":
-            continue
-        x, y = int(el.get("x") or 0), int(el.get("y") or 0)
-        w, h = int(el.get("width") or 0), int(el.get("height") or 0)
-        best = None
-        best_area = None
-        for c in containers:
-            cx, cy = int(c.get("x") or 0), int(c.get("y") or 0)
-            cw, ch = int(c.get("width") or 0), int(c.get("height") or 0)
-            if cx <= x and cy <= y and cx + cw >= x + w and cy + ch >= y + h:
-                area = cw * ch
-                if best_area is None or area < best_area:
-                    best, best_area = c, area
-        if best is None:
-            continue
-        style["fillColor"] = str((best.get("style") or {}).get("fillColor"))
-        fixed += 1
-    return fixed
+        style = el.get("style") or {}
+        rich_key = (
+            int(el.get("x") or 0),
+            int(el.get("y") or 0),
+            int(el.get("width") or 0),
+            int(el.get("height") or 0),
+        )
+        if style.get("gradient") or style.get("borderRadius") or style.get("borderWidth"):
+            rich[rich_key] = style
+    if not rich:
+        return elements, 0
+    kept: list[dict] = []
+    dropped = 0
+    for el in elements:
+        if el.get("type") == "container":
+            style = el.get("style") or {}
+            key = (
+                int(el.get("x") or 0),
+                int(el.get("y") or 0),
+                int(el.get("width") or 0),
+                int(el.get("height") or 0),
+            )
+            flat_only = (
+                style.get("fillColor")
+                and not style.get("gradient")
+                and not style.get("borderRadius")
+                and not style.get("borderWidth")
+                and not style.get("shadows")
+                and not el.get("imageBase64")
+                and not el.get("clip")
+            )
+            if flat_only and key in rich:
+                dropped += 1
+                continue
+        kept.append(el)
+    return kept, dropped
 
 
 def _enforce_inline_width_floor(item: dict, element: dict, width: int) -> int:
@@ -2017,8 +2031,7 @@ def build_direct_design(
             skipped_under_backdrop += 1
             continue
         kept.append(el)
-    elements = kept + backdrops
-    _backdrop_image_corners(elements)
+    elements, dropped_flat_dupes = _drop_flat_duplicate_containers(kept + backdrops)
     if _rule(profile, "direct_design", "merge_dividers"):
         elements, merged_dividers = _merge_collinear_dividers(elements)
     else:
