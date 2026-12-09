@@ -11,33 +11,59 @@ from src.hybrid import core, tiers
 
 # ── B1 伪图标前缀清洗（正反用例）─────────────────────────────────────
 
-def test_pseudo_icon_prefix_is_stripped():
+def _icon_image():
+    """左小图标 + 断缝 + 正文（模拟真实按钮布局）。"""
+    im = np.full((80, 400, 3), 255, dtype=np.uint8)
+    im[20:52, 8:40] = 20          # 32×32 图标
+    im[24:48, 70:200] = 20        # 正文
+    return im
+
+
+def _text_image():
+    """连续文字（无断缝）：正常词不该被当成"图标+文字"。"""
+    im = np.full((80, 400, 3), 255, dtype=np.uint8)
+    im[20:52, 8:200] = 20
+    return im
+
+
+def test_hanzi_pseudo_icon_stripped_with_image_evidence():
     rows = [
-        {"text": "口删除"}, {"text": "山导入"}, {"text": "山导出"},
-        {"text": "十新建"}, {"text": "十关注"},
-        {"text": "删除"}, {"text": "导入"}, {"text": "导出"},
-        {"text": "新建"}, {"text": "关注"},
+        {"text": "口删除", "box": [0, 10, 240, 50]}, {"text": "删除", "box": [70, 10, 160, 50]},
+        {"text": "山导入", "box": [0, 10, 240, 50]}, {"text": "导入", "box": [70, 10, 160, 50]},
+        {"text": "十新建", "box": [0, 10, 240, 50]}, {"text": "新建", "box": [70, 10, 160, 50]},
+        {"text": "十关注", "box": [0, 10, 240, 50]}, {"text": "关注", "box": [70, 10, 160, 50]},
     ]
-    out, stripped, _spaced = core._clean_ocr_labels(rows)
+    out, stripped, _spaced = core._clean_ocr_labels(rows, _icon_image())
     texts = [r["text"] for r in out]
-    assert stripped == 5
-    for word in ("删除", "导入", "导出", "新建", "关注"):
+    assert stripped == 4
+    for word in ("删除", "导入", "新建", "关注"):
         assert word in texts
-        assert not any(t.startswith(g) and t.endswith(word) for g in core._ICON_GLYPHS for t in texts)
-    assert sum(1 for r in out if r.get("leading_icon")) == 5
+    assert sum(1 for r in out if r.get("leading_icon")) == 4
 
 
-@pytest.mark.parametrize("word", ["山东", "口腔", "十分", "二十", "门口"])
-def test_normal_words_are_never_stripped(word):
-    out, stripped, _ = core._clean_ocr_labels([{"text": word}, {"text": "删除"}])
+def test_pure_symbol_prefix_stripped_without_image():
+    rows = [{"text": "■删除", "box": [0, 0, 100, 40]}, {"text": "删除", "box": [30, 0, 70, 40]}]
+    out, stripped, _ = core._clean_ocr_labels(rows)
+    assert stripped == 1 and out[0]["text"] == "删除"
+
+
+@pytest.mark.parametrize("word", ["山东省", "口腔医院", "十字路口", "十分钟", "二十条", "门口店"])
+def test_long_normal_words_never_stripped(word):
+    """≥3 字正常词 + 连续文字图像：即便"去首字后 ≥2 字"也不许剥离。"""
+    rows = [
+        {"text": word, "box": [0, 10, 240, 50]},
+        {"text": word[1:], "box": [70, 10, 160, 50]},
+    ]
+    out, stripped, _ = core._clean_ocr_labels(rows, _text_image())
     assert stripped == 0
-    assert [r["text"] for r in out] == [word, "删除"]
+    assert out[0]["text"] == word
 
 
-def test_strip_requires_independent_label():
-    """`口福` 这种：去掉首字后"福"不是独立标签 → 不动。"""
-    out, stripped, _ = core._clean_ocr_labels([{"text": "口福"}])
-    assert stripped == 0 and out[0]["text"] == "口福"
+def test_hanzi_prefix_without_image_is_conservative():
+    """没有图像上下文时，汉字前缀一律不剥离（宁可不修，也不能误杀）。"""
+    rows = [{"text": "口删除"}, {"text": "删除"}]
+    out, stripped, _ = core._clean_ocr_labels(rows)
+    assert stripped == 0 and out[0]["text"] == "口删除"
 
 
 # ── B1 英文粘连修复 ─────────────────────────────────────────────────
@@ -109,10 +135,18 @@ def test_deepseek_uses_extra_body_reasoning_effort():
     assert "reasoning_effort" not in (deep[0]["params"] or {})
 
 
-def test_profile_knob_default_is_none():
+def test_profile_knob_default_does_not_override():
+    """默认空串 = 不覆盖：沿用 tiers.py 里已验真的旗舰 R1（opus-medium）。"""
+    import os
+
     from src.tuning.profile import TuningProfile
 
-    assert TuningProfile.default().loop.r1_reasoning_effort == "none"
+    assert TuningProfile.default().loop.r1_reasoning_effort == ""
+    routes = tiers.build_routes("flagship", "r1", dict(os.environ))
+    models = {r["channel"]: r["model"] for r in routes}
+    assert models["opus"] == "claude-opus-5-5-medium"
+    assert models["sonnet"].endswith("-low")
+    assert "reasoning_effort" not in (routes[0]["params"] or {})
 
 
 # ── B4 规范文案（通用性守卫）───────────────────────────────────────
@@ -123,3 +157,32 @@ def test_rules_have_no_page_specific_words():
         assert banned not in rules
     assert "content_inset_x" in rules
     assert "minmax(0,1fr)" in rules or "minmax(0, 1fr)" in rules
+
+
+# ── B2 避字紧裁 / 卡片图片比例 ──────────────────────────────────────
+
+def test_asset_box_shrinks_away_from_external_text():
+    """紧贴图片右缘的独立导航文案 → 裁框右边收缩让开它。"""
+    box = [0, 0, 200, 100]
+    text_boxes = [[196, 20, 30, 20]]          # 只被切到一小条（<55%）
+    out = core._shrink_box_away_from_texts(box, text_boxes)
+    assert out[2] < 200
+    assert out[0] == 0 and out[3] == 100
+
+
+def test_asset_box_keeps_text_baked_inside():
+    """大部分落在图内的文案是图片里的烘焙字，裁框不动。"""
+    box = [0, 0, 200, 100]
+    text_boxes = [[40, 40, 60, 20]]           # 完全在图内
+    assert core._shrink_box_away_from_texts(box, text_boxes) == box
+
+
+def test_card_grid_reports_image_aspect():
+    texts = [
+        {"text": f"卡{i}", "box": [40 + i * 140, 140, 120, 40]} for i in range(4)
+    ]
+    assets = [[40, 100, 120, 120]]            # 与首列对齐的图片区
+    metrics = core._layout_metrics(texts, _image(), (800, 400), assets)
+    grid = metrics["card_grids"][0]
+    assert grid["cols"] == 4
+    assert grid["image_aspect"] == pytest.approx(1.0)

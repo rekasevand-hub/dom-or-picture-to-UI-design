@@ -2447,7 +2447,7 @@ def build_grounding_pack(
     )
     # OCR 脏字清洗：伪图标前缀（`口删除`/`山导入`）剥离，英文粘连补齐空格。
     # 必须在 `_outline_texts` / 覆盖率分母之前做——否则门禁会逼着模型照抄脏字。
-    texts, pseudo_icons_stripped, latin_space_fixed = _clean_ocr_labels(texts)
+    texts, pseudo_icons_stripped, latin_space_fixed = _clean_ocr_labels(texts, image)
     # 逐条坐标只落在 ocr_truth.json（内部核对/覆盖率用），**永不进 pack**。
     (out_dir / "ocr_truth.json").write_text(
         json.dumps(texts, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
@@ -2594,6 +2594,14 @@ def build_grounding_pack(
         image_asset_boxes.append([int(v) for v in logo_box])
     image_asset_boxes.extend([int(v) for v in box] for box in media_boxes)
     image_asset_boxes.extend([int(v) for v in box] for box in asset_boxes)
+    # 裁框边缘避让外部独立文案（图片内部的烘焙字不受影响）。
+    text_boxes_for_avoid = [
+        [int(v) for v in (t.get("box") or [])[:4]] for t in texts if isinstance(t.get("box"), (list, tuple))
+    ]
+    if text_boxes_for_avoid:
+        image_asset_boxes = [
+            _shrink_box_away_from_texts(box, text_boxes_for_avoid) for box in image_asset_boxes
+        ]
 
     # v2.5：2D 行带 + 块级几何（有空间关系，没有逐字坐标）
     row_bands = build_row_bands(containers, texts, canvas)
@@ -2675,7 +2683,7 @@ def build_grounding_pack(
             # 不该出现在 HTML 覆盖率的分母里（否则富媒体页会被永久扣分）。
             "media_baked_texts": _texts_inside_boxes(texts, image_asset_boxes),
             # 跨版型确定性量尺：区带/公共边距/多栏占比/等比卡片行（零模型）。
-            "layout_metrics": _layout_metrics(texts, image, canvas),
+            "layout_metrics": _layout_metrics(texts, image, canvas, image_asset_boxes),
             "pseudo_icons_stripped": int(pseudo_icons_stripped),
             "latin_space_fixed": int(latin_space_fixed),
             "sidebar_rows_pixel": int(pixel_sidebar_rows),
@@ -5170,8 +5178,71 @@ def _texts_inside_boxes(texts: list[dict], boxes: list[list[int]]) -> list[str]:
     return kept
 
 
-#: 小图标被 OCR 误读成"字"的常见形态（方块、三角、山形、十字、实心点）。
-_ICON_GLYPHS = "口山十■□▲△※▣◻◾▪●○◆◇★☆♦▶◀┼╋"
+#: 纯符号型伪图标：形状本身不是汉字，出现即按图标处理。
+_SYMBOL_ICON_GLYPHS = "■□▲△※▣◻◾▪●○◆◇★☆♦▶◀┼╋"
+#: 汉字型伪图标：**必须**有图像证据（断缝/独立轮廓）才能剥离，否则会误杀
+#: `山东省 / 口腔医院 / 十字路口 / 十分钟` 这类正常词。
+_HANZI_ICON_GLYPHS = "口山十"
+#: 兼容旧引用：两者合集。
+_ICON_GLYPHS = _SYMBOL_ICON_GLYPHS + _HANZI_ICON_GLYPHS
+
+
+def _looks_like_leading_icon(image, box: list[int]) -> bool:
+    """首字是不是一个独立小图标：看它和右侧正文之间有没有**明显断缝**。
+
+    判据全部来自像素，不依赖词表：
+    - 把文本框裁出来，求每列"偏离局部底色"的墨迹量；
+    - 按空隙切成若干个墨迹簇；
+    - 首簇窄（宽度 ≤ 0.55 × 框高，像个小方块/圆点）、且与第二簇之间
+      的空白 ≥ max(3px, 0.15 × 框高) → 判为图标槽位。
+    纯文字（`山东省`）首字与次字之间没有这种宽度级断缝，不会命中。
+    """
+    if image is None or not isinstance(box, (list, tuple)) or len(box) != 4:
+        return False
+    try:
+        x, y, w, h = (int(v) for v in box)
+    except (TypeError, ValueError):
+        return False
+    if w <= 4 or h <= 6:
+        return False
+    height, width = image.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(width, x + w), min(height, y + h)
+    if x1 - x0 < 6 or y1 - y0 < 6:
+        return False
+    patch = image[y0:y1, x0:x1, :].astype("int16")
+    if patch.size == 0:
+        return False
+    # 局部底色取中位数；偏离超过 28 灰阶的像素算墨迹
+    median = np.median(patch.reshape(-1, 3), axis=0)
+    delta = np.abs(patch - median).max(axis=2)
+    ink = (delta > 28).sum(axis=0)
+    if ink.max() <= 0:
+        return False
+    threshold = max(1, int(ink.max() * 0.08))
+    filled = ink > threshold
+    clusters: list[tuple[int, int]] = []
+    start = None
+    for index, value in enumerate(filled):
+        if value and start is None:
+            start = index
+        elif not value and start is not None:
+            clusters.append((start, index))
+            start = None
+    if start is not None:
+        clusters.append((start, len(filled)))
+    if len(clusters) < 2:
+        return False
+    first_width = clusters[0][1] - clusters[0][0]
+    gap = clusters[1][0] - clusters[0][1]
+    # 首簇自身的高度（不是框高——框里还有行距/内边距）
+    first_cols = ink[clusters[0][0] : clusters[0][1]]
+    rows = np.where(first_cols > 0)[0]
+    first_height = int(rows.max() - rows.min() + 1) if rows.size else 0
+    if first_width <= 0 or first_height <= 0:
+        return False
+    # 近似方形（宽不超过高的 1.4 倍）且与正文有明显断缝 → 图标槽位。
+    return first_width <= first_height * 1.4 and gap >= max(3, int(first_height * 0.22))
 
 
 def _fix_latin_spacing(text: str) -> str:
@@ -5187,7 +5258,45 @@ def _fix_latin_spacing(text: str) -> str:
     return spaced if " " in spaced else text
 
 
-def _layout_metrics(texts: list[dict], image, canvas: tuple[int, int]) -> dict[str, Any]:
+def _shrink_box_away_from_texts(box: list[int], text_boxes: list[list[int]]) -> list[int]:
+    """位图裁框的边缘让开**外部独立文本框**（图片内部烘焙文字不动）。
+
+    只在"文本框只被切到一部分"（交叠比例 < 55%）时才动：说明它是紧贴图片边缘的
+    独立导航/正文，而不是图片里印的字。收缩方向取交叠最大的那条边，且单次收缩
+    不超过该边长的 40%，避免把主体内容切没。
+    """
+    try:
+        x, y, w, h = (int(v) for v in box[:4])
+    except (TypeError, ValueError):
+        return box
+    if w <= 4 or h <= 4:
+        return box
+    for tx, ty, tw, th in text_boxes:
+        ox = max(0, min(x + w, tx + tw) - max(x, tx))
+        oy = max(0, min(y + h, ty + th) - max(y, ty))
+        if ox <= 0 or oy <= 0:
+            continue
+        overlap = ox * oy
+        text_area = max(1, tw * th)
+        if overlap >= text_area * 0.55:
+            continue  # 文案基本落在图里 → 是烘焙字，不能切
+        # 右边界侵入：把 width 收到文本框左缘
+        if tx >= x and tx < x + w:
+            cut = (x + w) - tx
+            if 2 <= cut <= w * 0.4:
+                w -= cut
+                continue
+        if ty >= y and ty < y + h:
+            cut = (y + h) - ty
+            if 2 <= cut <= h * 0.4:
+                h -= cut
+                continue
+    return [x, y, max(1, w), max(1, h)]
+
+
+def _layout_metrics(
+    texts: list[dict], image, canvas: tuple[int, int], asset_boxes: list[list[int]] | None = None
+) -> dict[str, Any]:
     """跨版型确定性几何量尺：区带 / 公共边距 / 多栏占比 / 等比卡片行。
 
     全部基于文本框与像素底色，零模型、零页面特判：
@@ -5280,12 +5389,22 @@ def _layout_metrics(texts: list[dict], image, canvas: tuple[int, int]) -> dict[s
         gaps = [items[i + 1][0] - (items[i][0] + items[i][1]) for i in range(len(items) - 1)]
         if not gaps or max(gaps) - min(gaps) > 8:
             continue
+        cell_w = int(round(sum(widths) / len(widths)))
+        # 卡片行里若能找到落在同一带的图片资产框，输出它的宽高比
+        aspect = None
+        for abox in asset_boxes or []:
+            ax, ay, aw, ah = (int(v) for v in abox[:4])
+            # 图片区通常在卡片正文上方：纵向允许 80px 偏移（含卡片内边距）
+            if ah > 0 and abs(ay - int(y)) <= 80 and abs(aw - cell_w) <= max(6, cell_w * 0.25):
+                aspect = round(aw / float(ah), 3)
+                break
         grids.append(
             {
                 "y": int(y),
                 "cols": len(items),
                 "gap": int(round(sum(gaps) / len(gaps))),
-                "cell_width": int(round(sum(widths) / len(widths))),
+                "cell_width": cell_w,
+                "image_aspect": aspect,
             }
         )
         if len(grids) >= 4:
@@ -5300,7 +5419,7 @@ def _layout_metrics(texts: list[dict], image, canvas: tuple[int, int]) -> dict[s
     }
 
 
-def _clean_ocr_labels(texts: list[dict]) -> tuple[list[dict], int, int]:
+def _clean_ocr_labels(texts: list[dict], image=None) -> tuple[list[dict], int, int]:
     """剥离 OCR 吞进标签前缀的"伪图标单字"，并修英文粘连。
 
     判定完全靠**数据自身**，不靠词表：
@@ -5327,12 +5446,21 @@ def _clean_ocr_labels(texts: list[dict]) -> tuple[list[dict], int, int]:
             spaced += 1
         entry = dict(item)
         entry["text"] = fixed
-        if len(fixed) >= 3 and fixed[0] in _ICON_GLYPHS and fixed[1:] in labels:
-            entry["text"] = fixed[1:]
-            entry["leading_icon"] = True
-            stripped += 1
-        elif fixed[0:1] in _ICON_GLYPHS and len(fixed) >= 3 and fixed[1:] in labels:
-            pass
+        if len(fixed) >= 3 and fixed[1:] in labels:
+            head = fixed[0]
+            if head in _SYMBOL_ICON_GLYPHS:
+                # 纯符号（■/□/▲/※…）不是汉字，直接剥离。
+                entry["text"] = fixed[1:]
+                entry["leading_icon"] = True
+                stripped += 1
+            elif head in _HANZI_ICON_GLYPHS and _looks_like_leading_icon(
+                image, list(item.get("box") or [])
+            ):
+                # 汉字型前缀（口/山/十）必须**图像上也像个独立图标**才剥离，
+                # 否则 `山东省`/`口腔医院`/`十字路口` 会被误杀。
+                entry["text"] = fixed[1:]
+                entry["leading_icon"] = True
+                stripped += 1
         out.append(entry)
     # 清洗后可能与原有独立标签重复（`口删除` → `删除`，而页面上另有一处 `删除`）：
     # 按文本去重，避免同一句文案在覆盖率分母里被算两遍。

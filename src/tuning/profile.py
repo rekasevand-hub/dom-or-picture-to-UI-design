@@ -128,9 +128,10 @@ class LoopKnobs:
     early_stop_patience: int = 2
     # G14 R1 思考档：Claude 5.5 系只靠**模型名后缀**切档（裸 ID == high），
     # 严禁传 `reasoning_effort`；DeepSeek 走 `extra_body.reasoning_effort`。
-    # `flagship` 的 R1 用 `low` 让 opus 先做轻量全局布局规划，压平单次采样方差；
-    # 其余档保持 `none`（不干预、维持既有行为）。
-    r1_reasoning_effort: str = "none"
+    # **默认空串 = 不覆盖**：沿用 `tiers.py` 里已验真的档位路由（旗舰 R1 是
+    # `opus-medium + sonnet-low + flash-none`）。只有显式传 `low`/`medium` 才按
+    # 模型名后缀覆盖 Claude 路由；任何情况下都不会发出裸 ID 或 `-high`。
+    r1_reasoning_effort: str = ""
     # G13 破局（升档 opus）控制：单页硬顶 + 触发门槛
     #: 单页最多升档几次。超过这个数就是"用最强模型反复重画"，成本会顶穿毛利红线。
     flagship_max_escalations: int = 1

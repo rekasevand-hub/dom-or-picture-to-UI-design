@@ -221,6 +221,7 @@ def run_hybrid(
             r1_routes = _tiers.build_routes(
                 tier, "r1", dict(_os.environ), effort_override=_r1_effort
             )
+        # 为空 = 不覆盖：r1_routes 保持 tiers.py 的档位配置（旗舰 opus-medium）。
         loop_routes = _tiers.build_routes(tier, "loop", dict(_os.environ))
         esc = _tiers.build_routes(tier, "escalation", dict(_os.environ))
         escalation_route = esc[0] if esc else None
