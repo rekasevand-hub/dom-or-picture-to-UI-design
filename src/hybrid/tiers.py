@@ -129,7 +129,13 @@ def channel_config(channel: str, env: dict[str, str]) -> dict[str, str]:
     return {"model": spec["model"], "base_url": base_url, "api_key": api_key}
 
 
-def build_routes(tier: str, stage: str, env: dict[str, str]) -> list[dict[str, Any]]:
+def build_routes(
+    tier: str,
+    stage: str,
+    env: dict[str, str],
+    *,
+    effort_override: str | None = None,
+) -> list[dict[str, Any]]:
     """把档位配置展开成"可直接并发执行的 route 列表"。
 
     `stage` 为 `r1` / `loop` / `escalation`。每条 route 带 `model`（已按思考档切好）、
@@ -151,7 +157,8 @@ def build_routes(tier: str, stage: str, env: dict[str, str]) -> list[dict[str, A
         if channel not in CHANNELS:
             raise ValueError("未知渠道 %r" % channel)
         chan = channel_config(channel, env)
-        model_id, params = resolve_model_thinking(chan["model"], item.get("effort", ""))
+        effort = effort_override if effort_override else item.get("effort", "")
+        model_id, params = resolve_model_thinking(chan["model"], effort)
         if item.get("temperature") is not None:
             params = {**params, "temperature": float(item["temperature"])}
         routes.append(
@@ -159,7 +166,7 @@ def build_routes(tier: str, stage: str, env: dict[str, str]) -> list[dict[str, A
                 "channel": channel,
                 "model": model_id,
                 "requested_model": chan["model"],
-                "effort": item.get("effort", ""),
+                "effort": effort,
                 "family": channel_of(chan["model"]),
                 "params": params,
                 "base_url": chan["base_url"],

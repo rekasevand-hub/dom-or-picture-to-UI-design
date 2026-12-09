@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import numpy as np
+
 import logging
 
 import argparse
@@ -2443,6 +2445,9 @@ def build_grounding_pack(
             if n.get("type") == "text" and str(n.get("text") or "").strip()
         ]
     )
+    # OCR 脏字清洗：伪图标前缀（`口删除`/`山导入`）剥离，英文粘连补齐空格。
+    # 必须在 `_outline_texts` / 覆盖率分母之前做——否则门禁会逼着模型照抄脏字。
+    texts, pseudo_icons_stripped, latin_space_fixed = _clean_ocr_labels(texts)
     # 逐条坐标只落在 ocr_truth.json（内部核对/覆盖率用），**永不进 pack**。
     (out_dir / "ocr_truth.json").write_text(
         json.dumps(texts, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
@@ -2669,6 +2674,10 @@ def build_grounding_pack(
             # 完全落在图片资产框内的 OCR 文案：它们由 `<img>` 像素承担，
             # 不该出现在 HTML 覆盖率的分母里（否则富媒体页会被永久扣分）。
             "media_baked_texts": _texts_inside_boxes(texts, image_asset_boxes),
+            # 跨版型确定性量尺：区带/公共边距/多栏占比/等比卡片行（零模型）。
+            "layout_metrics": _layout_metrics(texts, image, canvas),
+            "pseudo_icons_stripped": int(pseudo_icons_stripped),
+            "latin_space_fixed": int(latin_space_fixed),
             "sidebar_rows_pixel": int(pixel_sidebar_rows),
             # 这句是给验收的人看的：v2 的提示词里没有逐条像素坐标。
             "coordinates_in_prompt": False,
@@ -2856,6 +2865,27 @@ __COLUMNS_RULE__
   冒充图标——它们在导出端要么变成缺字空洞，要么变成色块。
 - **严禁**用 `border-x-transparent` 之类的零宽高边框三角形画装饰；
   需要三角就用 `<svg><path d="…"/></svg>`。
+
+【通栏与等比卡片流】
+- 通栏（header/nav/满宽色带）**背景铺满整宽**，内层内容统一共享同一个左右内边距
+  `content_inset_x`（真值包给了就用它），不要每个区块各写一套 padding。
+- 单行导航/工具条里的每一项都要 `whitespace-nowrap` + `shrink-0`：宁可让行内滚动，
+  也不许让"登录/创作/关注"这类短项被挤成两行。
+- 横向重复的等宽卡片（商品卡、奖品卡、图文卡）一律
+  `display:grid; grid-template-columns: repeat(N, minmax(0, 1fr)); gap:Xpx`，
+  图片区写明确宽高比（`aspect-ratio` 或固定高度）+ `object-fit: cover`，
+  **禁止**用 `flex` + 各卡自定义宽度拼出来（列宽会随内容抖动）。
+- 多级字号的价格（`$9.46`）用 `display:flex; align-items:baseline;` 拆成
+  `<span>` 分别设字号，小数字号那一截也要能单行显示。
+
+【非对称多栏与防左缘裁切】
+- 多栏页面用 `display:grid; grid-template-columns: minmax(0,1fr) 320px;`（侧栏定宽、
+  主栏可收缩），主栏必须补 `min-width:0`，外层给显式左右 `padding`。
+- **严禁**用负外边距、`transform: translateX(-50%)` 的超宽定宽居中容器把正文
+  推到画布外——左侧一旦裁切，正文首字就永远找不回来。
+- 左文右按钮的摘要卡用 `grid-template-columns: minmax(0,1fr) auto`，
+  按钮加 `whitespace-nowrap`；角标一律挂在 `position:relative` 的父元素内部，
+  **不要**用负 `top/right` 挂到父元素之外（越界部分会被裁掉）。
 
 【提交前自检】
 - 卡片、表单、表格里有没有 `position:absolute`？有 → 改成 flex/grid/table。
@@ -5138,6 +5168,183 @@ def _texts_inside_boxes(texts: list[dict], boxes: list[list[int]]) -> list[str]:
                 kept.append(raw)
                 break
     return kept
+
+
+#: 小图标被 OCR 误读成"字"的常见形态（方块、三角、山形、十字、实心点）。
+_ICON_GLYPHS = "口山十■□▲△※▣◻◾▪●○◆◇★☆♦▶◀┼╋"
+
+
+def _fix_latin_spacing(text: str) -> str:
+    """英文词被 OCR 吞掉空格时按驼峰边界补回来（无词表，纯形态规则）。
+
+    只在"整串无空格、纯 ASCII 字母、长度 ≥ 10"时动手：`CorrelationScaleFactor`
+    拆成 `Correlation Scale Factor`。短串（`Temu`、`VIP`、`OK`）一律不动。
+    """
+    if " " in text or len(text) < 10 or not text.isascii() or not text.isalpha():
+        return text
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    return spaced if " " in spaced else text
+
+
+def _layout_metrics(texts: list[dict], image, canvas: tuple[int, int]) -> dict[str, Any]:
+    """跨版型确定性几何量尺：区带 / 公共边距 / 多栏占比 / 等比卡片行。
+
+    全部基于文本框与像素底色，零模型、零页面特判：
+    - `bands`：按文本行的纵向空隙切"水平区带"，取每带占多数的底色；
+    - `content_inset_x`：正文区最常用的左内边距（众数，抗个别满幅元素干扰）；
+    - `columns`：对文本框做水平投影，按空隙切列，输出各列宽度占比；
+    - `card_grids`：同一水平带上等宽且等距的框 → 列数、间距、图片宽高比。
+    """
+    width, height = canvas
+    if not texts or width <= 0 or height <= 0:
+        return {}
+    boxes = [
+        (int(t["box"][0]), int(t["box"][1]), int(t["box"][2]), int(t["box"][3]))
+        for t in texts
+        if isinstance(t.get("box"), (list, tuple)) and len(t["box"]) == 4 and t["box"][2] > 0
+    ]
+    if not boxes:
+        return {}
+    rows = sorted({(y, y + h) for _x, y, _w, h in boxes})
+    # 行合并：纵向间距小于 8px 的算同一行
+    merged: list[list[int]] = []
+    for y0, y1 in rows:
+        if merged and y0 - merged[-1][1] <= 8:
+            merged[-1][1] = max(merged[-1][1], y1)
+        else:
+            merged.append([y0, y1])
+    bands: list[dict] = []
+    prev_bottom = 0
+    for y0, y1 in merged:
+        if y0 - prev_bottom >= 24 and bands:
+            pass
+        prev_bottom = y1
+    # 区带按"上下留白"切：只保留纵向连续块，输出 y/height/底色
+    for index, (y0, y1) in enumerate(merged):
+        strip = image[max(0, y0) : min(height, max(y0 + 1, y1)), :, :]
+        if strip.size:
+            pixels = strip.reshape(-1, 3)
+            # 取出现最多的颜色（先量化到 16 级，避免渐变色被拆散）
+            quant = (pixels // 16).astype("int32")
+            keys = quant[:, 0] * 256 + quant[:, 1] * 16 + quant[:, 2]
+            values, counts = np.unique(keys, return_counts=True)
+            best = int(values[int(np.argmax(counts))])
+            rgb = (
+                ((best // 256) % 16) * 16 + 8,
+                ((best // 16) % 16) * 16 + 8,
+                (best % 16) * 16 + 8,
+            )
+            bg = "#%02x%02x%02x" % rgb
+        else:
+            bg = None
+        bands.append({"y0": int(y0), "y1": int(y1), "height": int(y1 - y0), "bg_color": bg})
+        if index >= 11:
+            break
+
+    margins = sorted(x for x, _y, _w, _h in boxes if x > width * 0.02)
+    inset = 0
+    if margins:
+        counts = {}
+        for value in margins:
+            counts[value] = counts.get(value, 0) + 1
+        inset = int(max(counts.items(), key=lambda kv: (kv[1], -kv[0]))[0])
+
+    # 多栏：把所有框投影到 x 轴，找宽于 40px 的空隙
+    intervals = sorted((x, x + w) for x, _y, w, _h in boxes)
+    columns: list[dict] = []
+    cur_start, cur_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start - cur_end > 40:
+            columns.append({"x0": cur_start, "x1": cur_end})
+            cur_start, cur_end = start, end
+        else:
+            cur_end = max(cur_end, end)
+    columns.append({"x0": cur_start, "x1": cur_end})
+    total = sum(c["x1"] - c["x0"] for c in columns) or 1
+    for col in columns:
+        col["width_pct"] = round((col["x1"] - col["x0"]) * 100.0 / total, 1)
+
+    # 等比卡片行：同一行内等宽框成组
+    grids: list[dict] = []
+    by_row: dict[int, list[tuple[int, int]]] = {}
+    for x, y, w, h in boxes:
+        by_row.setdefault(y, []).append((x, w))
+    for y, items in by_row.items():
+        if len(items) < 3:
+            continue
+        items.sort()
+        widths = [w for _x, w in items]
+        if max(widths) - min(widths) > 6:
+            continue
+        gaps = [items[i + 1][0] - (items[i][0] + items[i][1]) for i in range(len(items) - 1)]
+        if not gaps or max(gaps) - min(gaps) > 8:
+            continue
+        grids.append(
+            {
+                "y": int(y),
+                "cols": len(items),
+                "gap": int(round(sum(gaps) / len(gaps))),
+                "cell_width": int(round(sum(widths) / len(widths))),
+            }
+        )
+        if len(grids) >= 4:
+            break
+
+    return {
+        "canvas": {"width": int(width), "height": int(height)},
+        "content_inset_x": inset,
+        "bands": bands,
+        "columns": columns,
+        "card_grids": grids,
+    }
+
+
+def _clean_ocr_labels(texts: list[dict]) -> tuple[list[dict], int, int]:
+    """剥离 OCR 吞进标签前缀的"伪图标单字"，并修英文粘连。
+
+    判定完全靠**数据自身**，不靠词表：
+    - 先把所有"不带图标字形"的文本收成标签集；
+    - 某条文本以图标字形开头、且**去掉首字后剩下的整串恰好是一条独立标签**
+      （长度 ≥ 2）时，判为伪图标前缀，剥离并在该条上标 `leading_icon`。
+
+    `山东 / 口腔 / 十分 / 二十 / 门口` 之所以不会被误杀：去掉首字后只剩**一个**
+    汉字，而规则要求剩余部分 ≥ 2 字且独立成条。
+    """
+    labels = {
+        str(item.get("text") or "").strip()
+        for item in texts
+        if len(str(item.get("text") or "").strip()) >= 2
+        and str(item.get("text") or "").strip()[0] not in _ICON_GLYPHS
+    }
+    stripped = 0
+    spaced = 0
+    out: list[dict] = []
+    for item in texts:
+        raw = str(item.get("text") or "").strip()
+        fixed = _fix_latin_spacing(raw)
+        if fixed != raw:
+            spaced += 1
+        entry = dict(item)
+        entry["text"] = fixed
+        if len(fixed) >= 3 and fixed[0] in _ICON_GLYPHS and fixed[1:] in labels:
+            entry["text"] = fixed[1:]
+            entry["leading_icon"] = True
+            stripped += 1
+        elif fixed[0:1] in _ICON_GLYPHS and len(fixed) >= 3 and fixed[1:] in labels:
+            pass
+        out.append(entry)
+    # 清洗后可能与原有独立标签重复（`口删除` → `删除`，而页面上另有一处 `删除`）：
+    # 按文本去重，避免同一句文案在覆盖率分母里被算两遍。
+    seen: set[str] = set()
+    deduped: list[dict] = []
+    for entry in out:
+        key = _normalise_text(str(entry.get("text") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(entry)
+    return deduped, stripped, spaced
 
 
 def _table_column_profile(

@@ -207,6 +207,20 @@ def run_hybrid(
 
         conf = _tiers.get_tier(tier)
         r1_routes = _tiers.build_routes(tier, "r1", dict(_os.environ))
+        # R1 思考档由 profile 统一裁决（5 层透传，无全局状态）：Claude 只换模型名
+        # 后缀（`none` → `-low`），DeepSeek 走 extra_body。旗舰档因此从 opus-medium
+        # 降到 opus-low，用轻量规划压平单次采样方差，成本也更贴近红线。
+        if profile is not None:
+            _profile_for_r1 = profile
+        else:
+            from src.tuning.profile import TuningProfile as _TP
+
+            _profile_for_r1 = _TP.default()
+        _r1_effort = str(getattr(_profile_for_r1.loop, "r1_reasoning_effort", "") or "")
+        if _r1_effort:
+            r1_routes = _tiers.build_routes(
+                tier, "r1", dict(_os.environ), effort_override=_r1_effort
+            )
         loop_routes = _tiers.build_routes(tier, "loop", dict(_os.environ))
         esc = _tiers.build_routes(tier, "escalation", dict(_os.environ))
         escalation_route = esc[0] if esc else None
