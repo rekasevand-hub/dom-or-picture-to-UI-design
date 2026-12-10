@@ -101,11 +101,12 @@ def test_layout_metrics_reports_inset_and_columns():
 
 
 def test_layout_metrics_detects_card_grid():
-    widths = [120, 120, 120, 120]
+    """网格由图片资产框驱动：4 张等宽等距图 → cols=4, gap=20。"""
     texts = [
-        {"text": f"卡{i}", "box": [40 + i * 140, 100, 120, 40]} for i in range(4)
+        {"text": f"卡{i}", "box": [40 + i * 140, 160, 120, 40]} for i in range(4)
     ]
-    metrics = core._layout_metrics(texts, _image(), (800, 400))
+    assets = [[40 + i * 180, 40, 160, 160] for i in range(4)]
+    metrics = core._layout_metrics(texts, _image(), (800, 400), assets)
     assert metrics["card_grids"], "等宽等距的一行应被识别成卡片网格"
     grid = metrics["card_grids"][0]
     assert grid["cols"] == 4
@@ -178,14 +179,10 @@ def test_asset_box_keeps_text_baked_inside():
 
 
 def test_card_grid_reports_image_aspect():
-    texts = [
-        {"text": f"卡{i}", "box": [40 + i * 140, 140, 120, 40]} for i in range(4)
-    ]
-    assets = [[40, 100, 120, 120]]            # 与首列对齐的图片区
-    metrics = core._layout_metrics(texts, _image(), (800, 400), assets)
-    grid = metrics["card_grids"][0]
-    assert grid["cols"] == 4
-    assert grid["image_aspect"] == pytest.approx(1.0)
+    assets = [[40 + i * 180, 40, 160, 160] for i in range(4)]   # 正方形图区
+    grids = core._card_grids_from_assets(assets, (800, 400))
+    assert grids and grids[0]["cols"] == 4
+    assert grids[0]["image_aspect"] == pytest.approx(1.0)
 
 
 # ── 真图预检暴露的两个边界（本轮补）───────────────────────────────
@@ -210,8 +207,33 @@ def test_content_inset_only_counts_left_region():
     assert metrics["content_inset_x"] == 80
 
 
-def test_column_fan_tolerates_jitter():
-    boxes = [(160 + col * 456 + (row * 7) % 13, 1100 + row * 40, 200, 30)
-             for col in range(5) for row in range(3)]
-    fan = core._detect_column_fan(boxes)
-    assert fan and fan[0]["cols"] == 5
+def test_card_grid_from_assets_five_columns():
+    """五列商品图（含内边距导致的 gap≈0）应识别为 5 列。"""
+    boxes = [
+        [128, 711, 357, 409], [560, 672, 460, 448], [1020, 672, 468, 448],
+        [1559, 690, 352, 414], [1984, 681, 448, 439],
+    ]
+    grids = core._card_grids_from_assets(boxes, (2544, 1336))
+    assert grids and grids[0]["cols"] == 5
+    assert grids[0]["image_aspect"] == pytest.approx(0.965, abs=0.01)
+
+
+def test_card_grid_ignores_scattered_and_tiny_assets():
+    """散落大图、工具栏小图标都不算卡片流（宁缺毋滥）。"""
+    assert core._card_grids_from_assets(
+        [[0, 0, 400, 400], [900, 0, 400, 400], [2000, 0, 400, 400]], (2544, 1336)
+    ) == []
+    assert core._card_grids_from_assets(
+        [[80, 60, 40, 40], [140, 60, 40, 40], [200, 60, 40, 40]], (2544, 1336)
+    ) == []
+
+
+def test_card_grid_requires_three():
+    assert core._card_grids_from_assets([[80, 100, 440, 440], [560, 100, 440, 440]], (2544, 1336)) == []
+
+
+def test_layout_metrics_grids_are_asset_driven():
+    """文字框再多也不会凭空造出网格。"""
+    texts = [{"text": f"项{i}", "box": [40 + i * 140, 140, 120, 40]} for i in range(6)]
+    metrics = core._layout_metrics(texts, _image(), (800, 400), [])
+    assert metrics["card_grids"] == []

@@ -5294,55 +5294,85 @@ def _shrink_box_away_from_texts(box: list[int], text_boxes: list[list[int]]) -> 
     return [x, y, max(1, w), max(1, h)]
 
 
-def _detect_column_fan(boxes: list[tuple[int, int, int, int]]) -> list[dict]:
-    """按"重复出现的列起点"识别等比卡片流（文案宽度不等也能认）。
+def _card_grids_from_assets(
+    asset_boxes: list[list[int]] | None,
+    canvas: tuple[int, int],
+) -> list[dict]:
+    """只用**图片资产框**识别等比卡片行（宁缺毋滥）。
 
-    真实卡片流里，每列卡片的**左缘 x** 在多行里反复出现；标题长度不同只会让
-    宽高变化。这里把 x 量化到 8px 后统计出现次数，出现 ≥3 次的起点视为列锚，
-    若相邻锚点间距一致（极差 ≤ 25% 均值）就判为一排等距卡片。
+    判定链条很窄，任何一环不满足就返回空：
+    1. 同一水平行（y 桶 ±24px）里至少 3 个资产框；
+    2. 尺寸相近（长边比值 ≤ 1.5）；
+    3. 水平间距均匀（极差 ≤ 均值 20%）且不超过一个单元宽。
+    这样导航图标、工具栏按钮、右栏菜单这些"文字框"不会再把网格认错——
+    它们根本不在 `image_asset_boxes` 里；而真实商品卡/奖品卡的图片区会被认出来。
     """
-    if len(boxes) < 6:
+    if not asset_boxes or len(asset_boxes) < 3:
         return []
-    buckets: dict[int, int] = {}
-    for x, _y, w, _h in boxes:
-        if w < 20:
+    width, height = canvas
+    candidates: list[list[int]] = []
+    for box in asset_boxes:
+        try:
+            x, y, w, h = (int(v) for v in box[:4])
+        except (TypeError, ValueError):
             continue
-        # OCR 的 x 有 ±16px 抖动，先按 24px 量化再合并相邻桶。
-        key = int(round(x / 24.0)) * 24
-        buckets[key] = buckets.get(key, 0) + 1
-    raw = sorted((k, count) for k, count in buckets.items() if count >= 2)
-    merged: list[tuple[int, int]] = []
-    for key, count in raw:
-        if merged and key - merged[-1][0] <= 40:
-            prev_key, prev_count = merged[-1]
-            merged[-1] = (prev_key, prev_count + count)
-        else:
-            merged.append((key, count))
-    anchors = [k for k, count in merged if count >= 2]
-    if len(anchors) < 3:
-        return []
-    # 在候选锚点里找**最长等距链**：从每个起点向后扩展，只要相邻间距落在
-    # 当前中位数的 ±25% 内就继续。这样既容忍 OCR 抖动，也不会被散落文本带跑。
-    best: list[int] = []
-    for start in range(len(anchors)):
-        chain = [anchors[start]]
-        for nxt in anchors[start + 1 :]:
-            gap = nxt - chain[-1]
-            gaps_so_far = [chain[i + 1] - chain[i] for i in range(len(chain) - 1)]
-            ref = sorted(gaps_so_far)[len(gaps_so_far) // 2] if gaps_so_far else gap
-            if abs(gap - ref) <= ref * 0.25:
-                chain.append(nxt)
-            elif len(chain) >= 3:
+        if w <= 0 or h <= 0:
+            continue
+        # 满幅/整页大图不参与卡片网格；过小的图标（工具栏/状态栏）也不参与——
+        # 卡片是有面积的图区，不是 24~40px 的小图标。
+        if w > width * 0.5 or h > height * 0.6:
+            continue
+        if w < max(60, width * 0.04) or h < max(60, height * 0.04):
+            continue
+        candidates.append([x, y, w, h])
+    # 同一排卡片的图片顶边会有 0~40px 落差（不同高宽比 + 图片内边距），
+    # 按"与组内最小 y 相差 ≤ 48px"聚成一行，而不是固定分桶——固定桶会把
+    # 同一排商品卡拆到两行，导致 cols 永远 <3。
+    candidates.sort(key=lambda it: (it[1], it[0]))
+    rows: dict[int, list[list[int]]] = {}
+    for item in candidates:
+        for key in rows:
+            if item[1] - key <= 48:
+                rows[key].append(item)
                 break
-        if len(chain) > len(best):
-            best = chain
-    if len(best) < 3:
-        return []
-    gaps = [best[i + 1] - best[i] for i in range(len(best) - 1)]
-    mean_gap = sum(gaps) / len(gaps)
-    widths = [w for _x, _y, w, _h in boxes if w >= 20]
-    cell_w = int(round(sum(widths) / len(widths))) if widths else 0
-    return [{"cols": len(best), "gap": int(round(mean_gap)), "cell_width": cell_w, "x_anchors": best}]
+        else:
+            rows[item[1]] = [item]
+
+    grids: list[dict] = []
+    for _bucket, items in sorted(rows.items()):
+        if len(items) < 3:
+            continue
+        widths = [it[2] for it in items]
+        heights = [it[3] for it in items]
+        if max(widths) / max(1, min(widths)) > 1.5:
+            continue
+        if max(heights) / max(1, min(heights)) > 1.5:
+            continue
+        items.sort()
+        gaps = [items[i + 1][0] - (items[i][0] + items[i][2]) for i in range(len(items) - 1)]
+        mean_gap = sum(gaps) / len(gaps)
+        cell_w = int(round(sum(widths) / len(widths)))
+        cell_h = int(round(sum(heights) / len(heights)))
+        if cell_w <= 0:
+            continue
+        # 卡片之间要么紧贴（gap≈0，图片框含内边距），要么是均匀的小间距；
+        # 判据只要求"每个间隙都不超过 0.35 个单元宽"——散落的大图不会被连成一排。
+        if any(gap < -8 or gap > cell_w * 0.35 for gap in gaps):
+            continue
+        if mean_gap < 0:
+            continue
+        grids.append(
+            {
+                "y": int(min(it[1] for it in items)),
+                "cols": len(items),
+                "gap": int(round(mean_gap)),
+                "cell_width": cell_w,
+                "image_aspect": round(cell_w / float(cell_h), 3) if cell_h else None,
+            }
+        )
+        if len(grids) >= 3:
+            break
+    return grids
 
 
 def _layout_metrics(
@@ -5426,53 +5456,9 @@ def _layout_metrics(
     for col in columns:
         col["width_pct"] = round((col["x1"] - col["x0"]) * 100.0 / total, 1)
 
-    # 等比卡片行：同一行内等宽框成组
-    grids: list[dict] = []
-    by_row: dict[int, list[tuple[int, int, int]]] = {}
-    for x, y, w, h in boxes:
-        # 同一行卡片里的文本基线常有 2~6px 抖动，按 8px 桶聚合；
-        # 桶里记真实 y，用于后面匹配图片资产框。
-        by_row.setdefault(int(round(y / 8.0)), []).append((x, w, y))
-    for bucket, items in by_row.items():
-        if len(items) < 3:
-            continue
-        items.sort()
-        y = min(t[2] for t in items)
-        widths = [w for _x, w, _y in items]
-        if max(widths) - min(widths) > 6:
-            continue
-        gaps = [items[i + 1][0] - (items[i][0] + items[i][1]) for i in range(len(items) - 1)]
-        if not gaps or max(gaps) - min(gaps) > 8:
-            continue
-        # 间距超过一个单元宽说明这些不是"同一排卡片"，而是散落的文本行。
-        if sum(gaps) / len(gaps) > max(widths):
-            continue
-        cell_w = int(round(sum(widths) / len(widths)))
-        # 卡片行里若能找到落在同一带的图片资产框，输出它的宽高比
-        aspect = None
-        for abox in asset_boxes or []:
-            ax, ay, aw, ah = (int(v) for v in abox[:4])
-            # 图片区通常在卡片正文上方：纵向允许 80px 偏移（含卡片内边距）
-            if ah > 0 and abs(ay - int(y)) <= 80 and abs(aw - cell_w) <= max(6, cell_w * 0.25):
-                aspect = round(aw / float(ah), 3)
-                break
-        grids.append(
-            {
-                "y": int(y),
-                "cols": len(items),
-                "gap": int(round(sum(gaps) / len(gaps))),
-                "cell_width": cell_w,
-                "image_aspect": aspect,
-            }
-        )
-        if len(grids) >= 4:
-            break
+    # 等比卡片行：**只看图片资产框**（文字框会把导航/工具栏误认成卡片流）。
+    grids = _card_grids_from_assets(asset_boxes, (width, height))
 
-    if not grids:
-        # 文案宽度不等时上面的"等宽等距"不成立，退回按列起点识别。
-        fan = _detect_column_fan(boxes)
-        if fan:
-            grids = fan
     return {
         "canvas": {"width": int(width), "height": int(height)},
         "content_inset_x": inset,
