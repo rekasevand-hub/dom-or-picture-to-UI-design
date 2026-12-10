@@ -5179,7 +5179,7 @@ def _texts_inside_boxes(texts: list[dict], boxes: list[list[int]]) -> list[str]:
 
 
 #: 纯符号型伪图标：形状本身不是汉字，出现即按图标处理。
-_SYMBOL_ICON_GLYPHS = "■□▲△※▣◻◾▪●○◆◇★☆♦▶◀┼╋"
+_SYMBOL_ICON_GLYPHS = "■□▲△※▣◻◾▪●○◆◇★☆♦▶◀┼╋+＋·∙"
 #: 汉字型伪图标：**必须**有图像证据（断缝/独立轮廓）才能剥离，否则会误杀
 #: `山东省 / 口腔医院 / 十字路口 / 十分钟` 这类正常词。
 _HANZI_ICON_GLYPHS = "口山十"
@@ -5294,6 +5294,57 @@ def _shrink_box_away_from_texts(box: list[int], text_boxes: list[list[int]]) -> 
     return [x, y, max(1, w), max(1, h)]
 
 
+def _detect_column_fan(boxes: list[tuple[int, int, int, int]]) -> list[dict]:
+    """按"重复出现的列起点"识别等比卡片流（文案宽度不等也能认）。
+
+    真实卡片流里，每列卡片的**左缘 x** 在多行里反复出现；标题长度不同只会让
+    宽高变化。这里把 x 量化到 8px 后统计出现次数，出现 ≥3 次的起点视为列锚，
+    若相邻锚点间距一致（极差 ≤ 25% 均值）就判为一排等距卡片。
+    """
+    if len(boxes) < 6:
+        return []
+    buckets: dict[int, int] = {}
+    for x, _y, w, _h in boxes:
+        if w < 20:
+            continue
+        # OCR 的 x 有 ±16px 抖动，先按 24px 量化再合并相邻桶。
+        key = int(round(x / 24.0)) * 24
+        buckets[key] = buckets.get(key, 0) + 1
+    raw = sorted((k, count) for k, count in buckets.items() if count >= 2)
+    merged: list[tuple[int, int]] = []
+    for key, count in raw:
+        if merged and key - merged[-1][0] <= 40:
+            prev_key, prev_count = merged[-1]
+            merged[-1] = (prev_key, prev_count + count)
+        else:
+            merged.append((key, count))
+    anchors = [k for k, count in merged if count >= 2]
+    if len(anchors) < 3:
+        return []
+    # 在候选锚点里找**最长等距链**：从每个起点向后扩展，只要相邻间距落在
+    # 当前中位数的 ±25% 内就继续。这样既容忍 OCR 抖动，也不会被散落文本带跑。
+    best: list[int] = []
+    for start in range(len(anchors)):
+        chain = [anchors[start]]
+        for nxt in anchors[start + 1 :]:
+            gap = nxt - chain[-1]
+            gaps_so_far = [chain[i + 1] - chain[i] for i in range(len(chain) - 1)]
+            ref = sorted(gaps_so_far)[len(gaps_so_far) // 2] if gaps_so_far else gap
+            if abs(gap - ref) <= ref * 0.25:
+                chain.append(nxt)
+            elif len(chain) >= 3:
+                break
+        if len(chain) > len(best):
+            best = chain
+    if len(best) < 3:
+        return []
+    gaps = [best[i + 1] - best[i] for i in range(len(best) - 1)]
+    mean_gap = sum(gaps) / len(gaps)
+    widths = [w for _x, _y, w, _h in boxes if w >= 20]
+    cell_w = int(round(sum(widths) / len(widths))) if widths else 0
+    return [{"cols": len(best), "gap": int(round(mean_gap)), "cell_width": cell_w, "x_anchors": best}]
+
+
 def _layout_metrics(
     texts: list[dict], image, canvas: tuple[int, int], asset_boxes: list[list[int]] | None = None
 ) -> dict[str, Any]:
@@ -5351,7 +5402,8 @@ def _layout_metrics(
         if index >= 11:
             break
 
-    margins = sorted(x for x, _y, _w, _h in boxes if x > width * 0.02)
+    # 只统计正文起点可能出现的区域（左侧 35%），否则右侧栏/浮层会把众数带跑。
+    margins = sorted(x for x, _y, _w, _h in boxes if width * 0.02 < x < width * 0.35)
     inset = 0
     if margins:
         counts = {}
@@ -5376,18 +5428,24 @@ def _layout_metrics(
 
     # 等比卡片行：同一行内等宽框成组
     grids: list[dict] = []
-    by_row: dict[int, list[tuple[int, int]]] = {}
+    by_row: dict[int, list[tuple[int, int, int]]] = {}
     for x, y, w, h in boxes:
-        by_row.setdefault(y, []).append((x, w))
-    for y, items in by_row.items():
+        # 同一行卡片里的文本基线常有 2~6px 抖动，按 8px 桶聚合；
+        # 桶里记真实 y，用于后面匹配图片资产框。
+        by_row.setdefault(int(round(y / 8.0)), []).append((x, w, y))
+    for bucket, items in by_row.items():
         if len(items) < 3:
             continue
         items.sort()
-        widths = [w for _x, w in items]
+        y = min(t[2] for t in items)
+        widths = [w for _x, w, _y in items]
         if max(widths) - min(widths) > 6:
             continue
         gaps = [items[i + 1][0] - (items[i][0] + items[i][1]) for i in range(len(items) - 1)]
         if not gaps or max(gaps) - min(gaps) > 8:
+            continue
+        # 间距超过一个单元宽说明这些不是"同一排卡片"，而是散落的文本行。
+        if sum(gaps) / len(gaps) > max(widths):
             continue
         cell_w = int(round(sum(widths) / len(widths)))
         # 卡片行里若能找到落在同一带的图片资产框，输出它的宽高比
@@ -5410,6 +5468,11 @@ def _layout_metrics(
         if len(grids) >= 4:
             break
 
+    if not grids:
+        # 文案宽度不等时上面的"等宽等距"不成立，退回按列起点识别。
+        fan = _detect_column_fan(boxes)
+        if fan:
+            grids = fan
     return {
         "canvas": {"width": int(width), "height": int(height)},
         "content_inset_x": inset,
@@ -5446,21 +5509,25 @@ def _clean_ocr_labels(texts: list[dict], image=None) -> tuple[list[dict], int, i
             spaced += 1
         entry = dict(item)
         entry["text"] = fixed
-        if len(fixed) >= 3 and fixed[1:] in labels:
-            head = fixed[0]
-            if head in _SYMBOL_ICON_GLYPHS:
-                # 纯符号（■/□/▲/※…）不是汉字，直接剥离。
-                entry["text"] = fixed[1:]
-                entry["leading_icon"] = True
-                stripped += 1
-            elif head in _HANZI_ICON_GLYPHS and _looks_like_leading_icon(
-                image, list(item.get("box") or [])
-            ):
-                # 汉字型前缀（口/山/十）必须**图像上也像个独立图标**才剥离，
-                # 否则 `山东省`/`口腔医院`/`十字路口` 会被误杀。
-                entry["text"] = fixed[1:]
-                entry["leading_icon"] = True
-                stripped += 1
+        head = fixed[0] if len(fixed) >= 3 else ""
+        tail = fixed[1:]
+        icon_evidenced = _looks_like_leading_icon(image, list(item.get("box") or []))
+        # 同符号连续重复（`★★★★★` 星级、`□□□` 占位）不是"图标+文字"：
+        # 第二个字符与首字符相同时一律不剥离。
+        repeat_prefix = len(tail) >= 1 and tail[0] == head
+        if head and head in _SYMBOL_ICON_GLYPHS and len(tail) >= 1 and not repeat_prefix:
+            # 纯符号（■/□/▲/※/+…）不是汉字，直接剥离。
+            entry["text"] = tail
+            entry["leading_icon"] = True
+            stripped += 1
+        elif head in _HANZI_ICON_GLYPHS and len(tail) >= 2 and icon_evidenced:
+            # 汉字型前缀（口/山/十）**以图像证据为准**：首簇近似方形且与正文有
+            # 断缝才剥离。真实站点里按钮常是"图标+文字"、页面上并不会有独立的
+            # `删除/导入` 标签兜底，因此不能要求"剩余独立成条"。
+            # `山东省/口腔医院/十字路口` 是连续排版，断缝判据不成立 → 不剥离。
+            entry["text"] = tail
+            entry["leading_icon"] = True
+            stripped += 1
         out.append(entry)
     # 清洗后可能与原有独立标签重复（`口删除` → `删除`，而页面上另有一处 `删除`）：
     # 按文本去重，避免同一句文案在覆盖率分母里被算两遍。

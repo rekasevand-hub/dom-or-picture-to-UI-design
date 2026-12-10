@@ -186,3 +186,32 @@ def test_card_grid_reports_image_aspect():
     grid = metrics["card_grids"][0]
     assert grid["cols"] == 4
     assert grid["image_aspect"] == pytest.approx(1.0)
+
+
+# ── 真图预检暴露的两个边界（本轮补）───────────────────────────────
+
+def test_repeated_symbol_prefix_is_not_icon():
+    """`★★★★★1,159` 星级：第二个字符与首字符相同 → 不是"图标+文字"。"""
+    out, stripped, _ = core._clean_ocr_labels([{"text": "★★★★★1,159"}, {"text": "★★★★1,159"}])
+    assert stripped == 0
+    assert out[0]["text"] == "★★★★★1,159"
+
+
+def test_ascii_plus_prefix_is_icon():
+    out, stripped, _ = core._clean_ocr_labels([{"text": "+新建"}, {"text": "新建"}])
+    assert stripped == 1 and out[0]["text"] == "新建"
+
+
+def test_content_inset_only_counts_left_region():
+    """右下角大片文本不能把 content_inset_x 带跑。"""
+    texts = [{"text": "正文", "box": [80, 40, 300, 30]} for _ in range(3)]
+    texts += [{"text": "右栏", "box": [2100, 40 + i * 30, 200, 25]} for i in range(6)]
+    metrics = core._layout_metrics(texts, _image(), (2544, 400))
+    assert metrics["content_inset_x"] == 80
+
+
+def test_column_fan_tolerates_jitter():
+    boxes = [(160 + col * 456 + (row * 7) % 13, 1100 + row * 40, 200, 30)
+             for col in range(5) for row in range(3)]
+    fan = core._detect_column_fan(boxes)
+    assert fan and fan[0]["cols"] == 5
