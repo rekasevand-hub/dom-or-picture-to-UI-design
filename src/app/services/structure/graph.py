@@ -119,6 +119,17 @@ def add_element(graph: dict, bbox: list[int], type_: str = "rectangle", text: st
                 "end": int(run.get("end") or 0),
                 "text": str(run.get("text") or ""),
                 "style": dict(run.get("style") or {}),
+                # 采集端实测的段落行框：输出端据此把"混合样式段落"拆成独立
+                # 文本节点（同一节点里的异色会被桥接插件整段覆盖，拆开才保得住）。
+                **(
+                    {"box": [int(round(float(v))) for v in run["box"]]}
+                    if isinstance(run.get("box"), (list, tuple))
+                    and len(run["box"]) == 4
+                    and all(
+                        isinstance(v, (int, float)) for v in run["box"]
+                    )
+                    else {}
+                ),
             }
             for run in rich_runs
             if isinstance(run, dict)

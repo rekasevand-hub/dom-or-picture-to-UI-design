@@ -510,16 +510,36 @@ DOM_JS = r"""
   const collectRichRuns = (el) => {
     const runs = [];
     const parentStyle = richRunStyle(el);
+    // 单段文本的实测行框：混合样式段落（`<p>标题 <strong>橙字</strong></p>`）在
+    // 输出端必须**按段拆成独立文本节点**才能保住异色/异字号（Figma 插件会把
+    // 整段 fills 覆盖成基础色），拆的前提是每段都有自己的落点。只收"一条矩形"
+    // 的段——折过行的那段没有单一落点，宁可不拆（输出端会让它保持整段）。
+    const runBoxOf = (textNode) => {
+      try {
+        const rng = document.createRange();
+        rng.selectNodeContents(textNode);
+        const rects = rng.getClientRects();
+        if (!rects || rects.length !== 1) return null;
+        const b = rects[0];
+        if (!b || b.width < 1 || b.height < 1) return null;
+        return [Math.round(b.left), Math.round(b.top),
+                Math.round(b.width), Math.round(b.height)];
+      } catch (e) {
+        return null;
+      }
+    };
     const visit = (node, flattenStyle) => {
       if (node.nodeType === 3) {
         const value = node.textContent || '';
         if (value) {
+          const box = value.trim() ? runBoxOf(node) : null;
           runs.push({
             kind: 'text',
             text: value,
             style: flattenStyle
               ? parentStyle
               : richRunStyle(node.parentElement || el),
+            ...(box ? { box } : {}),
           });
         }
         return;
@@ -572,6 +592,7 @@ DOM_JS = r"""
         end: offset,
         text: run.text,
         style: run.style,
+        ...(run.box ? { box: run.box } : {}),
         ...(run.assetSrc ? { assetSrc: run.assetSrc } : {}),
         ...(run.tag ? { tag: run.tag } : {}),
       };
@@ -728,7 +749,26 @@ DOM_JS = r"""
     if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return;
     if (cs.contentVisibility === 'hidden') return;
     const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) return;
+    if (r.width < 2 || r.height < 2) {
+      // 细边不等于不可见：`.search i { width:1px; height:22px; background:#e6eaf0 }`
+      // 是一条 1px 竖分隔线，它既能画出来、也不被任何祖先裁掉，1px 的宽
+      // 只是因为"它就是一条线"。旧门槛把它整条丢掉，直出稿里搜索框右侧
+      // 少一条分隔线。
+      // 只放行"另一轴足够长(>=8px) + 自身有非透明底色或可见边框"的细线：
+      // 纯布局的空壳（透明底、无边框的 1px 包裹层）仍然跳过，避免把
+      // 排版用的细壳采成图层。
+      const _bg = String(cs.backgroundColor || '').replace(/\s+/g, '');
+      const _paintsFill = _bg && _bg !== 'transparent'
+        && _bg !== 'rgba(0,0,0,0)' && _bg !== 'rgb(0,0,0,0)';
+      const _paintsBorder =
+        (parseFloat(cs.borderTopWidth) || 0) > 0
+        || (parseFloat(cs.borderLeftWidth) || 0) > 0;
+      const _longAxis = Math.max(r.width, r.height);
+      const _thinAxis = Math.min(r.width, r.height);
+      if (!(_longAxis >= 8 && _thinAxis <= 1.5 && (_paintsFill || _paintsBorder))) {
+        return;
+      }
+    }
     // 开放影子根里的元素同样算子元素：自定义组件宿主自己没有 light DOM 子节点，
     // 但视觉内容全在 shadowRoot 里，不能因此被当成叶子。
     let shadow = null;

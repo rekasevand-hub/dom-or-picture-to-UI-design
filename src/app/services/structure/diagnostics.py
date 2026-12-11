@@ -209,9 +209,13 @@ def build_dom_diagnostics(probe: dict[str, Any] | None,
         "notes": {
             "closed_shadow_roots_observable": bool(
                 probe.get("closedShadowRootsObservable")),
-            "gradient_captured": "只统计 background-image 是否作为像素回填层采集；"
-                                 "矢量渐变尚未进入 DesignSpec。",
-            "pseudo_captured": "伪元素目前只参与图标判定，未作为独立图层采集。",
+            "gradient_captured": "渐变自 v2.6.0 起以矢量渐变（type / stops / cssAngle）"
+                                 "写入 DesignSpec；`unsupported.gradient` 只表示"
+                                 "“该元素带渐变”，不再等于“未进 DesignSpec”。",
+            "pseudo_captured": "空内容装饰性伪元素（`content` 解析为空串 + 绝对定位 + "
+                               "宽高 ≥1px + 可见绘制）自 v2.6.2 起作为独立图层采集"
+                               "（role=`pseudo-decoration`）；`unsupported.pseudo` 只表示"
+                               "“该元素带伪元素”，不再等于“未采集”。",
             "frame_scope": "仅同源且浏览器允许父文档访问的 frame 递归采集；"
                            "跨源、sandbox opaque origin 与不可访问 frame 保留边界证据。",
         },

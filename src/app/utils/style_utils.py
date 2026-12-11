@@ -491,6 +491,59 @@ def _gradient_layer_has_transparent(inside: str) -> bool:
     return False
 
 
+def _stop_alpha(color) -> float:
+    """单个渐变停靠点的不透明度（rgb()/rgba()/3·6·8 位 hex 都认）。"""
+    rgba = parse_css_rgb(color)
+    if rgba is not None:
+        return float(rgba[3])
+    match = re.match(r"^#([0-9a-fA-F]{8})$", str(color or "").strip())
+    if match:
+        return int(match.group(1)[6:8], 16) / 255.0
+    return 1.0
+
+
+def composite_gradient_over_base(gradient: dict, base_hex: str | None) -> dict:
+    """把「渐变压在纯色底之上」合成成一条不透明渐变。
+
+    Figma 的节点**只有一层 fills**：插件看到 `gradient` 就 `node.fills = [gradient]`，
+    纯色底被整条丢掉。而 CSS 里最常见的写法正是
+    `background: radial-gradient(..., transparent 33%), #f8faff`——渐变终点是
+    **透明**，于是 Figma 端那块区域直接露出画布白（t8 顶栏整条暖白渐变消失，
+    2544 宽下 4.4 万像素全错）。
+
+    这里按 CSS 的图层语义预合成：每个半透明停靠点按自身 alpha 与底色混合，
+    合成后 alpha=1。单层不透明渐变原样返回（逐字节不变）。
+    """
+    if not isinstance(gradient, dict):
+        return gradient
+    detailed = gradient.get("detailedStops")
+    if not isinstance(detailed, list) or not detailed:
+        return gradient
+    if _hex_to_rgb(base_hex) is None:
+        return gradient
+    out_stops = []
+    changed = False
+    for stop in detailed:
+        if not isinstance(stop, dict):
+            out_stops.append(stop)
+            continue
+        color = stop.get("color")
+        if _stop_alpha(color) < 0.999:
+            composited = _paint_hex(color, base_hex)
+            if composited:
+                stop = {**stop, "color": composited}
+                changed = True
+        out_stops.append(stop)
+    if not changed:
+        return gradient
+    return {
+        **gradient,
+        "detailedStops": out_stops,
+        "stops": [str(stop.get("color")) for stop in out_stops],
+        "compositedOver": base_hex,
+    }
+
+
 #: 小尺寸背景渐变（下拉三角箭头这类）判定：显式 px 尺寸 + 不重复 + 两个方向都不
 #: 超过宿主盒子的这个比例，就当装饰。`7px 7px` 铺进 472×52 是铁证。
 DECORATIVE_GRADIENT_SIZE_RATIO = 0.35
@@ -714,6 +767,10 @@ def build_style(
         if gradient_is_decorative(gradient, bg_size, bg_repeat, width, height):
             gradient = None
     if gradient is not None:
+        # 有真实底色时先把渐变按 CSS 图层语义压成不透明渐变：输出端只有一层
+        # fills，渐变会顶掉底色，透明停靠点就露出画布白（t8 顶栏 4.4 万像素）。
+        if style.get("fillColor"):
+            gradient = composite_gradient_over_base(gradient, style["fillColor"])
         style["gradient"] = gradient
         if not style.get("fillColor") and gradient["stops"]:
             # Figma/SVG 都要求渐变节点同时有底色（渐变是叠加在填充之上的第一层 paint），

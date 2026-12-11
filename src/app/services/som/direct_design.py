@@ -47,7 +47,7 @@ from src.app.services.structure.asset_fusion import fuse_asset_record
 from src.app.services.structure.text_model import build_text_model
 from src.app.services.structure.visual_assets import build_visual_assets
 from src.app.services.structure.svg_materialization import materialize_svg_assets
-from src.app.utils.style_utils import css_color_to_hex
+from src.app.utils.style_utils import css_color_to_hex, css_px_float, parse_css_rgb
 from src.config.settings import Config
 
 logger = logging.getLogger(__name__)
@@ -674,6 +674,203 @@ def _duplicates_text_element(
     return False
 
 
+_OPAQUE_PLATE_MIN_ALPHA = 0.95
+
+
+def _style_fill_alpha(style: dict) -> float:
+    """容器/底板的自带不透明度：先读 `fillAlpha`，缺失时**解析 `fillColor` 里的 alpha**。
+
+    采集端把半透明蒙层记成 `fillColor="rgba(255,255,255,0.000)"` 且**不写**
+    `fillAlpha`。旧口径 `float(None)` 直接落回 1.0，于是「透明渐隐蒙层」被当成实心
+    底板，它下面整片文字被判成"画了也看不见"丢弃——t8 热榜 `.rank-fade` 就是这样
+    吞掉第 10 条（`10 / 2027款岚图泰山EV售42.99万 / 92.1万`）三条文字。
+    读不到任何 alpha 时才按 1.0 处理（老行为）。
+    """
+    raw = style.get("fillAlpha")
+    if raw is not None:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    rgba = parse_css_rgb(style.get("fillColor"))
+    if rgba is not None:
+        return float(rgba[3])
+    return 1.0
+
+
+def _gradient_has_transparency(gradient) -> bool:
+    """渐变里是否存在透明止点（任一 stop 的 alpha < 0.95）。
+
+    `.rank-fade` 是 `rgba(255,255,255,0) → #ffffff 68%`：底色全透明、靠渐变压住
+    文字做视觉渐隐，它**不是**一块能挡住内容的实板。只要渐变里有透明止点，就一律
+    排除出不透明底板集（宁可多画几条文字，也不吞字）。
+    """
+    if not isinstance(gradient, dict):
+        return False
+    stops = gradient.get("detailedStops") or gradient.get("stops") or []
+    if not isinstance(stops, list):
+        return False
+    for stop in stops:
+        color = stop.get("color") if isinstance(stop, dict) else stop
+        rgba = parse_css_rgb(color)
+        if rgba is not None and float(rgba[3]) < _OPAQUE_PLATE_MIN_ALPHA:
+            return True
+    return False
+
+
+def _normalize_run_style(style: dict) -> dict:
+    """把采集端的 CSS 字符串归一成设备无关值（字号数字 + 颜色 hex）。
+
+    采集端录的是 computed 值（`fontSize: "27px"`、`textColor: "rgb(241, 90, 5)"`），
+    而输出端的富文本通道按**数值**读字号（`Number("27px")` = NaN → 静默跳过），
+    于是混合样式段落里的异字号永远落不了地（t8 的 `<strong>` 27px 坍缩成 14px）。
+    颜色统一成 hex，与元素自身 style 的口径一致。
+    """
+    out = dict(style or {})
+    size = out.get("fontSize")
+    if isinstance(size, str):
+        px = css_px_float(size)
+        if px is not None:
+            out["fontSize"] = px
+    elif isinstance(size, (int, float)):
+        out["fontSize"] = float(size)
+    color = out.get("textColor")
+    if isinstance(color, str):
+        hex_color = css_color_to_hex(color)
+        if hex_color:
+            out["textColor"] = hex_color
+    weight = out.get("fontWeight")
+    if isinstance(weight, str) and weight.strip().isdigit():
+        out["fontWeight"] = int(weight.strip())
+    ls = out.get("letterSpacing")
+    if isinstance(ls, str) and ls.endswith("px"):
+        px = css_px_float(ls)
+        if px is not None:
+            out["letterSpacing"] = px
+    return out
+
+
+def _run_font_size(style: dict) -> float:
+    try:
+        return float(style.get("fontSize") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
+    """把「单行混合字号段落」按段拆成独立文本节点（各自字号/颜色/字重）。
+
+    为什么必须拆：桥接插件 `createText` 在写完 range 样式之后，**又用元素基础色
+    整段覆盖 `text.fills`**，所以同一文本节点里的异色永远压不住；而异字号还额外
+    受 `Number("27px")` = NaN 影响。两边都不可改（插件在红线内、且 `applyEffects`
+    也只在 Frame/Image 上调用），唯一能保住效果的办法是**一段一个文本节点**。
+
+    拆的判据刻意收得很窄，避免给熟图添乱：
+    - 只有 `text` 元素、单行（`textEmLines == 1`）、至少两段；
+    - 每段都有采集端实测行框 `box`（折过行的段没有单一落点，交给整段处理）；
+    - 至少两段的字号不同（异色不拆：同字号异色仍是老行为，不动既有页面）；
+    - 元素带浏览器实测基线 `textBaseline`（拆完每段要各自落基线）。
+    """
+    kept: list[dict] = []
+    split_count = 0
+    for el in elements:
+        runs = el.get("richRuns")
+        baseline = el.get("textBaseline")
+        if (
+            el.get("type") != "text"
+            or not isinstance(runs, list)
+            or len(runs) < 2
+            or not isinstance(baseline, dict)
+            or int(el.get("textEmLines") or 0) != 1
+        ):
+            kept.append(el)
+            continue
+        text_runs = [
+            run
+            for run in runs
+            if str(run.get("text") or "").strip()
+            and isinstance(run.get("box"), (list, tuple))
+            and len(run["box"]) == 4
+        ]
+        if len(text_runs) < 2:
+            kept.append(el)
+            continue
+        styles = [_normalize_run_style(run.get("style") or {}) for run in text_runs]
+        sizes = {round(_run_font_size(style), 2) for style in styles}
+        if len(sizes) < 2 or 0.0 in sizes:
+            kept.append(el)
+            continue
+        try:
+            baseline_y = float(baseline.get("y") or 0)
+        except (TypeError, ValueError):
+            kept.append(el)
+            continue
+        if baseline_y <= 0:
+            kept.append(el)
+            continue
+        # 段落文本必须与元素文本一致：被省略号截断过的元素，run 偏移已经对不上，
+        # 拆出来会画错字，直接保持整段。空白差异（多空格 / nbsp / 首尾裁剪）不算
+        # 不一致——采集端的 run 拼接与元素文本的空白归一化并不同源。
+        joined = re.sub(r"[\s\u00a0]+", "", "".join(
+            str(run.get("text") or "") for run in text_runs
+        ))
+        whole = re.sub(r"[\s\u00a0]+", "", str(el.get("text") or ""))
+        if not joined or joined != whole or "\u2026" in whole:
+            kept.append(el)
+            continue
+        for position, (run, style) in enumerate(zip(text_runs, styles)):
+            box = [int(round(float(value))) for value in run["box"]]
+            font_size = _run_font_size(style)
+            # Figma 把首行基线放在 `y + 1em`；把 em 框顶边直接放到
+            # `基线 − 1em`，两种字号就都落在同一条基线上（不做二次换算）。
+            em_top = int(round(baseline_y - font_size))
+            sub_style = dict(el.get("style") or {})
+            for key in (
+                "fontSize",
+                "textColor",
+                "fontWeight",
+                "fontStyle",
+                "letterSpacing",
+                # 字族必须跟着段走：父级是"中文优先"的解析结果（Microsoft YaHei），
+                # 而浏览器给同一段里的数字/英文字母用的是**请求栈的第一个**（Arial），
+                # 两者宽度差 3%+——不带上就会把 `售42.99万起` 画宽、右侧溢出。
+                "fontFamily",
+                "fontFamilyRequested",
+                "fontFamilyResolution",
+            ):
+                if style.get(key) is not None:
+                    sub_style[key] = style[key]
+            sub_style["fontSize"] = font_size
+            weight = style.get("fontWeight")
+            if isinstance(weight, int):
+                sub_style["fontWeightValue"] = weight
+                sub_style["fontWeight"] = "bold" if weight >= 600 else "normal"
+            element = {
+                "id": f'{el.get("id")}-run{position}',
+                "type": "text",
+                "x": box[0],
+                "y": em_top,
+                "width": max(1, box[2]),
+                "height": max(1, box[3]),
+                "text": str(run.get("text") or ""),
+                "overlay": bool(el.get("overlay", False)),
+                "zIndex": int(el.get("zIndex") or 0),
+                "style": sub_style,
+                "textEmBox": [box[0], em_top, max(1, box[2]), int(round(font_size))],
+                "textEmLines": 1,
+                "lines": [str(run.get("text") or "")],
+                "singleLine": True,
+                "runOf": str(el.get("id")),
+                "name": f'{el.get("name") or "text"} · run{position}',
+            }
+            for key in ("domIndex", "clip", "clipToBounds", "textOverflow", "maxLines"):
+                if el.get(key) is not None:
+                    element[key] = el[key]
+            kept.append(element)
+        split_count += 1
+    return kept, split_count
+
+
 def _opaque_plates(som_json: dict) -> list[tuple[int, int, int, int]]:
     """所有“不透明底板”矩形：有实心 fill 的容器（浮层自己的白板等）。"""
     plates = []
@@ -684,11 +881,11 @@ def _opaque_plates(som_json: dict) -> list[tuple[int, int, int, int]]:
             continue
         # 半透明容器不是实板：它下面/里面的内容本来就透出来（t3 底栏
         # rgba(22,24,25,.78) 压成实色后，30+ 条目录链接被整片判成"看不见"丢掉）。
-        try:
-            alpha = float(style.get("fillAlpha"))
-        except (TypeError, ValueError):
-            alpha = 1.0
-        if alpha < 0.95:
+        # `fillAlpha` 缺失时按 `fillColor` 自带的 alpha 判（t8 `.rank-fade`）。
+        if _style_fill_alpha(style) < _OPAQUE_PLATE_MIN_ALPHA:
+            continue
+        # 带透明止点的渐变蒙层同理：它压不住内容，只是视觉渐隐。
+        if _gradient_has_transparency(style.get("gradient")):
             continue
         r = _bbox_rect(c)
         if r:
@@ -1540,15 +1737,14 @@ def build_direct_design(
         clamped_clip += 1 if was_clamped else 0
         elements.append(container_el)
         # 半透明浮层不能当实板：它下面的内容本来就透出来（t3 底栏 rgba .78 会把
-        # 30+ 条目录链接整片判成"看不见"丢掉）。
-        try:
-            overlay_alpha = float(out_style.get("fillAlpha"))
-        except (TypeError, ValueError):
-            overlay_alpha = 1.0
+        # 30+ 条目录链接整片判成"看不见"丢掉）。透明渐隐蒙层（`.rank-fade`）同理：
+        # `fillAlpha` 缺失时按底色自带 alpha 判，且带透明止点的渐变一律不算实板。
+        overlay_alpha = _style_fill_alpha(out_style)
         if (
             is_overlay
             and out_style.get("fillColor") not in (None, "", "transparent")
-            and overlay_alpha >= 0.95
+            and overlay_alpha >= _OPAQUE_PLATE_MIN_ALPHA
+            and not _gradient_has_transparency(out_style.get("gradient"))
         ):
             # 第三项记来源 domIndex：子元素据此认出"这是我自己的壳"，不被误判为遮挡
             source_index = c.get("domIndex")
@@ -1732,7 +1928,13 @@ def build_direct_design(
                     "start": int(run.get("start") or 0),
                     "end": int(run.get("end") or 0),
                     "text": str(run.get("text") or ""),
-                    "style": dict(run.get("style") or {}),
+                    "style": _normalize_run_style(run.get("style") or {}),
+                    **(
+                        {"box": [int(round(float(v))) for v in run["box"]]}
+                        if isinstance(run.get("box"), (list, tuple))
+                        and len(run["box"]) == 4
+                        else {}
+                    ),
                 }
                 for run in rich_runs
                 if isinstance(run, dict)
@@ -2084,6 +2286,9 @@ def build_direct_design(
         kept.append(el)
     elements, dropped_flat_dupes = _drop_flat_duplicate_containers(kept + backdrops)
     elements, dropped_empty_texts = _drop_empty_texts(elements)
+    # 混合样式段落按段拆分：必须在去重之后，否则同框副本判定会把拆出来的
+    # 小段（宽度只有几个字）误当成容器的重复框。
+    elements, split_mixed_runs = _split_mixed_inline_runs(elements)
     if _rule(profile, "direct_design", "merge_dividers"):
         elements, merged_dividers = _merge_collinear_dividers(elements)
     else:
@@ -2121,6 +2326,7 @@ def build_direct_design(
         "clamped_to_clip": clamped_clip,
         "skipped_occluded": skipped_occluded,
         "merged_dividers": merged_dividers,
+        "split_mixed_runs": split_mixed_runs,
         "autolayout_frames": autolayout_frames,
     }
     design = {"canvas": canvas, "elements": elements, "_meta": meta}

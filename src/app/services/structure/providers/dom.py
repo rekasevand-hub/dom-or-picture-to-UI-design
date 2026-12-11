@@ -336,6 +336,30 @@ def _pseudo_decoration(
     return {"bbox": bbox, "style": style}
 
 
+_NO_PAINT_VALUES = {
+    "transparent", "none", "rgba(0, 0, 0, 0)", "rgba(0,0,0,0)", "rgb(0, 0, 0, 0)",
+}
+
+
+def _hairline_node(node: dict) -> bool:
+    """1px 级细边、但**自身画了实色底**的节点（`i` 写成的竖/横分隔线）。
+
+    `.search i { width:1px; height:22px; background:#e6eaf0 }` 是一条真实可见的
+    分隔线，最小可画尺寸 2px 的门槛把它整条判成残渣丢掉（直出稿搜索框右侧少一条
+    灰线）。只放行"另一轴 ≥8px + 有非透明底色"的细线；纯布局的 1px 空壳（透明底）
+    仍然算残渣，避免把排版壳采成图层。
+    """
+    try:
+        width = float(node.get("w") or 0)
+        height = float(node.get("h") or 0)
+    except (TypeError, ValueError):
+        return False
+    if min(width, height) > 1.5 or max(width, height) < 8:
+        return False
+    bg = str(node.get("bg") or "").strip().lower()
+    return bool(bg) and bg not in _NO_PAINT_VALUES
+
+
 def _canvas_bbox(
     node: dict, canvas_w: int, canvas_h: int, min_size: int = 2
 ) -> list[int] | None:
@@ -1174,10 +1198,14 @@ class DomProvider(BaseProvider):
             # 这里直接当图片按 bbox 裁原图像素（背景渐变色不在其列——那些仍是容器）。
             if n.get("bgImage"):
                 is_image = True
+            # 1px 分隔线：细边但自身有实色底，属"可画的语法"而不是残渣
+            hairline = _hairline_node(n)
             # 纯图标字形的叶子（如 <i class="iconfont">）不是可读正文，直接跳过
-            if not n["interactive"] and not is_image and not text:
+            if not n["interactive"] and not is_image and not text and not hairline:
                 continue
-            bbox = _canvas_bbox(n, ctx.image_w, ctx.image_h, min_size=cmin)
+            bbox = _canvas_bbox(
+                n, ctx.image_w, ctx.image_h, min_size=1 if hairline else cmin
+            )
             if bbox is None:
                 continue
             clip = _node_clip(n, ctx.image_w, ctx.image_h)
@@ -1193,6 +1221,9 @@ class DomProvider(BaseProvider):
                     else ("image" if is_image else "text")
                 )
             )
+            # 无字的细线不是文本：落到 "text" 会被编译期的空文本清理吃掉。
+            if hairline and etype == "text" and not text:
+                etype = "rectangle"
             style = _style_from_node(
                 n, keep_page_color=keep_white[i], bg_under=under[i]
             )

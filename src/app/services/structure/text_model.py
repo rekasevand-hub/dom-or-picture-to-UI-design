@@ -204,6 +204,64 @@ def _is_readable_text(node: Mapping[str, Any]) -> bool:
     return any(ch.isalnum() for ch in _flat_text(node))
 
 
+def _ink_box(node: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
+    """节点文字的墨迹盒：优先 `textEmBox`（浏览器实测行框），退到 bbox。"""
+    for key in ("textEmBox",):
+        box = node.get(key)
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            try:
+                return tuple(float(value) for value in box)  # type: ignore[return-value]
+            except (TypeError, ValueError):
+                pass
+    try:
+        return (
+            float(node.get("x") or 0),
+            float(node.get("y") or 0),
+            float(node.get("w") or 0),
+            float(node.get("h") or 0),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _symbol_contiguous_with_parent(
+    node: Mapping[str, Any],
+    parent_node: Mapping[str, Any],
+) -> bool:
+    """纯符号子节点是否紧贴父级文字的墨迹（属于"这行文字的一部分"）。
+
+    `▾` `›` 这类图标字形在页面里就贴在父级文字行尾（`文档 ▾`），跟父级文字是
+    同一段行内流，吞进父级是对的；但 `.select` 里的下拉箭头 `⌄` 被 flex 推到
+    盒子最右端，与父级文字隔了几百像素——它其实是一个**独立可见元素**，
+    按"图标替代品"吞掉就等于凭空丢字形（t8 两处 `⌄` 在 2544/1600 两个口径下
+    都消失）。判据只看几何：竖向有重叠 + 横向间隙不超过两倍字号。
+    """
+    child = _ink_box(node)
+    parent = _ink_box(parent_node)
+    if child is None or parent is None:
+        return True  # 量不到就按老行为（吞进去），不在没有证据时改判
+    cx, cy, cw, ch = child
+    px, py, pw, ph = parent
+    if cw <= 0 or ch <= 0 or pw <= 0 or ph <= 0:
+        return True
+    overlap = min(cy + ch, py + ph) - max(cy, py)
+    if overlap <= 0.5 * min(ch, ph):
+        return False
+    if cx >= px + pw:
+        gap = cx - (px + pw)
+    elif px >= cx + cw:
+        gap = px - (cx + cw)
+    else:
+        gap = 0.0
+    try:
+        font_size = float(
+            str(parent_node.get("fontSize") or "16px").replace("px", "") or 16
+        )
+    except (TypeError, ValueError):
+        font_size = 16.0
+    return gap <= 2.0 * max(font_size, 1.0)
+
+
 def _is_inline_descendant(
     index: int,
     ancestor_index: int,
@@ -312,6 +370,14 @@ def build_text_model(dom_nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 consumed_by_parent
                 and _is_readable_text(node)
                 and not _accounts_for(parent_node, node)
+            ):
+                consumed_by_parent = False
+            # 3) 纯符号字形只救"贴着父级文字的那一个"：被布局推到远处、自成一块的
+            #    符号是独立可见元素，吞掉就是丢字形（t8 `.select` 的下拉箭头 `⌄`）。
+            if (
+                consumed_by_parent
+                and not _is_readable_text(node)
+                and not _symbol_contiguous_with_parent(node, parent_node)
             ):
                 consumed_by_parent = False
             if consumed_by_parent:
