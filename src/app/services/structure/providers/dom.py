@@ -15,7 +15,13 @@ from src.app.services.structure.asset_metadata import (
 )
 from src.app.services.structure.providers.base import BaseProvider, ProviderContext
 from src.app.services.structure.site_profiles import load_profile, rule as _rule
-from src.app.utils.style_utils import build_style, css_color_to_hex, paints_color
+from src.app.utils.style_utils import (
+    build_style,
+    css_color_to_hex,
+    css_px,
+    paints_color,
+    parse_css_rgb,
+)
 
 CONTAINER_ROLES = {
     "header",
@@ -257,6 +263,77 @@ def _style_from_node(
             dict(item) for item in node["platformFonts"] if isinstance(item, dict)
         ]
     return style
+
+
+def _pseudo_decoration(
+    node: dict, pseudo, under: str, canvas_w: int, canvas_h: int
+) -> dict | None:
+    """空内容装饰性伪元素（`content:""` + 尺寸 + 底色/描边）→ 独立形状层。
+
+    伪元素过去只走"图标判定"通道，从不成层：t7 右上 `.gallery-scroll::after`
+    （`inset:0 0 auto auto; width:.8125rem; height:1.6875rem; border-radius:0 0 0 .375rem;
+    background:#b7b7b9`）因此整条缺失。这里只接**绝对定位 + 有 inset**的写法，
+    其余形态（inline/inline-block 伪元素）不猜位置——宁缺毋滥。
+
+    守卫（防 Tailwind 工具类钩子造垃圾层）：无尺寸、无绘制、有文字内容的一律跳过。
+    """
+    if not isinstance(pseudo, dict):
+        return None
+    raw = str(pseudo.get("content") or "").strip()
+    if not raw:
+        return None
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError):
+        decoded = raw.strip("\"'")
+    if str(decoded).strip():
+        return None
+    if str(pseudo.get("position") or "").strip().lower() != "absolute":
+        return None
+    width = css_px(pseudo.get("width"))
+    height = css_px(pseudo.get("height"))
+    if not width or not height or width < 1 or height < 1:
+        return None
+    bg = str(pseudo.get("backgroundColor") or "")
+    rgba = parse_css_rgb(bg) if paints_color(bg) else None
+    border_px = css_px(pseudo.get("borderWidth")) or 0
+    gradient = str(pseudo.get("backgroundImage") or "")
+    painted = bool(
+        (rgba and rgba[3] > 0.02)
+        or border_px > 0
+        or "gradient(" in gradient.lower()
+    )
+    if not painted:
+        return None
+
+    def _len(value):
+        return css_px(value)
+
+    left, right = _len(pseudo.get("left")), _len(pseudo.get("right"))
+    top, bottom = _len(pseudo.get("top")), _len(pseudo.get("bottom"))
+    x = int(node["x"] + (left if left is not None else node["w"] - width - (right or 0)))
+    y = int(node["y"] + (top if top is not None else node["h"] - height - (bottom or 0)))
+    bbox = _canvas_bbox(
+        {"x": x, "y": y, "w": width, "h": height}, canvas_w, canvas_h, min_size=1
+    )
+    if bbox is None:
+        return None
+    style = build_style(
+        bg=bg,
+        page_bg=node.get("pageBg"),
+        bg_under=under,
+        borderRadius=pseudo.get("borderRadius"),
+        borderColor=pseudo.get("borderColor"),
+        borderWidth=pseudo.get("borderWidth"),
+        bgPaint=gradient,
+        opacity=pseudo.get("opacity"),
+        box=(width, height),
+    )
+    if not (
+        style.get("fillColor") or style.get("borderColor") or style.get("gradient")
+    ):
+        return None
+    return {"bbox": bbox, "style": style}
 
 
 def _canvas_bbox(
@@ -961,6 +1038,30 @@ class DomProvider(BaseProvider):
                     client_height=int(n.get("clientHeight") or 0),
                     scroll_width=int(n.get("scrollWidth") or 0),
                     scroll_height=int(n.get("scrollHeight") or 0),
+                )
+        # 空内容装饰性伪元素（滚动滑块、角标底条）：内容为空但有尺寸/底色/圆角，
+        # 过去只参与"图标判定"、从不成层 → t7 右上灰滑块整条缺失。
+        for i, n in enumerate(nodes):
+            if i in escape_nodes or i in escape_subtree:
+                continue
+            for field, which in (("pseudoBefore", "before"), ("pseudoAfter", "after")):
+                layer = _pseudo_decoration(
+                    n, n.get(field), under[i], ctx.image_w, ctx.image_h
+                )
+                if layer is None:
+                    continue
+                is_overlay, z_index = overlay_ctx[i]
+                add_container(
+                    g,
+                    layer["bbox"],
+                    role="pseudo-decoration",
+                    source=f"dom:pseudo-{which}",
+                    style=layer["style"],
+                    overlay=is_overlay,
+                    z_index=z_index,
+                    clip=_node_clip(n, ctx.image_w, ctx.image_h),
+                    name=f"::{which} decoration",
+                    dom_index=i,
                 )
         # 非均匀边框（表格行的 1px 分隔线）：逐边补成细线元素。原先只在 borderWidth
         # 简写为空时才补采，而真实页的简写是带 0 的多值（"0px 1px 1px 0px"）→ 整排

@@ -673,17 +673,60 @@ DOM_JS = r"""
       position: cs.position,
       color: cs.color,
       backgroundColor: cs.backgroundColor,
+      backgroundImage: cs.backgroundImage,
       font: cs.font,
       width: cs.width,
       height: cs.height,
+      // 空内容装饰层（`content:""` + 尺寸 + 底色/圆角）要靠 inset 定位：
+      // t7 右上滚动滑块的写法是 `position:absolute; inset:0 0 auto auto`。
+      top: cs.top,
+      right: cs.right,
+      bottom: cs.bottom,
+      left: cs.left,
+      borderRadius: cs.borderRadius,
+      borderColor: cs.borderColor,
+      borderWidth: cs.borderWidth,
+      opacity: cs.opacity,
       transform: cs.transform,
       zIndex: cs.zIndex,
     };
   };
+  // ── 隐藏子树判定（未展开的 <details> / content-visibility:hidden）──────────
+  // Chromium 隐藏 closed `<details>` 的正文用的是 `content-visibility: hidden`，
+  // **不是** `display:none`：这些节点仍有 computed style 与完整 rect，只有不绘制。
+  // 旧采集只看元素自身的 display/visibility/opacity，于是 5 个未展开下拉面板的
+  // 11 条文案连同阴影面板一起漏进设计树，叠在页面标题上。
+  // 判据：祖先链上遇到 `<details open=false>` 且自己不在它的直接 `<summary>` 里
+  // → 隐藏；遇到 `content-visibility: hidden` 的祖先 → 隐藏。
+  const hiddenSubtreeCache = new WeakMap();
+  const isHiddenSubtree = (el) => {
+    const hit = hiddenSubtreeCache.get(el);
+    if (hit !== undefined) return hit;
+    let res = false;
+    const parent = logicalParentOf.get(el) || el.parentElement;
+    if (parent) {
+      if (isHiddenSubtree(parent)) {
+        res = true;
+      } else if (String(parent.tagName || '').toUpperCase() === 'DETAILS'
+                 && !parent.open) {
+        const summary = Array.from(parent.children)
+          .find((c) => String(c.tagName || '').toUpperCase() === 'SUMMARY');
+        if (!summary || !summary.contains(el)) res = true;
+      } else {
+        try {
+          if (getComputedStyle(parent).contentVisibility === 'hidden') res = true;
+        } catch (e) { /* 伪元素/跨文档取不到样式时按可见处理 */ }
+      }
+    }
+    hiddenSubtreeCache.set(el, res);
+    return res;
+  };
   const collect = (el, inShadow) => {
     if (richInlineConsumed.has(el)) return;
+    if (isHiddenSubtree(el)) return;
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return;
+    if (cs.contentVisibility === 'hidden') return;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return;
     // 开放影子根里的元素同样算子元素：自定义组件宿主自己没有 light DOM 子节点，

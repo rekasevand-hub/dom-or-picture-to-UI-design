@@ -486,6 +486,23 @@ def _drop_flat_duplicate_containers(elements: list[dict]) -> tuple[list[dict], i
     return kept, dropped
 
 
+def _drop_empty_texts(elements: list[dict]) -> tuple[list[dict], int]:
+    """丢弃零宽 / 空文本 TEXT 节点。
+
+    浏览器里没有可见字符，落进设计树只会让 Figma 图层面板多一个空文本层
+    （t7 的 `emptyTextCount=1` 就是这种）。只判"真的没有字"：`input` 的 placeholder
+    走自己的通道（体现在 input 元素上，不在 TEXT 里），不受影响。
+    """
+    kept: list[dict] = []
+    dropped = 0
+    for el in elements:
+        if el.get("type") == "text" and not str(el.get("text") or "").strip():
+            dropped += 1
+            continue
+        kept.append(el)
+    return kept, dropped
+
+
 def _enforce_inline_width_floor(item: dict, element: dict, width: int) -> int:
     """短内联文本的宽度下限取浏览器 `rect.width`。
 
@@ -2066,6 +2083,7 @@ def build_direct_design(
             continue
         kept.append(el)
     elements, dropped_flat_dupes = _drop_flat_duplicate_containers(kept + backdrops)
+    elements, dropped_empty_texts = _drop_empty_texts(elements)
     if _rule(profile, "direct_design", "merge_dividers"):
         elements, merged_dividers = _merge_collinear_dividers(elements)
     else:
