@@ -661,8 +661,17 @@ def _opaque_plates(som_json: dict) -> list[tuple[int, int, int, int]]:
     """所有“不透明底板”矩形：有实心 fill 的容器（浮层自己的白板等）。"""
     plates = []
     for c in som_json.get("containers") or []:
-        fill = (c.get("style") or {}).get("fillColor")
+        style = c.get("style") or {}
+        fill = style.get("fillColor")
         if not fill or str(fill).strip().lower() in ("transparent", "none"):
+            continue
+        # 半透明容器不是实板：它下面/里面的内容本来就透出来（t3 底栏
+        # rgba(22,24,25,.78) 压成实色后，30+ 条目录链接被整片判成"看不见"丢掉）。
+        try:
+            alpha = float(style.get("fillAlpha"))
+        except (TypeError, ValueError):
+            alpha = 1.0
+        if alpha < 0.95:
             continue
         r = _bbox_rect(c)
         if r:
@@ -713,6 +722,13 @@ def _dom_ancestor_clip(
             break
         seen.add(parent)
         ancestor = dom_nodes[parent]
+        # 页面根节点（html/body）不能当裁剪源：它们的 rect 是**布局盒**，
+        # 根节点上带 `transform: scale()` 时宽是视觉值（2544）、高还是逻辑值（1075），
+        # 拿它做 clip 会把 y>1075 的整片内容（吸底横幅、目录链接）判成"被裁掉"，
+        # 实测 38 条元素因此消失。画布本身就以截图尺寸为准，跳过这两层即可。
+        if str(ancestor.get("tag") or "").lower() in ("html", "body"):
+            parent = ancestor.get("pIdx")
+            continue
         if ancestor.get("clipToBounds"):
             try:
                 box = (
@@ -1061,8 +1077,16 @@ def _covered_by_plate(el: dict, rect, plates: list[tuple], ancestors=frozenset()
     v1.6.0 查死的 t3 吸底横幅白字消失即此。真正的跨树浮层（弹窗、下拉、Toast）仍然
     照旧覆盖：它们的祖先链里没有这个元素。
     """
+    is_text = el.get("type") == "text"
     for plate in plates:
         pr, pz = plate[0], plate[1]
+        # 同层或更低层的板不算遮挡：它不会"画在元素之后"。t3 的 4 枚气泡白字
+        # 与自身容器同为 z=3，旧判据 `pz >= z` 把它们整组误杀，只剩彩色圆点。
+        if is_text and pz <= int(el.get("zIndex") or 0) and el.get("overlay"):
+            # 只放行"浮层里的文字 + 同层或更低层的板"：t3 的 4 枚气泡白字
+            # （overlay, z=3，与自身圆形容器同 z）属于这种；普通正文的遮挡判定
+            # 保持原口径，避免重新引入被面板压住的冗余文字。
+            continue
         origin = _plate_origin(plate)
         if origin is not None and origin in ancestors:
             continue
@@ -1498,7 +1522,17 @@ def build_direct_design(
             continue
         clamped_clip += 1 if was_clamped else 0
         elements.append(container_el)
-        if is_overlay and out_style.get("fillColor") not in (None, "", "transparent"):
+        # 半透明浮层不能当实板：它下面的内容本来就透出来（t3 底栏 rgba .78 会把
+        # 30+ 条目录链接整片判成"看不见"丢掉）。
+        try:
+            overlay_alpha = float(out_style.get("fillAlpha"))
+        except (TypeError, ValueError):
+            overlay_alpha = 1.0
+        if (
+            is_overlay
+            and out_style.get("fillColor") not in (None, "", "transparent")
+            and overlay_alpha >= 0.95
+        ):
             # 第三项记来源 domIndex：子元素据此认出"这是我自己的壳"，不被误判为遮挡
             source_index = c.get("domIndex")
             if not isinstance(source_index, int):

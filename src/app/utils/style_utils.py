@@ -92,7 +92,7 @@ def css_px_float(value) -> float | None:
 RADIUS_FULL_SENTINEL = 1_000_000
 
 
-def parse_border_radius(value) -> tuple[int, list[int] | None] | None:
+def parse_border_radius(value, box=None) -> tuple[int, list[int] | None] | None:
     """computed `border-radius` → (标量半径, 四角 [tl,tr,br,bl] 或 None)。
 
     CSS 简写最多四值，顺序 tl/tr/br/bl（"4px 4px 0 0" = 上圆下直角）。旧实现用
@@ -107,8 +107,21 @@ def parse_border_radius(value) -> tuple[int, list[int] | None] | None:
     parts = [p for p in re.split(r"\s+", text) if p]
     if not 1 <= len(parts) <= 4:
         return None
+    width, height = (int(box[0] or 0), int(box[1] or 0)) if box else (0, 0)
+    short_side = min(width, height) if width and height else 0
     nums: list[int] = []
     for part in parts:
+        # 百分比圆角（`border-radius: 50%`，纯 CSS 圆形头像/徽章）：
+        # computed 值就是 `50%` 本身，旧实现判非法直接丢 → 圆变直角。
+        # 按盒子短边换算成 px，与 `3.35544e+07px` 哨兵共用同一套钳位边界。
+        pct_match = re.match(r"^([\d.]+)%$", part)
+        if pct_match:
+            pct = float(pct_match.group(1))
+            if short_side > 0:
+                nums.append(int(round(short_side * pct / 100.0)))
+            else:
+                nums.append(RADIUS_FULL_SENTINEL if pct >= 50 else 0)
+            continue
         # computed 值都是 px（"14px" / "14px 14px 0px 0px"）；裸 0 是 CSS 简写的
         # 合法写法（手写 IR 会遇到），只放行这一种无单位形式。
         # Chromium 对 `rounded-full` / `border-radius: 50%` / `calc(infinity*1px)`
@@ -597,8 +610,22 @@ def build_style(
     style: dict = {}
     page_hex = css_color_to_hex(page_bg)
     under_hex = bg_under or page_hex or "#ffffff"
+    bg_rgba = parse_css_rgb(bg) if paints_color(bg) else None
     bg_hex = css_color_to_hex(bg, bg=under_hex) if paints_color(bg) else None
-    if bg_hex and (bg_hex != page_hex or (keep_page_color and page_hex)):
+    if bg_rgba is not None and 0.01 <= bg_rgba[3] < 0.99:
+        # 半透明底**不能压平成合成色**：`rgba(22,24,25,.78)` 一旦按页底色合成成
+        # `#47494a` 实色，底下的目录文字就被整片盖死（t3 底栏 30+ 条链接消失）。
+        # 插件端 `hexToRgb` 认 `rgba()`、`cssColorAlpha` 从同一串里取 alpha，
+        # 所以这里直接下发原色 + 原 alpha，Figma 端落成带透明度的 SOLID paint。
+        r, g, b, alpha = bg_rgba
+        style["fillColor"] = "rgba(%d, %d, %d, %s)" % (
+            r,
+            g,
+            b,
+            ("%.3f" % alpha).rstrip("0").rstrip("."),
+        )
+        style["fillAlpha"] = round(alpha, 3)
+    elif bg_hex and (bg_hex != page_hex or (keep_page_color and page_hex)):
         style["fillColor"] = bg_hex
     if paints_color(color):
         # 文字画在自身底色上（自身透明则落在背后底色上），半透明色按它合成实心
@@ -620,7 +647,7 @@ def build_style(
     shadows = parse_box_shadow(boxShadow)
     if shadows:
         style["shadows"] = shadows
-    radius = parse_border_radius(borderRadius)
+    radius = parse_border_radius(borderRadius, box)
     if radius:
         radius_value = radius[0]
         corners = radius[1]

@@ -360,6 +360,51 @@ DOM_JS = r"""
     clipCache.set(el, res);
     return res;
   };
+  // ── 视觉尺度（CSS `transform: scale()`）──────────────────────────────
+  // `transform` 只改变**视觉盒**（getBoundingClientRect），computed 的
+  // fontSize / lineHeight / borderRadius / borderWidth / boxShadow 全是**变换前**的
+  // CSS px。根节点写 `transform: scale(calc(100vw / 2048px))` 时，盒子按 2544 放大、
+  // 字号却停在 2048 —— 全页文字系统性小 19.5%（实测 Figma 14px vs browser 17px，
+  // 比值 0.82 ≈ 1/1.2422）。
+  // 必须与 CSS `zoom` 区分：`zoom` **已经并入** computed 样式（p4 的 1.242 就在字号里），
+  // 再乘一次就是二次缩放。所以这里只累乘祖先 `transform` 矩阵的尺度分量。
+  const transformScaleCache = new WeakMap();
+  const matrixScale = (value) => {
+    const text = String(value || '').trim();
+    if (!text || text === 'none') return 1;
+    const m2 = text.match(/^matrix\(\s*([^,\s]+)\s*,\s*([^,\s]+)/);
+    if (m2) {
+      const v = Math.hypot(parseFloat(m2[1]) || 0, parseFloat(m2[2]) || 0);
+      return v > 0 ? v : 1;
+    }
+    const m3 = text.match(/^matrix3d\(\s*([^,\s]+)\s*,\s*([^,\s]+)/);
+    if (m3) {
+      const v = Math.hypot(parseFloat(m3[1]) || 0, parseFloat(m3[2]) || 0);
+      return v > 0 ? v : 1;
+    }
+    return 1;
+  };
+  const transformScaleOf = (el) => {
+    const hit = transformScaleCache.get(el);
+    if (hit !== undefined) return hit;
+    let res = matrixScale(getComputedStyle(el).transform);
+    const p = logicalParentOf.get(el) || el.parentElement;
+    if (p && p !== document.documentElement && p !== document.body) {
+      res *= transformScaleOf(p);
+    }
+    // 0.05~20 之外的比值只可能是解析噪声，按 1 兜底（与 clipOf 同口径）。
+    if (!isFinite(res) || res <= 0.05 || res > 20) res = 1;
+    transformScaleCache.set(el, res);
+    return res;
+  };
+  // 把带 px 的 CSS 值换算到视觉空间；`50%` / `normal` / 颜色等原样返回。
+  const scaleCssLen = (value, s) => {
+    if (s === 1 || value === null || value === undefined || value === '') return value;
+    return String(value).replace(/(-?\d*\.?\d+)px/g, (_m, n) => {
+      const v = parseFloat(n) * s;
+      return (Math.round(v * 100) / 100) + 'px';
+    });
+  };
   const pageBg = document.body instanceof Element
     ? getComputedStyle(document.body).backgroundColor
     : 'rgba(0, 0, 0, 0)';
@@ -367,12 +412,12 @@ DOM_JS = r"""
   const richRunStyle = (node) => {
     const s = getComputedStyle(node);
     return {
-      fontSize: s.fontSize,
+      fontSize: scaleCssLen(s.fontSize, transformScaleOf(node)),
       fontWeight: s.fontWeight,
       fontStyle: s.fontStyle,
       fontFamily: s.fontFamily,
       textColor: s.color,
-      letterSpacing: s.letterSpacing,
+      letterSpacing: scaleCssLen(s.letterSpacing, transformScaleOf(node)),
       textDecoration: s.textDecorationLine,
     };
   };
@@ -1007,6 +1052,18 @@ DOM_JS = r"""
     const borderStyle = (borderUniform && _wid[0] > 0
                          && !['solid', 'none', 'hidden'].includes(_sty[0]))
                         ? _sty[0] : '';
+    // CSS 三角技巧（`width:0;height:0;border:8px solid transparent;
+    // border-top-color:#8d8d8d`）：盒子靠**边框拼形**，没有底色也没有实体。
+    // 直接编译只剩一个空容器（滚动条上下箭头永远画不出来）。判据只看
+    // "有宽度的边里同时存在透明边与不透明边" + 小尺寸，命中就交给逃生舱截真像素。
+    const _isClear = (value) => {
+      const text = String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return text === 'transparent' || text === 'rgba(0, 0, 0, 0)';
+    };
+    const _solidSides = _sides.filter(([k]) => _bw[k] > 0 && !_isClear(_bc[k])).length;
+    const _clearSides = _sides.filter(([k]) => _bw[k] > 0 && _isClear(_bc[k])).length;
+    const cssTriangleBorder = _solidSides > 0 && _clearSides > 0
+      && r.width <= 40 && r.height <= 40;
     let edges = null;
     if (!borderUniform) {
       for (const [k] of _sides) {
@@ -1060,6 +1117,8 @@ DOM_JS = r"""
     if (shouldProbeFont) fontProbeSeen.add(fontKey);
     const fontProbeId = shouldProbeFont
       ? `${fontProbePrefix}-${out.length}` : '';
+    // 本节点的累计视觉尺度（祖先 transform 的乘积，不含 zoom）。
+    const visualScale = transformScaleOf(el);
     const rec = {
       tag: el.tagName.toLowerCase(),
       role: el.getAttribute('role') || '',
@@ -1071,19 +1130,20 @@ DOM_JS = r"""
       alt: (el.getAttribute('alt') || '').trim().slice(0, 200),
       textBox: textBox,
       textAlign: cs.textAlign,
-      lineHeight: cs.lineHeight,
+      lineHeight: scaleCssLen(cs.lineHeight, visualScale),
       x: Math.round(r.x), y: Math.round(r.y),
       w: Math.round(r.width), h: Math.round(r.height),
       bg: cs.backgroundColor, pageBg: pageBg,
-      color: cs.color, fontSize: cs.fontSize, fontWeight: cs.fontWeight,
+      color: cs.color, fontSize: scaleCssLen(cs.fontSize, visualScale),
+      fontWeight: cs.fontWeight,
       fontStyle: cs.fontStyle,
       // 字体栈只对真的会渲染文字的节点有意义：可见文本，或带 placeholder 的输入框
       // （placeholder 也要按输入框自己的字体排版，否则会掉到输出端兜底栈）。
       // 其余节点写空串，避免上千个节点各带一份字体栈把 DOM/SoM 撑大。
       fontFamily: (hasText || placeholder) ? effectiveFontFamily : '',
       ...(fontProbeId ? { fontProbeId } : {}),
-      borderRadius: cs.borderRadius,
-      borderColor: cs.borderColor, borderWidth: cs.borderWidth,
+      borderRadius: scaleCssLen(cs.borderRadius, visualScale),
+      borderColor: cs.borderColor, borderWidth: scaleCssLen(cs.borderWidth, visualScale),
       position: cs.position, zIndex: parseInt(cs.zIndex, 10) || 0,
       interactive: /^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(el.tagName)
     };
@@ -1099,8 +1159,8 @@ DOM_JS = r"""
     if (pseudoAfter) rec.pseudoAfter = pseudoAfter;
     if (borderStyle) rec.borderStyle = borderStyle;
     if (_wid.some((value) => value > 0)) {
-      rec.borderTopWidth = _bw.t;
-      rec.borderLeftWidth = _bw.l;
+      rec.borderTopWidth = Math.round(_bw.t * visualScale * 100) / 100;
+      rec.borderLeftWidth = Math.round(_bw.l * visualScale * 100) / 100;
     }
     if (['IMG', 'SOURCE', 'VIDEO'].includes(el.tagName)) {
       const assetSrc = String(el.currentSrc || el.src || el.getAttribute('src') || '').trim();
@@ -1252,13 +1312,15 @@ DOM_JS = r"""
     // 盒子投影：antd 固定列 / fixed 表头的“滚动阴影”就是它，直出端原先完全不采，
     // 表格左右缘那几条 2~4px 渐变竖线因此一直缺失。原样带字符串，由 provider 解析。
     const boxShadow = (cs.boxShadow || '').trim();
-    if (boxShadow && boxShadow !== 'none') rec.boxShadow = boxShadow.slice(0, 400);
+    if (boxShadow && boxShadow !== 'none') {
+      rec.boxShadow = scaleCssLen(boxShadow, visualScale).slice(0, 400);
+    }
     // 字距 / 元素透明度：computed 默认值（letter-spacing: normal / opacity: 1）不写，
     // 没有这两个属性的页面 DOM JSON 与老版本逐字节一致。字距是元素的排版属性，
     // 由 IR 决定给哪些节点透传；opacity 是整棵子树的合成系数，0（完全透明）的节点
     // 上面已经被 display/visibility 那条判掉，这里只带 0<op<1 的。
     const ls = (cs.letterSpacing || '').trim();
-    if (ls && ls !== 'normal') rec.letterSpacing = ls;
+    if (ls && ls !== 'normal') rec.letterSpacing = scaleCssLen(ls, visualScale);
     // 装饰线（删除线原价、下划线链接）：只在真会画字的节点上带，且只留两端都支持的
     // 两类。`text-decoration-line` 在 computed 里是空格分隔的多值，原样带出，
     // 归一化交给 style_utils.build_style。
@@ -1318,7 +1380,11 @@ DOM_JS = r"""
         }
       }
     }
-    if (escapeReason) {
+    if (!escapeReason && cssTriangleBorder) {
+    // 三角边框盒子：只有边框描出来的形状，矢量通道画不出来。
+    escapeReason = 'css-effect';
+  }
+  if (escapeReason) {
       // 只留最外层候选：祖先已经要整块位图，子节点再截一次只是多一份重复像素。
       let ancestorEscaped = false;
       for (let p = logicalParentOf.get(el) || el.parentElement; p;

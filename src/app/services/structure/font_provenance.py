@@ -202,6 +202,57 @@ def is_cjk_capable_family(name: Any) -> bool:
     return any(hint in key for hint in _CJK_FONT_HINTS)
 
 
+#: 页面私有 `@font-face` 常用的后缀：`Noto Sans SC Local` / `... Web` / `... Subset`。
+#: 这些名字**只存在于页面里**，Figma 端没有同名家族 → 整页中文回退 Inter 全空白
+#: （实测 124/143 个文本节点 silentInterFallback）。
+_PRIVATE_FAMILY_SUFFIX = re.compile(
+    r"[\s\-_]+(?:local|web|webfont|subset|variable|vf|regular|cyrillic)$", re.IGNORECASE
+)
+
+#: Figma 端确实存在的 CJK 家族（规范化到小写后比较）。命中白名单才敢直接把名字
+#: 交给 Figma；只"名字里带 noto sans sc"是不够的（`Noto Sans SC Local` 就带）。
+KNOWN_CJK_FAMILIES = frozenset(
+    {
+        "noto sans sc",
+        "noto serif sc",
+        "noto sans cjk sc",
+        "noto serif cjk sc",
+        "source han sans sc",
+        "source han serif sc",
+        "pingfang sc",
+        "microsoft yahei",
+        "microsoft jhenghei",
+        "hiragino sans gb",
+        "simhei",
+        "simsun",
+        "songti sc",
+        "heiti sc",
+        "dengxian",
+        "arial unicode ms",
+    }
+)
+
+
+def canonical_font_family(name: Any) -> str:
+    """剥掉页面私有后缀，得到 Figma 端可能存在的家族名。
+
+    `Noto Sans SC Local` → `Noto Sans SC`；`Source Han Sans SC Web` → `Source Han Sans SC`。
+    顺带复用 `normalize_font_face_family` 去掉字重词（`... Thin` → `...`）。
+    """
+    text = re.sub(r"\s+", " ", str(name or "").strip().strip("\"'")).strip()
+    while True:
+        stripped = _PRIVATE_FAMILY_SUFFIX.sub("", text).strip()
+        if stripped == text or not stripped:
+            break
+        text = stripped
+    return normalize_font_face_family(text)
+
+
+def is_known_cjk_family(name: Any) -> bool:
+    """规范化后的家族名是否在 Figma 可用的 CJK 家族白名单里。"""
+    return canonical_font_family(name).lower() in KNOWN_CJK_FAMILIES
+
+
 def resolve_cjk_font_family(requested: Any, text: Any) -> str | None:
     """含 CJK 文本时，从请求栈里挑出**首个支持 CJK 的字体族**。
 
@@ -211,9 +262,20 @@ def resolve_cjk_font_family(requested: Any, text: Any) -> str | None:
     """
     if not has_cjk_text(text):
         return None
-    for family in _family_tokens(requested):
-        if is_cjk_capable_family(family):
-            return family
+    tokens = _family_tokens(requested)
+    # 第一轮：只认**Figma 端确实存在**的家族（先剥 `Local / Web / Subset` 私有后缀）。
+    # `Noto Sans SC Local` 剥完就是 `Noto Sans SC`；不剥会把不存在的家族名交给 Figma，
+    # 整页中文回退 Inter 变空白。
+    for family in tokens:
+        canonical = canonical_font_family(family)
+        if canonical and is_known_cjk_family(canonical):
+            return canonical
+    # 第二轮：白名单没命中，但对"确实带 CJK 字形"的家族仍按规范化名字放行
+    # （冷门但真装了的字族），至少比回退拉丁字族多一次机会。
+    for family in tokens:
+        canonical = canonical_font_family(family)
+        if canonical and is_cjk_capable_family(canonical):
+            return canonical
     return CJK_FALLBACK_FAMILY
 
 
