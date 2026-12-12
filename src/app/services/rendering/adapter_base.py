@@ -133,6 +133,99 @@ def _text_overflows_box(spec: dict[str, Any], style: dict[str, Any]) -> bool:
     return _estimated_run_width(text, font_size) > box_width * 1.15
 
 
+def _fold_lines_into_text(
+    text: str, lines: list[str]
+) -> tuple[str, list[int | None]] | None:
+    """把浏览器实测的分行折成"含 `\\n` 的整段文本"，并给出新字符→原字符的下标映射。
+
+    为什么要折：桥接插件的 `lines` 分支会 `characters = lines.join("\\n")` 之后
+    **强制 `textAutoResize = NONE` 并按盒宽 resize**。盒宽是按 Chromium 字宽量的，
+    Figma 的字体更宽，于是每一行都会被**再折一次**（`Welcome to Grafana` 40px 在
+    375px 盒里被拆成两行 → 标题三行砸进正文）；同时 `lines` 是由**元素的直接文本
+    节点**拼出来的，段落中间的行内 `<a>`（`Gavin Woolley`）根本不在里面 → 整段词
+    凭空消失。折成"整段 + `\\n`"交给自动宽高通道，两个毛病一起消失。
+
+    只做等价的字符搬运：逐字在原文里按顺序找同一字符（允许跳过原文空白），找不到
+    就返回 `None`（说明行文本被上游改写过），调用端保持原行为。
+    """
+    if not text or not lines:
+        return None
+    out: list[str] = []
+    mapping: list[int | None] = []
+    pos = 0
+    for index, line in enumerate(lines):
+        if index:
+            out.append("\n")
+            mapping.append(None)
+        for char in str(line):
+            probe = pos
+            while probe < len(text) and text[probe] != char:
+                if not text[probe].isspace():
+                    return None
+                probe += 1
+            if probe >= len(text):
+                return None
+            out.append(char)
+            mapping.append(probe)
+            pos = probe + 1
+    return "".join(out), mapping
+
+
+def _fold_rich_runs(spec: dict[str, Any], text: str, mapping: list[int | None]) -> list[dict]:
+    """把 `richRuns` 的原文偏移平移到折叠后的新文本（每段仍指向自己那批字符）。"""
+    folded: list[dict] = []
+    for run in spec.get("richRuns") or []:
+        if not isinstance(run, dict):
+            continue
+        try:
+            start, end = int(run.get("start") or 0), int(run.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
+        hits = [
+            index
+            for index, origin in enumerate(mapping)
+            if origin is not None and start <= origin < end
+        ]
+        if not hits:
+            continue
+        folded.append(
+            {
+                **run,
+                "start": hits[0],
+                "end": hits[-1] + 1,
+                "text": text[hits[0] : hits[-1] + 1],
+            }
+        )
+    return folded
+
+
+def _folded_lines_fields(spec: dict[str, Any], lines: list[str]) -> dict[str, Any] | None:
+    """折行结果的 spec 补丁：`text` 带 `\\n`、`lines` 清空、`richRuns` 平移。
+
+    `foldedLines` 是给其它出口的兜底信号（SVG/Axure 见不到 `lines` 时按它自己
+    `text.split("\\n")`）。文本没有变化时返回 `None`，保证熟图逐字节不变。
+    """
+    text = str(spec.get("text") or "")
+    folded = _fold_lines_into_text(text, list(lines))
+    if folded is None:
+        return None
+    new_text, mapping = folded
+    if new_text == text:
+        return None
+    out: dict[str, Any] = {
+        "text": new_text,
+        "foldedLines": int(len(lines)),
+        "lines": [],
+        # 折叠后的文本必须走"自动宽高"通道：`lines` 分支会按 Chromium 盒宽定宽，
+        # Figma 用更宽的字把每行再折一次（标题三行砸正文）。`\n` 已经在 text 里，
+        # 宽度交给自动宽高不会丢断点。
+        "singleLine": True,
+    }
+    if spec.get("richRuns"):
+        out["richRuns"] = _fold_rich_runs(spec, new_text, mapping)
+    return out
+
+
 def _single_line_text(spec: dict[str, Any]) -> bool:
     """Whether the output端 should keep this text on one auto-width line.
 
@@ -466,10 +559,23 @@ class PrototypeAdapter(ABC):
                 align = str((spec.get("style") or {}).get("textAlign") or "").lower()
                 if align in ("left", "right", "center", "end"):
                     text_spec["textAlign"] = align
-                single_line = _single_line_text({**spec, **style})
+                # 先折行再看"是不是单行"：折叠会把 `lines` 换成 `text` 里的 `\n` 并
+                # 标记 `foldedLines`，后面的 boundedText 判定必须能看到这个标记。
+                # 已折叠的多行文本必须走自动宽高通道：否则 `boundedText` 会按
+                # Chromium 盒宽定宽，Figma 用更宽的字把每行再折一次（标题砸正文、
+                # `Cloud Yatra` 被裁成 `Clou`/`d`）。
+                text_spec = self._wrap_text_spec(text_spec)
+                single_line = _single_line_text({**spec, **style}) or bool(
+                    text_spec.get("foldedLines")
+                )
                 if single_line:
                     text_spec["singleLine"] = True
-                    text_spec.pop("lines", None)
+                    if text_spec.get("foldedLines"):
+                        # 折叠文本保留空 `lines` 键（`_wrap_text_spec` 的契约形状），
+                        # 下游按"lines 存在但为空 = 断点已写进 text"处理。
+                        text_spec["lines"] = []
+                    else:
+                        text_spec.pop("lines", None)
                     text_spec.pop("boundedText", None)
                 elif (
                     text_spec.get("richRuns")
@@ -491,7 +597,7 @@ class PrototypeAdapter(ABC):
                     else:
                         text_spec["singleLine"] = True
                 self.create_text(
-                    self._wrap_text_spec(text_spec),
+                    text_spec,
                     parent_id=parent_id,
                 )
             elif el_type == "divider":
@@ -587,6 +693,21 @@ class PrototypeAdapter(ABC):
                 lines = None if (tbox is not None or run_box) else wrap_for_spec(spec)
                 if single_line:
                     lines = None
+                # 控件里的多行文本同样优先用浏览器实测断点，并折成"整段含 \n"：
+                # 容器是链接（`a.visual-title`）时最窄只有 52px，`wrap_for_spec` 的
+                # 估宽会把 `Cloud` 切成 `Clou`（t9 底部卡实测）。
+                if lines and int(spec.get("textEmLines") or 0) != 1:
+                    ir_lines = spec.get("lines")
+                    if isinstance(ir_lines, (list, tuple)) and len(ir_lines) > 1:
+                        folded_control = _folded_lines_fields(
+                            spec, [str(line) for line in ir_lines]
+                        )
+                        if folded_control is not None:
+                            text_spec.update(folded_control)
+                            text_spec["x"] = spec_out.get("x", 0)
+                            text_spec["width"] = spec_out.get("width", width)
+                            text_spec["textAnchor"] = "start"
+                            lines = None
                 if lines:
                     # 折行后"控件内居中"这条经验规则不再成立（多行块的排版该跟
                     # 真实页面走）：行首落到盒子左缘，水平对齐改用 DOM 的
@@ -649,6 +770,28 @@ class PrototypeAdapter(ABC):
             # Figma 里被折成 "Figm/a"（盒宽 32px < 自动宽 35px）。单行的排版信息
             # 已经在 x/y/fontSize/textAlign 里，不需要行数组。
             return {key: value for key, value in spec.items() if key != "lines"}
+        # IR 里已经带着浏览器实测断点（`lines`，DOM 的 textLines）。它是**权威**：
+        # `wrap_for_spec` 只在没有实测断点时才按盒宽估算，估出来的断点会把 52px 宽的
+        # `Cloud` 切成 `Clou`（t9 visual-title）。能对齐就按实测断点折叠；对不上
+        # （段落中间的行内 `<a>` 让 lines 缺词）才回落到后面的估算/单行路径。
+        # 必须排在"richRuns 单行提前返回"之前——否则多行富文本会被当成单行放行。
+        ir_lines = spec.get("lines")
+        if (
+            not measured_lines
+            and isinstance(ir_lines, (list, tuple))
+            and len(ir_lines) > 1
+            # 只信"浏览器确实不是单行"的实测断点：`textEmLines == 1` 时 IR 的
+            # `lines` 常常是采集端按 Range 的多矩形误拆（同一行的多个 inline 子节点
+            # 各给一个 rect），照它折叠会把一行拆成两行。
+            and int(spec.get("textEmLines") or 0) != 1
+        ):
+            folded_ir = _folded_lines_fields(spec, [str(line) for line in ir_lines])
+            if folded_ir is not None:
+                return {
+                    **spec,
+                    **folded_ir,
+                    "lineBoxes": spec.get("lineBoxes") or [],
+                }
         if spec.get("richRuns") and _single_line_text(spec) and not measured_lines:
             return spec
         if isinstance(measured_lines, (list, tuple)) and measured_lines:
@@ -657,25 +800,34 @@ class PrototypeAdapter(ABC):
                 spec,
                 list(layout["lines"]),
             )
-            return {
+            line_boxes = [
+                list(box)
+                for box in layout.get("lineBoxes", [])[: len(fitted_lines)]
+            ]
+            fields = {
                 **spec,
                 "lines": fitted_lines,
-                "lineBoxes": [
-                    list(box)
-                    for box in layout.get("lineBoxes", [])[: len(fitted_lines)]
-                ],
+                "lineBoxes": line_boxes,
                 "lineHeight": int(layout["lineHeight"]),
                 "textAlign": str(layout["textAlign"]),
                 "source": str(layout["source"]),
                 "baselineSource": str(layout["baselineSource"]),
                 "layoutConfidence": float(layout["confidence"]),
             }
+            folded = _folded_lines_fields(spec, fitted_lines)
+            if folded is not None:
+                fields.update(folded)
+            return fields
         lines = wrap_for_spec(spec)
         if not lines:
             return spec
+        fields = lines_spec_fields(spec, lines)
+        folded = _folded_lines_fields(spec, list(fields.get("lines") or lines))
+        if folded is not None:
+            return {**spec, **fields, **folded}
         return {
             **spec,
-            **lines_spec_fields(spec, lines),
+            **fields,
             # Wrapping or truncation changes character positions. Keeping the old
             # rich-run offsets would format the wrong glyphs and can reintroduce
             # overflow in Figma. Prefer readable, bounded plain text in this case.

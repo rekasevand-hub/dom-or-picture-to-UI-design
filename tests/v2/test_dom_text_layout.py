@@ -85,9 +85,17 @@ def test_adapter_keeps_one_rich_text_spec_with_browser_line_boxes():
 
     rendered = PrototypeAdapter._wrap_text_spec(object(), spec)
 
-    assert rendered["text"] == spec["text"]
-    assert rendered["richRuns"] == spec["richRuns"]
-    assert rendered["lines"] == ["Before bold", "中文"]
+    # v2.6.4：多行富文本把换行写进 characters（插件 `lines` 分支会重建文本、
+    # 把 range 上的颜色全清掉），字符本身不变、只多了换行符。
+    assert rendered["text"] == "Before bold\n中文"
+    assert rendered.get("foldedLines") == 2
+    # 折行信息已经写进 characters，`lines` 不再下发（避免插件重建文本）
+    assert rendered["lines"] == []
+    # 偏移会随换行平移，但每一段在新文本里仍指向自己那批字符
+    folded_text = rendered["text"]
+    assert [folded_text[r["start"]:r["end"]].strip() for r in rendered["richRuns"]] == [
+        "Before", "bold", "中文",
+    ]
     assert rendered["lineBoxes"] == [[10, 20, 110, 26], [10, 46, 36, 26]]
     assert rendered["source"] == "browser-range"
     assert rendered["baselineSource"] == "browser-measured"

@@ -519,6 +519,9 @@ class SVGMockAdapter(PrototypeAdapter):
             return None
 
         lines = spec.get("lines")
+        if not lines and spec.get("foldedLines") and "\n" in text:
+            # v2.6.4：多行文本折成"整段含 \n"后 `lines` 被清空，这里按同一份断点拆回。
+            lines = text.split("\n")
         if lines:
             # 折行文本：一行一个 <tspan>（断点由 IR 的 text_wrap 算好），每行的
             # 基线按行高逐行下移，与浏览器里那些行框一一对应。

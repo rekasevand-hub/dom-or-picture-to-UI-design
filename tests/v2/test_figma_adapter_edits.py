@@ -372,10 +372,11 @@ class FigmaAdapterEditTests(unittest.TestCase):
         self.assertEqual(text_spec["x"], 432)
         self.assertEqual(text_spec["y"], 2884)
         self.assertEqual(text_spec["width"], 576)
-        self.assertEqual(
-            text_spec["lines"],
-            ["Add interactivity", "wherever you need it"],
-        )
+        # v2.6.4：多行文本改为"整段带 \n + 不下发 lines"（插件 lines 分支会按
+        # Chromium 盒宽定宽，Figma 字更宽 → 每行再折一次）；断点仍在 text 里。
+        self.assertEqual(text_spec["text"], "Add interactivity\nwherever you need it")
+        self.assertEqual(text_spec.get("foldedLines"), 2)
+        self.assertEqual(text_spec["lines"], [])
 
     def test_expected_region_checks_are_independent(self) -> None:
         expected = {

@@ -757,6 +757,27 @@ def _run_font_size(style: dict) -> float:
         return 0.0
 
 
+def _weight_signature(style: dict) -> str:
+    """字重的规范化签名：`700` / `"700"` / `"bold"` 归成同一档，避免同一个粗细被拆。"""
+    value = style.get("fontWeightValue")
+    if value is None:
+        value = style.get("fontWeight")
+    text = str(value if value is not None else "").strip().lower()
+    if text in ("bold", "bolder"):
+        return "700"
+    if text in ("normal", "", "none"):
+        return "400"
+    try:
+        weight = int(float(text))
+    except (TypeError, ValueError):
+        return text
+    if weight >= 600:
+        return "700"
+    if weight <= 300:
+        return "300"
+    return "400"
+
+
 def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
     """把「单行混合字号段落」按段拆成独立文本节点（各自字号/颜色/字重）。
 
@@ -765,11 +786,11 @@ def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
     受 `Number("27px")` = NaN 影响。两边都不可改（插件在红线内、且 `applyEffects`
     也只在 Frame/Image 上调用），唯一能保住效果的办法是**一段一个文本节点**。
 
-    拆的判据刻意收得很窄，避免给熟图添乱：
-    - 只有 `text` 元素、单行（`textEmLines == 1`）、至少两段；
-    - 每段都有采集端实测行框 `box`（折过行的段没有单一落点，交给整段处理）；
-    - 至少两段的字号不同（异色不拆：同字号异色仍是老行为，不动既有页面）；
-    - 元素带浏览器实测基线 `textBaseline`（拆完每段要各自落基线）。
+    拆的判据：只拆"拆了确实能保住样式差"的段落，避免给熟图添乱：
+    - 只有 `text` 元素、至少两段、每段都有采集端实测行框 `box`
+      （跨行的段没有单一落点，交给整段处理）；
+    - 至少两段的 **字号 / 颜色 / 字重 / 下划线** 有差异（全都一样就没必要拆）；
+    - 单行段落用浏览器实测基线定位；多行段落每段按自己的行框垂直居中定位。
     """
     kept: list[dict] = []
     split_count = 0
@@ -780,8 +801,6 @@ def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
             el.get("type") != "text"
             or not isinstance(runs, list)
             or len(runs) < 2
-            or not isinstance(baseline, dict)
-            or int(el.get("textEmLines") or 0) != 1
         ):
             kept.append(el)
             continue
@@ -797,15 +816,32 @@ def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
             continue
         styles = [_normalize_run_style(run.get("style") or {}) for run in text_runs]
         sizes = {round(_run_font_size(style), 2) for style in styles}
-        if len(sizes) < 2 or 0.0 in sizes:
+        if 0.0 in sizes:
             kept.append(el)
             continue
-        try:
-            baseline_y = float(baseline.get("y") or 0)
-        except (TypeError, ValueError):
+        # v2.6.4：判据从"异字号"扩到"同字号异色/异字重/异下划线"。桥接插件在写完
+        # range 样式后用元素基础色整段覆写 `text.fills`，所以同一节点里的蓝链永远
+        # 压不住（t9 公告区 837 个蓝色像素全丢）；一段一个节点是唯一不改插件的路。
+        signatures = {
+            (
+                round(_run_font_size(style), 2),
+                str(style.get("textColor") or "").lower(),
+                _weight_signature(style),
+                "u" in str(style.get("textDecoration") or "").lower(),
+            )
+            for style in styles
+        }
+        if len(signatures) < 2:
             kept.append(el)
             continue
-        if baseline_y <= 0:
+        baseline_y = 0.0
+        if isinstance(baseline, dict):
+            try:
+                baseline_y = float(baseline.get("y") or 0)
+            except (TypeError, ValueError):
+                baseline_y = 0.0
+        multi_line = int(el.get("textEmLines") or 0) != 1
+        if not multi_line and baseline_y <= 0:
             kept.append(el)
             continue
         # 段落文本必须与元素文本一致：被省略号截断过的元素，run 偏移已经对不上，
@@ -823,7 +859,20 @@ def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
             font_size = _run_font_size(style)
             # Figma 把首行基线放在 `y + 1em`；把 em 框顶边直接放到
             # `基线 − 1em`，两种字号就都落在同一条基线上（不做二次换算）。
-            em_top = int(round(baseline_y - font_size))
+            # 多行段落没有单条基线可用（每段各在自己那行），按各自行框垂直居中。
+            if multi_line:
+                # 多行段落按"行框顶 + 行内 ascent − 1em"落 em 框顶：ascent 来自
+                # 浏览器 Canvas 字体度量，同一行的各段因此落在**同一条基线**上，
+                # 与整段渲染时一致（直接用行框居中会整体低 2px）。
+                try:
+                    ascent = float((baseline or {}).get("ascent") or 0)
+                except (TypeError, ValueError):
+                    ascent = 0.0
+                if ascent <= 0:
+                    ascent = 0.8 * font_size
+                em_top = int(round(box[1] + ascent - font_size))
+            else:
+                em_top = int(round(baseline_y - font_size))
             sub_style = dict(el.get("style") or {})
             for key in (
                 "fontSize",
@@ -837,6 +886,8 @@ def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
                 "fontFamily",
                 "fontFamilyRequested",
                 "fontFamilyResolution",
+                # 下划线也按段走：一条链接下划线只属于它自己那段
+                "textDecoration",
             ):
                 if style.get(key) is not None:
                     sub_style[key] = style[key]

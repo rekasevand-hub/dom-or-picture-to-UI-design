@@ -140,14 +140,30 @@ def test_mixed_size_runs_split_into_own_nodes():
     assert big["domIndex"] == 439 and big["runOf"] == "213"
 
 
-def test_same_size_runs_do_not_split():
+def test_same_size_same_color_runs_do_not_split():
+    """同字号同色同字重：没有任何可丢失的样式差，不拆（保持 v2.6.3 的克制）。"""
     element = _mixed_element()
     for run in element["richRuns"]:
         run["style"]["fontSize"] = "14px"
+        run["style"]["textColor"] = "rgb(23, 35, 60)"
+        run["style"]["fontWeight"] = "400"
     elements, count = _split_mixed_inline_runs([element])
     assert count == 0
     assert len(elements) == 1
     assert elements[0].get("richRuns")
+
+
+def test_same_size_different_color_runs_split():
+    """v2.6.4：同字号但异色（行内蓝链）也要拆——插件会整段覆写 fills。"""
+    element = _mixed_element()
+    for run in element["richRuns"]:
+        run["style"]["fontSize"] = "14px"
+        run["style"]["fontWeight"] = "400"
+    elements, count = _split_mixed_inline_runs([element])
+    assert count == 1
+    assert len(elements) == 2
+    assert elements[1]["style"]["textColor"] == "#f15a05"
+    assert elements[1]["text"] == "售42.99万起 2027款岚图泰山上市"
 
 
 def test_runs_without_measured_box_do_not_split():
@@ -165,8 +181,11 @@ def test_truncated_text_does_not_split():
     assert count == 0 and len(elements) == 1
 
 
-def test_multi_line_element_does_not_split():
+def test_multi_line_element_without_run_boxes_does_not_split():
+    """v2.6.4：多行段落允许按段拆（每段按自己行框落基线），但**缺实测行框**就不拆。"""
     element = _mixed_element(textEmLines=3)
+    for run in element["richRuns"]:
+        run.pop("box", None)
     elements, count = _split_mixed_inline_runs([element])
     assert count == 0 and len(elements) == 1
 

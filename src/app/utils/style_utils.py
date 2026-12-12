@@ -559,10 +559,14 @@ def gradient_is_decorative(
 ) -> bool:
     """这层渐变是否只是"装饰性小图案"，不得当成整盒填充。
 
-    两条通用判据，都不看页面语义：
-    1) **显式小尺寸**：`background-size` 是 px 值、`no-repeat`，且宽高都不超过宿主盒
-       的 35%——CSS 三角箭头、勾选点、圆点这类装饰都是这么写的；
-    2) **多层全透明端点叠层**：≥2 层渐变且每层都带一个完全透明的端点。单色渐变
+    三条通用判据，都不看页面语义：
+    1) **显式小尺寸不重复**：`background-size` 是 px 值、`no-repeat`，且宽高都不超过
+       宿主盒的 35%——CSS 三角箭头、勾选点、圆点这类装饰都是这么写的；
+    2) **平铺纹理**：`background-size` 是 px 值且**重复**（`repeat`/`repeat-x`/`repeat-y`
+       或默认值），且小于宿主盒的一边——点阵星图、条纹、网格纸都是这么写的。单层
+       `radial-gradient` 只能"铺满整盒一次"，照实发射就等于把几百个点糊成一团柔光
+       （t9 `.stars` 140×110 点阵 → 整块惨白雾团）；
+    3) **多层全透明端点叠层**：≥2 层渐变且每层都带一个完全透明的端点。单色渐变
        表达不了叠层，照实铺满就等于把透明区域涂成实心色（p4 深灰下拉框）。
 
     `parse_css_gradient`、`build_style`、`visual_assets` 三处共用这一份判据，
@@ -576,14 +580,20 @@ def gradient_is_decorative(
         box_w, box_h = 0.0, 0.0
     if box_w > 0 and box_h > 0:
         match = _PX_SIZE_RE.match(str(size or "").strip())
-        if match and "no-repeat" in str(repeat or "").lower():
+        if match:
             size_w = float(match.group(1))
             size_h = float(match.group(2) or match.group(1))
-            if (
-                size_w <= box_w * DECORATIVE_GRADIENT_SIZE_RATIO
-                and size_h <= box_h * DECORATIVE_GRADIENT_SIZE_RATIO
-            ):
-                return True
+            repeat_text = str(repeat or "").lower()
+            if "no-repeat" in repeat_text:
+                if (
+                    size_w <= box_w * DECORATIVE_GRADIENT_SIZE_RATIO
+                    and size_h <= box_h * DECORATIVE_GRADIENT_SIZE_RATIO
+                ):
+                    return True
+            elif size_w > 0 and size_h > 0:
+                # 平铺纹理：瓦片比盒子小 → 铺满必然把"点/条"糊成"整块渐变"。
+                if size_w < box_w * 0.9 or size_h < box_h * 0.9:
+                    return True
     layers = int(gradient.get("layerCount") or 1)
     transparent = gradient.get("transparentLayers") or []
     return bool(

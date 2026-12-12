@@ -214,6 +214,10 @@ def _pin_breaks(spec: dict[str, Any], text: str) -> str:
     反而会把 `text_wrap` 估算里那点误差变成硬伤。
     """
     lines = spec.get("lines")
+    if not lines and spec.get("foldedLines") and "\n" in text:
+        # v2.6.4：多行文本被折成"整段含 \n"（`lines` 清空，见 adapter_base），
+        # Axure 侧按同一份断点自己拆回来。
+        lines = text.split("\n")
     if not lines or text_wrap.letter_spacing_of(spec) == 0.0:
         return text
     return "\n".join(str(line) for line in lines)
