@@ -384,10 +384,35 @@ DOM_JS = r"""
     }
     return 1;
   };
+  // CSS `zoom`（Chromium 的"非标准但被广泛使用"的布局缩放）**不进入
+  // `getComputedStyle().fontSize`**：实测 t10 `.hero h1` 的 computed 仍是 `54px`，
+  // 而 `getBoundingClientRect()` 是缩放后的 99px 高（zoom=1.554）。`transform` 那条
+  // 链早已换算，`zoom` 一直没算 —— 于是所有字号/圆角/边框都比截图小 1/zoom
+  // （2544 上标题只有 37% 的墨迹量；p4 的 zoom=1.242 同样漏乘）。
+  // 这里只取**本层**的 computed `zoom`（祖先链由递归累乘，不会与
+  // `currentCSSZoom` 的有效值重复相乘）。
+  const ownZoomOf = (el) => {
+    const raw = getComputedStyle(el).zoom;
+    const v = parseFloat(raw);
+    if (!isFinite(v) || v <= 0 || v > 100) return 1;
+    return v;
+  };
+  // 只累乘 CSS `zoom`（不含 `transform: scale`）。伪元素的宽高/边距是相对宿主
+  // 布局盒的 CSS 值：`zoom` 会改布局盒，必须跟；`transform` 只改绘制、不改布局，
+  // 乘进来会把 p5/p6 这类用 `transform: scale` 适配的页面画歪（w15 −0.2）。
+  const zoomScaleOf = (el) => {
+    let res = ownZoomOf(el);
+    const p = logicalParentOf.get(el) || el.parentElement;
+    if (p && p !== document.documentElement && p !== document.body) {
+      res *= zoomScaleOf(p);
+    }
+    if (!isFinite(res) || res <= 0.05 || res > 20) res = 1;
+    return res;
+  };
   const transformScaleOf = (el) => {
     const hit = transformScaleCache.get(el);
     if (hit !== undefined) return hit;
-    let res = matrixScale(getComputedStyle(el).transform);
+    let res = matrixScale(getComputedStyle(el).transform) * ownZoomOf(el);
     const p = logicalParentOf.get(el) || el.parentElement;
     if (p && p !== document.documentElement && p !== document.body) {
       res *= transformScaleOf(p);
@@ -688,6 +713,11 @@ DOM_JS = r"""
     }
     const content = String(cs.content || 'none').trim();
     if (!content || content === 'none' || content === 'normal') return null;
+    // 伪元素的尺寸/偏移/圆角/边框同样是 CSS 值，要跟宿主一起换算到视觉空间：
+    // t10 `.tab.active::after`（`height:3px` + `inset:auto 0 -1px`）在 zoom=1.554 下
+    // 视觉高 4.7px、底边下移 1.6px，不换算就会画成 2px 且上浮 6px。
+    const pScale = zoomScaleOf(el);
+    const pLen = (value) => scaleCssLen(value, pScale);
     return {
       content: content,
       display: cs.display,
@@ -696,17 +726,17 @@ DOM_JS = r"""
       backgroundColor: cs.backgroundColor,
       backgroundImage: cs.backgroundImage,
       font: cs.font,
-      width: cs.width,
-      height: cs.height,
+      width: pLen(cs.width),
+      height: pLen(cs.height),
       // 空内容装饰层（`content:""` + 尺寸 + 底色/圆角）要靠 inset 定位：
       // t7 右上滚动滑块的写法是 `position:absolute; inset:0 0 auto auto`。
-      top: cs.top,
-      right: cs.right,
-      bottom: cs.bottom,
-      left: cs.left,
-      borderRadius: cs.borderRadius,
+      top: pLen(cs.top),
+      right: pLen(cs.right),
+      bottom: pLen(cs.bottom),
+      left: pLen(cs.left),
+      borderRadius: pLen(cs.borderRadius),
       borderColor: cs.borderColor,
-      borderWidth: cs.borderWidth,
+      borderWidth: pLen(cs.borderWidth),
       opacity: cs.opacity,
       transform: cs.transform,
       zIndex: cs.zIndex,
@@ -929,10 +959,13 @@ DOM_JS = r"""
           textEmLines = emRects.length;
           const metrics = fontMetricsFor(visible, cs);
           if (metrics) {
+            // Canvas 度量按**未缩放**的 `cs.fontSize` 算；行框来自 rect（已缩放）。
+            // 不换算就会把基线放低 (zoom−1)×ascent（t10 标题偏上 22px）。
+            const ms = zoomScaleOf(el);
             textBaseline = {
-              y: round2(emRect.top + metrics.ascent),
-              ascent: metrics.ascent,
-              descent: metrics.descent,
+              y: round2(emRect.top + metrics.ascent * ms),
+              ascent: round2(metrics.ascent * ms),
+              descent: round2(metrics.descent * ms),
               method: metrics.method,
               lineCount: emRects.length,
             };
@@ -946,12 +979,13 @@ DOM_JS = r"""
     if (isTextField && !textEmBox && textBox && (fieldValue || placeholder)) {
       const metrics = fontMetricsFor(fieldValue || placeholder, cs);
       if (metrics) {
+        const msInput = zoomScaleOf(el);
         textEmBox = Array.from(textBox);
         textEmLines = 1;
         textBaseline = {
-          y: round2(textBox[1] + metrics.ascent),
-          ascent: metrics.ascent,
-          descent: metrics.descent,
+          y: round2(textBox[1] + metrics.ascent * msInput),
+          ascent: round2(metrics.ascent * msInput),
+          descent: round2(metrics.descent * msInput),
           method: metrics.method,
           lineCount: 1,
         };

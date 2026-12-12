@@ -580,6 +580,9 @@ def _carry_shape_extras(style: dict, out_style: dict) -> None:
         out_style["letterSpacing"] = float(style["letterSpacing"])
     if style.get("opacity"):
         out_style["opacity"] = float(style["opacity"])
+    # 注意：**不要**把 `fillAlpha` 也抄进来。半透明底已经在 `fillColor` 里以
+    # `rgba(…, 0.376)` 下发，插件 `cssColorAlpha` 会取到它；再叠一份 `fillAlpha`
+    # 就是 alpha × alpha（p5/p6 的半透明卡片因此整体变淡、w15 −0.2~−0.7）。
 
 
 def _border_fields(style: dict) -> dict:
