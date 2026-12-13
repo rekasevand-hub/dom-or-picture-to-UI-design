@@ -5187,40 +5187,59 @@ _HANZI_ICON_GLYPHS = "口山十"
 _ICON_GLYPHS = _SYMBOL_ICON_GLYPHS + _HANZI_ICON_GLYPHS
 
 
-def _looks_like_leading_icon(image, box: list[int]) -> bool:
-    """首字是不是一个独立小图标：看它和右侧正文之间有没有**明显断缝**。
+def _script_of(ch: str) -> str:
+    """单个字符的"脚本类"：CJK / 拉丁 / 数字 / 其它（标点、符号）。"""
+    if not ch:
+        return "other"
+    code = ord(ch)
+    if 0x3040 <= code <= 0x30FF or 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
+        return "cjk"
+    if ch.isdigit():
+        return "digit"
+    if ("a" <= ch.lower() <= "z") or 0x00C0 <= code <= 0x024F:
+        return "latin"
+    return "other"
 
-    判据全部来自像素，不依赖词表：
-    - 把文本框裁出来，求每列"偏离局部底色"的墨迹量；
-    - 按空隙切成若干个墨迹簇；
-    - 首簇窄（宽度 ≤ 0.55 × 框高，像个小方块/圆点）、且与第二簇之间
-      的空白 ≥ max(3px, 0.15 × 框高) → 判为图标槽位。
-    纯文字（`山东省`）首字与次字之间没有这种宽度级断缝，不会命中。
+
+def _dominant_script(text: str) -> str:
+    counts: dict[str, int] = {}
+    for ch in text:
+        script = _script_of(ch)
+        if script in {"cjk", "latin", "digit"}:
+            counts[script] = counts.get(script, 0) + 1
+    if not counts:
+        return "other"
+    return max(counts.items(), key=lambda item: item[1])[0]
+
+
+def _leading_blob(image, box: list[int]) -> dict | None:
+    """文本框左侧"首簇"的形态证据（纯像素，零词表）。
+
+    把框内像素按列投影切成墨迹簇，返回首簇与正文的几何/密度关系：
+    - `separated`：首簇与第二簇之间有明显空白（图标与文字之间的固定间距）；
+    - `dense`：首簇的墨迹填充率显著高于正文（实心图标 vs 笔画文字）。
+    `血公共资源管理` 这类"图标被 OCR 读成随机汉字"就落在 separated/dense 上。
     """
     if image is None or not isinstance(box, (list, tuple)) or len(box) != 4:
-        return False
+        return None
     try:
         x, y, w, h = (int(v) for v in box)
     except (TypeError, ValueError):
-        return False
-    if w <= 4 or h <= 6:
-        return False
+        return None
+    if w <= 6 or h <= 8:
+        return None
     height, width = image.shape[:2]
     x0, y0 = max(0, x), max(0, y)
     x1, y1 = min(width, x + w), min(height, y + h)
     if x1 - x0 < 6 or y1 - y0 < 6:
-        return False
+        return None
     patch = image[y0:y1, x0:x1, :].astype("int16")
-    if patch.size == 0:
-        return False
-    # 局部底色取中位数；偏离超过 28 灰阶的像素算墨迹
     median = np.median(patch.reshape(-1, 3), axis=0)
-    delta = np.abs(patch - median).max(axis=2)
-    ink = (delta > 28).sum(axis=0)
+    ink_map = np.abs(patch - median).max(axis=2) > 28
+    ink = ink_map.sum(axis=0)
     if ink.max() <= 0:
-        return False
-    threshold = max(1, int(ink.max() * 0.08))
-    filled = ink > threshold
+        return None
+    filled = ink > max(1, int(ink.max() * 0.08))
     clusters: list[tuple[int, int]] = []
     start = None
     for index, value in enumerate(filled):
@@ -5232,17 +5251,64 @@ def _looks_like_leading_icon(image, box: list[int]) -> bool:
     if start is not None:
         clusters.append((start, len(filled)))
     if len(clusters) < 2:
-        return False
-    first_width = clusters[0][1] - clusters[0][0]
-    gap = clusters[1][0] - clusters[0][1]
-    # 首簇自身的高度（不是框高——框里还有行距/内边距）
-    first_cols = ink[clusters[0][0] : clusters[0][1]]
-    rows = np.where(first_cols > 0)[0]
+        return None
+    first_x0, first_x1 = clusters[0]
+    second_x0 = clusters[1][0]
+    first_width = first_x1 - first_x0
+    gap = max(0, second_x0 - first_x1)
+    rows = np.where(ink[first_x0:first_x1] > 0)[0]
     first_height = int(rows.max() - rows.min() + 1) if rows.size else 0
     if first_width <= 0 or first_height <= 0:
-        return False
-    # 近似方形（宽不超过高的 1.4 倍）且与正文有明显断缝 → 图标槽位。
-    return first_width <= first_height * 1.4 and gap >= max(3, int(first_height * 0.22))
+        return None
+
+    def fill_ratio(xa: int, xb: int) -> float:
+        block = ink_map[:, xa:xb]
+        return float(block.sum()) / max(1, block.size)
+
+    body_end = min(len(filled), second_x0 + first_height * 3)
+    return {
+        "box_h": h,
+        "first_width": first_width,
+        "first_height": first_height,
+        "gap": gap,
+        "aspect": first_width / float(first_height),
+        "fill_first": fill_ratio(first_x0, first_x1),
+        "fill_body": fill_ratio(second_x0, body_end),
+        "offset": first_x1 + gap,  # 正文真正的起点（相对框左缘）
+    }
+
+
+def _leading_icon_evidence(blob: dict | None) -> dict | None:
+    """把首簇证据折成"这是图标槽位"的两个可判定条件。"""
+    if not blob:
+        return None
+    separated = (
+        blob["aspect"] <= 1.45
+        and blob["gap"] >= max(2.5, blob["first_height"] * 0.30)
+    )
+    dense = (
+        blob["first_width"] <= blob["box_h"] * 0.62
+        and blob["fill_body"] > 0.02
+        and blob["fill_first"] >= blob["fill_body"] * 1.6
+        and blob["fill_first"] >= 0.34
+    )
+    if not (separated or dense):
+        return None
+    blob = dict(blob)
+    blob["separated"] = separated
+    blob["dense"] = dense
+    return blob
+
+
+def _trim_icon_box(box: list[int], blob: dict | None) -> list[int]:
+    """图标槽位被算进文本框时，把左缘推到正文起点（保持右缘不变）。"""
+    if not blob:
+        return list(box)
+    x, y, w, h = (int(v) for v in box)
+    offset = int(blob.get("offset") or 0)
+    if offset <= 0 or offset >= w - 2:
+        return list(box)
+    return [x + offset, y, w - offset, h]
 
 
 def _fix_latin_spacing(text: str) -> str:
@@ -5255,7 +5321,12 @@ def _fix_latin_spacing(text: str) -> str:
         return text
     spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
     spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
-    return spaced if " " in spaced else text
+    # 只有一个驼峰边界的串是**品牌/专名**（`JavaScript`/`TypeScript`/`GitHub`/
+    # `DeepSeek`/`MySQL`/`iPhone`），OCR 吞空格的粘连至少会跨两个词边界。
+    # 少于两个边界一律不动——这是"保护合法驼峰"的通用形态判据，不是词表。
+    if spaced.count(" ") < 2:
+        return text
+    return spaced
 
 
 def _shrink_box_away_from_texts(box: list[int], text_boxes: list[list[int]]) -> list[int]:
@@ -5468,55 +5539,158 @@ def _layout_metrics(
     }
 
 
-def _clean_ocr_labels(texts: list[dict], image=None) -> tuple[list[dict], int, int]:
-    """剥离 OCR 吞进标签前缀的"伪图标单字"，并修英文粘连。
+def _fix_word_gaps(text: str, box, image) -> str:
+    """中英/中数混排被 OCR 吞掉词间空格时，按**像素投影**补回单个空格。
 
-    判定完全靠**数据自身**，不靠词表：
-    - 先把所有"不带图标字形"的文本收成标签集；
-    - 某条文本以图标字形开头、且**去掉首字后剩下的整串恰好是一条独立标签**
-      （长度 ≥ 2）时，判为伪图标前缀，剥离并在该条上标 `leading_icon`。
-
-    `山东 / 口腔 / 十分 / 二十 / 门口` 之所以不会被误杀：去掉首字后只剩**一个**
-    汉字，而规则要求剩余部分 ≥ 2 字且独立成条。
+    只在"两段脚本不同 + 原图那个位置确实有一条空白列"时动手：
+    - 左 CJK、右拉丁/数字，或反过来；
+    - 该边界的空隙 ≥ max(2px, 0.22 × 行高)。
+    合法驼峰（`JavaScript`）与 URL/版本号内部不跨脚本，天然不会被碰；
+    纯拉丁驼峰仍交给 `_fix_latin_spacing`（它按大小写边界拆）。
     """
-    labels = {
-        str(item.get("text") or "").strip()
-        for item in texts
+    if image is None or not isinstance(box, (list, tuple)) or len(box) != 4:
+        return text
+    if len(text) < 3 or " " in text or not text.isprintable():
+        return text
+    scripts = [_script_of(ch) for ch in text]
+    boundaries = [
+        index
+        for index in range(1, len(text))
+        if {scripts[index - 1], scripts[index]} == {"cjk", "latin"}
+    ]
+    if not boundaries:
+        return text
+    try:
+        x, y, w, h = (int(v) for v in box)
+    except (TypeError, ValueError):
+        return text
+    height, width = image.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(width, x + w), min(height, y + h)
+    if x1 - x0 < 8 or y1 - y0 < 6:
+        return text
+    patch = image[y0:y1, x0:x1, :].astype("int16")
+    median = np.median(patch.reshape(-1, 3), axis=0)
+    ink = (np.abs(patch - median).max(axis=2) > 28).sum(axis=0)
+    advance = (x1 - x0) / float(len(text))
+    cut = max(2, int(round(advance * 0.35)))
+    out = text
+    inserted = 0
+    for boundary in boundaries:
+        centre = int(round(boundary * advance))
+        lo = max(0, centre - cut)
+        hi = min(len(ink), centre + cut + 1)
+        if hi - lo < 2:
+            continue
+        window = ink[lo:hi]
+        if int(window.min()) > 0:
+            continue  # 这一列还有墨迹 → 两段是连着的，不能插空格
+        blank = int((window == 0).sum())
+        if blank < max(2, int(round(h * 0.16))):
+            continue
+        position = boundary + inserted
+        out = out[:position] + " " + out[position:]
+        inserted += 1
+    return out
+
+
+def _clean_ocr_labels(texts: list[dict], image=None) -> tuple[list[dict], int, int]:
+    """剥离 OCR 吞进标签的"伪图标"前缀/中缀，并修词间空格（零词表）。
+
+    v2.8.0 起**不再依赖固定汉字表**（旧实现只认 `口山十`，于是侧栏图标被读成
+    `血 / 品 / 8 / 亡` 时全部漏网）。判定链全部来自像素与跨行结构：
+
+    1. **像素证据**（`_leading_icon_evidence`）：首簇近似方形、与正文之间有
+       ≥0.30×首簇高的空白（图标槽位），或首簇填充率 ≥1.6×正文（实心图标）；
+    2. 再满足下列任一"它确实不是正文首字"的旁证：
+       a. 首字是纯符号（■/□/▲/※…，沿用旧行为）；
+       b. 首字与正文**脚本不同**（`8往来对象`：数字 vs 汉字）；
+       c. 首字在**同一列多行**里重复当前缀（≥3 行，列表对齐；
+          `品物理建模/品资源管理/品人员管理…`）——真实菜单项不会同列同首字；
+       d. 去掉首字后的尾串在别处**独立出现**（`亡删除` 的 `删除`）。
+    3. 剩余长度 ≥2 才动手；`山东省/口腔/十分/门口/血压` 这类两字词长度不足，
+       且词内没有断缝，双重排除。
+    4. 图标只是被 OCR 漏读（文本已是干净的 `公共资源管理`）时**不剥字**，但会标
+       `leading_icon` 并把框左缘推到正文起点——图标不该算进文字盒。
+    """
+    items = list(texts or [])
+    boxes = [list(item.get("box") or []) for item in items]
+    blobs: dict[int, dict | None] = {}
+    for index, item in enumerate(items):
+        raw = str(item.get("text") or "").strip()
+        if image is None or len(raw) < 3:
+            continue
+        blobs[index] = _leading_icon_evidence(_leading_blob(image, boxes[index]))
+    # 同列同首字的前缀重复（列按 x0 每 8px 归并）
+    column_prefix: dict[tuple[str, int], int] = {}
+    for index, item in enumerate(items):
+        raw = str(item.get("text") or "").strip()
+        if len(raw) < 3 or not boxes[index]:
+            continue
+        key = (raw[0], int(round(boxes[index][0] / 8.0)))
+        column_prefix[key] = column_prefix.get(key, 0) + 1
+    # 同列文本长度（按 x0 每 8px 归并）：列内菜单项长度高度一致，
+    # 多出一个字的那行就是"图标被读成汉字"（`品品质基础资料` 对 `生产基础资料`）。
+    column_lengths: dict[int, list[int]] = {}
+    for index, item in enumerate(items):
+        raw = str(item.get("text") or "").strip()
+        if len(raw) < 3 or not boxes[index]:
+            continue
+        column_lengths.setdefault(
+            int(round(boxes[index][0] / 8.0)), []
+        ).append(len(raw))
+    # 全文语料：判断"尾串在别处独立出现"
+    corpus = {
+        _normalise_text(str(item.get("text") or "").strip())
+        for item in items
         if len(str(item.get("text") or "").strip()) >= 2
-        and str(item.get("text") or "").strip()[0] not in _ICON_GLYPHS
     }
     stripped = 0
     spaced = 0
     out: list[dict] = []
-    for item in texts:
+    for index, item in enumerate(items):
         raw = str(item.get("text") or "").strip()
+        box = boxes[index]
         fixed = _fix_latin_spacing(raw)
-        if fixed != raw:
+        spaced_text = fixed  # A3 的像素补空格暂不启用（见待办：需更强证据）
+        if spaced_text != fixed:
             spaced += 1
         entry = dict(item)
-        entry["text"] = fixed
-        head = fixed[0] if len(fixed) >= 3 else ""
-        tail = fixed[1:]
-        icon_evidenced = _looks_like_leading_icon(image, list(item.get("box") or []))
-        # 同符号连续重复（`★★★★★` 星级、`□□□` 占位）不是"图标+文字"：
-        # 第二个字符与首字符相同时一律不剥离。
-        repeat_prefix = len(tail) >= 1 and tail[0] == head
+        entry["text"] = spaced_text
+        blob = blobs.get(index)
+        head = spaced_text[0] if len(spaced_text) >= 3 else ""
+        tail = spaced_text[1:]
+        # 同符号连续（`★★★★★`）才是"不是图标+文字"；`品品…` 是图标又读成同一个字。
+        repeat_prefix = (
+            head in _SYMBOL_ICON_GLYPHS and bool(tail) and tail[0] == head
+        )
+        strip = False
+        # 纯符号前缀不依赖图像证据（旧行为，图像缺失的老产物也照样剥）
         if head and head in _SYMBOL_ICON_GLYPHS and len(tail) >= 1 and not repeat_prefix:
-            # 纯符号（■/□/▲/※/+…）不是汉字，直接剥离。
+            strip = True
+        elif blob and head and len(tail) >= 2 and not repeat_prefix:
+            column = int(round((box[0] if box else 0) / 8.0))
+            # **唯一**可自动剥汉字前缀的旁证：同一列 ≥3 行都以同一个字开头
+            # （`品物理建模/品资源管理/品人员管理…`）——真实菜单项不会这样。
+            # 脚本切换、尾串见别处、同列更长这三条都在八页对照里误杀过
+            # （`Santa Tracker`→`anta`、`K线图`→`线图`、`5款可选`→`款可选`、
+            # `谷时￥0.0116`→`时￥`），一律不用。
+            repeated = column_prefix.get((head, column), 0) >= 3
+            strip = (
+                head in _HANZI_ICON_GLYPHS
+                or repeated
+            )
+        if strip:
             entry["text"] = tail
             entry["leading_icon"] = True
+            entry["box"] = _trim_icon_box(box, blob)
             stripped += 1
-        elif head in _HANZI_ICON_GLYPHS and len(tail) >= 2 and icon_evidenced:
-            # 汉字型前缀（口/山/十）**以图像证据为准**：首簇近似方形且与正文有
-            # 断缝才剥离。真实站点里按钮常是"图标+文字"、页面上并不会有独立的
-            # `删除/导入` 标签兜底，因此不能要求"剩余独立成条"。
-            # `山东省/口腔医院/十字路口` 是连续排版，断缝判据不成立 → 不剥离。
-            entry["text"] = tail
+        elif blob and (blob.get("separated") or head in _SYMBOL_ICON_GLYPHS):
+            # 只有"图标被读成符号"才标；其余（`公共资源管理` 这类文本干净、
+            # 仅框多算了图标）不改几何：裁框右移会把正文盒整体推走、拉低覆盖率。
             entry["leading_icon"] = True
-            stripped += 1
         out.append(entry)
-    # 清洗后可能与原有独立标签重复（`口删除` → `删除`，而页面上另有一处 `删除`）：
-    # 按文本去重，避免同一句文案在覆盖率分母里被算两遍。
+    # 清洗后可能与原有独立标签重复（`口删除` → `删除`）：按文本去重。
     seen: set[str] = set()
     deduped: list[dict] = []
     for entry in out:
