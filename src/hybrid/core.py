@@ -2448,6 +2448,31 @@ def build_grounding_pack(
     # OCR 脏字清洗：伪图标前缀（`口删除`/`山导入`）剥离，英文粘连补齐空格。
     # 必须在 `_outline_texts` / 覆盖率分母之前做——否则门禁会逼着模型照抄脏字。
     texts, pseudo_icons_stripped, latin_space_fixed = _clean_ocr_labels(texts, image)
+    # v2.8.0 上游感知：列几何不变量 + 2× 局部放大复检 OCR（零 LLM、零词表）。
+    # 只有"复检结果与原文本严格一致/互为后缀"时才动手，任何拿不准的都保持原样。
+    from src.app.services.structure.image_contract import extract_ocr_observations
+    from src.hybrid import perception_repair as _repair
+
+    def _ocr_recheck(path: str) -> list[dict]:
+        return extract_ocr_observations(path)
+
+    icon_slot_fixed = _repair.repair_icon_slots(
+        texts,
+        image,
+        recheck=_ocr_recheck,
+        evidence=_leading_icon_evidence,
+        blob_of=_leading_blob,
+    )
+    recovered_cells: list[list[int]] = []
+    cells_recovered = _repair.repair_missing_cells(
+        texts, image, recheck=_ocr_recheck, recovered_boxes=recovered_cells
+    )
+    interior_icons_fixed = _repair.strip_interior_icons(
+        texts, image, recheck=_ocr_recheck
+    )
+    word_gaps_fixed = _repair.repair_word_gaps(texts, image, recheck=_ocr_recheck)
+    if icon_slot_fixed or cells_recovered:
+        texts = _reading_order(texts)
     # 逐条坐标只落在 ocr_truth.json（内部核对/覆盖率用），**永不进 pack**。
     (out_dir / "ocr_truth.json").write_text(
         json.dumps(texts, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
@@ -2580,6 +2605,10 @@ def build_grounding_pack(
         profile=profile,
     )
     assets = media_assets + ([logo_record] if logo_record else []) + crop_records
+    # 补回文字的格子上那几块图标切片要驳回：同一片像素不能既当图又当字。
+    cell_duplicate_assets = 0
+    if recovered_cells:
+        cell_duplicate_assets = _repair.drop_cell_duplicate_assets(assets, recovered_cells)
     # 已烘焙进 crop 的短标签（`热门` / `涨薪` / `免费发布`）不能再出现在文案清单里：
     # 模型只会照着清单逐字排，清单一撤它就不会叠第二枚。
     baked_counts: dict[str, int] = {}
@@ -2686,6 +2715,12 @@ def build_grounding_pack(
             "layout_metrics": _layout_metrics(texts, image, canvas, image_asset_boxes),
             "pseudo_icons_stripped": int(pseudo_icons_stripped),
             "latin_space_fixed": int(latin_space_fixed),
+            # v2.8.0 复检链路：每一项都是"复检与原文本一致才算数"的确定性修复
+            "icon_slot_fixed": int(icon_slot_fixed),
+            "cells_recovered": int(cells_recovered),
+            "interior_icons_fixed": int(interior_icons_fixed),
+            "word_gaps_fixed": int(word_gaps_fixed),
+            "cell_duplicate_assets": int(cell_duplicate_assets),
             "sidebar_rows_pixel": int(pixel_sidebar_rows),
             # 这句是给验收的人看的：v2 的提示词里没有逐条像素坐标。
             "coordinates_in_prompt": False,
@@ -5683,6 +5718,7 @@ def _clean_ocr_labels(texts: list[dict], image=None) -> tuple[list[dict], int, i
         if strip:
             entry["text"] = tail
             entry["leading_icon"] = True
+            entry["prefix_stripped"] = True
             entry["box"] = _trim_icon_box(box, blob)
             stripped += 1
         elif blob and (blob.get("separated") or head in _SYMBOL_ICON_GLYPHS):
