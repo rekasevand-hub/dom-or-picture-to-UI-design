@@ -1056,6 +1056,13 @@ class FigmaBridgeAdapter(PrototypeAdapter):
         self, spec: dict[str, Any], parent_id: str | None = None
     ) -> str | None:
         params = _with_parent(spec, parent_id)
+        # 字形投影在 IR 里叫 `textShadows`（与盒子的 `shadows` 分开存，免得被
+        # `_text_paint_style` 当容器阴影剥掉）。插件的 `createText` 只认 `shadows`
+        # 这一个 effects 入口，所以**到这里合并**：并上去、把 `textShadows` 摘掉，
+        # 老插件（只读 shadows）与新插件（会再并一次 textShadows）都只画一遍。
+        text_shadows = params.pop("textShadows", None)
+        if text_shadows:
+            params["shadows"] = [*text_shadows, *(params.get("shadows") or [])]
         # A node that carries one line of words must stay one line.  Figma wraps
         # any text whose box is narrower than its own font metrics, which turns
         # a measured single line into two lines drawn inside a one-line-tall box

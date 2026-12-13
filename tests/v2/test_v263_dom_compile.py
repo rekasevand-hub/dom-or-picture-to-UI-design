@@ -153,17 +153,21 @@ def test_same_size_same_color_runs_do_not_split():
     assert elements[0].get("richRuns")
 
 
-def test_same_size_different_color_runs_split():
-    """v2.6.4：同字号但异色（行内蓝链）也要拆——插件会整段覆写 fills。"""
+def test_same_size_different_color_runs_stay_one_node():
+    """v2.7.0 起回归原生富文本：同字号异色（行内蓝链）不再拆节点。
+
+    v2.6.4 之所以要拆，是因为插件写完 range 样式后又整段覆写 `text.fills`；v2.7.0
+    把整段基础色挪到 range 之前、`characters` 也提前落地，异色就能在**同一个文本
+    节点**里用 per-range fills 表达——不再有拆段边界的字符轻碰（`Champion,Gavin`）。
+    """
     element = _mixed_element()
     for run in element["richRuns"]:
         run["style"]["fontSize"] = "14px"
         run["style"]["fontWeight"] = "400"
     elements, count = _split_mixed_inline_runs([element])
-    assert count == 1
-    assert len(elements) == 2
-    assert elements[1]["style"]["textColor"] == "#f15a05"
-    assert elements[1]["text"] == "售42.99万起 2027款岚图泰山上市"
+    assert count == 0 and len(elements) == 1
+    assert elements[0]["richRuns"][1]["style"]["textColor"] == "rgb(241, 90, 5)"
+    assert elements[0]["richRuns"]
 
 
 def test_runs_without_measured_box_do_not_split():

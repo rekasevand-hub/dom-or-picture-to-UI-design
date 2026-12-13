@@ -462,7 +462,7 @@ def _node(
         # 图标），两端都无法原生重建——记一笔"故意的降级"，别让它从账本里消失。
         # 具体成因留在 element.rasterizedFrom 上（css-transform / css-effect / inline-svg）。
         required.add("css-effect-rasterized")
-    if style.get("shadows"):
+    if style.get("shadows") or style.get("textShadows"):
         required.add("shadow")
     if (
         isinstance(style.get("gradient"), Mapping)

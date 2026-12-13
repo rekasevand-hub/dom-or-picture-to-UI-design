@@ -822,19 +822,12 @@ def _split_mixed_inline_runs(elements: list[dict]) -> tuple[list[dict], int]:
         if 0.0 in sizes:
             kept.append(el)
             continue
-        # v2.6.4：判据从"异字号"扩到"同字号异色/异字重/异下划线"。桥接插件在写完
-        # range 样式后用元素基础色整段覆写 `text.fills`，所以同一节点里的蓝链永远
-        # 压不住（t9 公告区 837 个蓝色像素全丢）；一段一个节点是唯一不改插件的路。
-        signatures = {
-            (
-                round(_run_font_size(style), 2),
-                str(style.get("textColor") or "").lower(),
-                _weight_signature(style),
-                "u" in str(style.get("textDecoration") or "").lower(),
-            )
-            for style in styles
-        }
-        if len(signatures) < 2:
+        # v2.7.0：桥接插件已修好落色顺序（整段基础 `fills` 在 range 样式**之前**，
+        # `characters` 也在之前落地），异色/异字重/异下划线现在由**同一个文本节点**的
+        # per-range 样式直接表达。只有**异字号**还必须拆：段与段的基线要走各自的
+        # em 框（同一节点里 Figma 用统一基线，混字号会有一个压歪），而且拆段边界
+        # 的字符轻碰（`Champion,Gavin`）只在异字号段落里不可避。
+        if len(sizes) < 2:
             kept.append(el)
             continue
         baseline_y = 0.0
@@ -1875,6 +1868,9 @@ def build_direct_design(
             "fontWeightValue",
             "fontFamilyRequested",
             "fontFamilyResolution",
+            # 字形投影与盒子投影分开走：文本自带底色时盒子投影会被剥给容器底色层，
+            # 字形投影必须跟着 TEXT 节点（t8 热榜 1/2/3 名 `-4px 0 #ffd8b3`）。
+            "textShadows",
         ):
             if style.get(key):
                 out_style[key] = style[key]

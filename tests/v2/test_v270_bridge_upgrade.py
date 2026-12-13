@@ -59,15 +59,16 @@ def test_outset_shadow_dict_has_no_inset_key():
     ]
 
 
-def test_text_shadow_lands_in_style_shadows():
-    """`text-shadow` 与 `box-shadow` 同一套解析，落进同一条 effects 列表。"""
+def test_text_shadow_lands_in_its_own_channel():
+    """`text-shadow` 走 `textShadows`：与盒子投影分开，才不会被 `_text_paint_style` 剥掉。"""
     style = build_style(
         textShadow="-4px 0px 0px rgb(255, 216, 179)",
         color="rgb(255, 255, 255)",
         fontSize="14px",
     )
 
-    assert style["shadows"] == [
+    assert "shadows" not in style
+    assert style["textShadows"] == [
         {
             "dx": -4.0,
             "dy": 0.0,
@@ -79,15 +80,15 @@ def test_text_shadow_lands_in_style_shadows():
     ]
 
 
-def test_box_and_text_shadow_merge_in_order():
+def test_box_and_text_shadow_are_kept_apart():
     style = build_style(
         boxShadow="rgba(0, 0, 0, 0.2) 0px 1px 2px 0px",
         textShadow="0px 0px 2px rgba(0, 0, 0, 0.5)",
     )
 
-    assert len(style["shadows"]) == 2
-    assert style["shadows"][0]["blur"] == 2 and "inset" not in style["shadows"][0]
-    assert style["shadows"][1]["blur"] == 2
+    assert len(style["shadows"]) == 1 and "inset" not in style["shadows"][0]
+    assert style["shadows"][0]["dy"] == 1
+    assert len(style["textShadows"]) == 1 and style["textShadows"][0]["blur"] == 2
 
 
 # ── ② 裁剪框带投影 ──────────────────────────────────────────────────────
@@ -136,37 +137,52 @@ def _dom(tag, pidx, x, y, w, h, **extra):
 
 
 def _header_case(fill: str = "#1a1917"):
-    """body > header(fill) > div > 两个 span：header 只有 1 个成员，成不了帧。"""
+    """page(div, 白底) > header(fill) > div > 两个 span。
+
+    header 自己画底、却只有 1 个成员（div 成了帧），所以它成不了帧；真实 t10 2544px
+    的 `.site-header` 就是这个形状（1600px 因为多一条 1px 分隔线凑够两个成员才成帧）。
+    """
     dom = [
         _dom("body", None, 0, 0, 1000, 800),
-        _dom("header", 0, 0, 0, 1000, 80),
-        _dom("div", 1, 10, 0, 980, 70),
-        _dom("span", 2, 10, 10, 100, 20),
-        _dom("span", 2, 200, 10, 100, 20),
+        _dom("div", 0, 0, 0, 1000, 800),
+        _dom("header", 1, 0, 0, 1000, 80),
+        _dom("div", 2, 10, 0, 980, 70),
+        _dom("span", 3, 10, 10, 100, 20),
+        _dom("span", 3, 200, 10, 100, 20),
     ]
     elements = [
+        {"id": "P", "type": "container", "x": 0, "y": 0, "width": 1000,
+         "height": 800, "text": "", "zIndex": 0, "domIndex": 1,
+         "style": {"fillColor": "#ffffff"}},
         {"id": "H", "type": "container", "x": 0, "y": 0, "width": 1000,
-         "height": 80, "text": "", "zIndex": 0, "domIndex": 1,
+         "height": 80, "text": "", "zIndex": 0, "domIndex": 2,
          "style": {"fillColor": fill}},
         {"id": "D", "type": "container", "x": 10, "y": 0, "width": 980,
-         "height": 70, "text": "", "zIndex": 0, "domIndex": 2,
+         "height": 70, "text": "", "zIndex": 0, "domIndex": 3,
          "style": {"fillColor": "transparent"}},
         {"id": "T1", "type": "text", "x": 10, "y": 10, "width": 100, "height": 20,
-         "text": "ACCTOKEN", "zIndex": 0, "domIndex": 3,
+         "text": "ACCTOKEN", "zIndex": 0, "domIndex": 4,
          "style": {"textColor": "#ffffff", "fontSize": 14}},
         {"id": "T2", "type": "text", "x": 200, "y": 10, "width": 100, "height": 20,
-         "text": "模型广场", "zIndex": 0, "domIndex": 4,
+         "text": "模型广场", "zIndex": 0, "domIndex": 5,
          "style": {"textColor": "#ffffff", "fontSize": 14}},
     ]
     return elements, dom
 
 
 def test_painted_container_paints_before_its_content():
+    """容器自己画底、又只有 1 个成员：必须进父级成员表，且排在内容之前。
+
+    反例（v2.7.0 第一版）：把它的 `paintDepth` 钉成 0 —— 会顶到页面白底之前，
+    p5 整条顶栏反被白底盖掉（w15 −13.83）。所以这里只判笔序、明确不许改深度。
+    """
     elements, dom = _header_case()
     build_layout_plan(elements, dom)
 
     header = next(el for el in elements if el["id"] == "H")
-    assert header.get("paintDepth") == 0
+    page = next(el for el in elements if el["id"] == "P")
+    assert "paintDepth" not in header
+    assert [c.get("id") for c in (page.get("layoutChildren") or [])][0] == "H"
 
     order = [el["id"] for _index, el in paint_order(elements)]
     assert order.index("H") < order.index("D")
@@ -178,8 +194,9 @@ def test_transparent_wrapper_keeps_old_order():
     elements, dom = _header_case(fill="transparent")
     build_layout_plan(elements, dom)
 
-    header = next(el for el in elements if el["id"] == "H")
-    assert "paintDepth" not in header
+    page = next(el for el in elements if el["id"] == "P")
+    page_children = [c.get("id") for c in (page.get("layoutChildren") or [])]
+    assert "H" not in page_children, "透明壳不该被当成成员（老产物逐字节不变）"
 
 
 # ── ④ 行内 <a> 的字进 textLines ─────────────────────────────────────────

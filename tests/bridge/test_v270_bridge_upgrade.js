@@ -178,7 +178,7 @@ async function main() {
     fontFamily: "Arial",
     fontSize: 14,
     textColor: "#333333",
-    shadows: [{ dx: -4, dy: 0, blur: 0, spread: 0, color: "#ffd8b3", alpha: 1 }],
+    textShadows: [{ dx: -4, dy: 0, blur: 0, spread: 0, color: "#ffd8b3", alpha: 1 }],
     x: 0, y: 0, width: 300, height: 40,
   });
   const baseIndex = events.findIndex((event) => event[0] === "fills");

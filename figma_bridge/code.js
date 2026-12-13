@@ -909,9 +909,12 @@ async function createText(params) {
   }
   applyLetterSpacing(text, params);
   applyTextDecoration(text, params);
-  // 字形投影（`text-shadow`，t8 热榜 1/2/3 名 `-4px 0 #ffd8b3`）：TEXT 节点支持 effects，
-  // 与盒子投影共用同一份解析结果（同一条 `shadows` 列表）。无阴影时是空操作。
-  applyEffects(text, params);
+  // 字形投影（`text-shadow`，t8 热榜 1/2/3 名 `-4px 0 #ffd8b3`）：TEXT 节点支持 effects。
+  // 与盒子投影分开传（`textShadows`）：文本自带底色时盒子的 `shadows` 会被剥给底色层，
+  // 字形投影必须留在这里。无阴影时是空操作。
+  applyEffects(text, {
+    shadows: [].concat(params.textShadows || [], params.shadows || []),
+  });
   // 先挂树再定位：x/y 是相对父级的坐标，appendChild 不会保留绝对位置，
   // 先 append 才不会在非原点父级下跳位。
   appendToParent(text, params);

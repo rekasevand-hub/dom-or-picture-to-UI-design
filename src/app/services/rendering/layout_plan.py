@@ -240,20 +240,21 @@ def _paints_pixels(el: dict) -> bool:
 
 
 def _claim_painted_box(dom_index: int, box: int | None, items, geom, elements) -> list:
-    """不成帧的**画像素**容器：把自己当成第一个成员交给父级，并钉住 `paintDepth = 0`。
+    """不成帧的**画像素**容器：把自己当成第一个成员交给父级。
 
     平铺绘制序按"被覆盖得越多越晚画"排（`adapter_base._flat_paint_order`）。容器天然被
-    自己的子内容覆盖，于是它的底色会被排到子内容**之后** —— t10 2544px `.site-header`
-    整条顶栏被自己的 `#1a1917` 盖死，而 1600px 因为恰好多一条 1px 分隔线凑够两个成员
-    成了帧、反而正常。两个口径都通用：容器不是帧时，它仍然是父级的一笔"底"。
-    透明壳不进来（本来就不落笔，笔序无从谈起），老产物里的大多数容器因此逐字节不变。
+    自己的子内容覆盖，而它又常常只是父级 Frame 的一个"没进成员表"的孤儿 —— 一旦父级
+    成了帧，它会被排到整组**之后**，底色压在自己内容上面（t10 2544px `.site-header`
+    整条被自己的 `#1a1917` 盖死；1600px 因为恰好多一条 1px 分隔线凑够两个成员成了帧，
+    反而正常）。让它进父级的成员表即可：帧批次里它按绘制序排在内容之前。
+    **不改 `paintDepth`**：那会把容器顶到页面白底之前，整条顶栏反被白底盖掉（p5 实测
+    −13.83）。透明壳不进来（本来就不落笔，笔序无从谈起）。
     """
     pairs = list(zip(items, geom))
     if box is None or not pairs:
         return pairs
     if not _paints_pixels(elements[box]):
         return pairs
-    elements[box]["paintDepth"] = 0
     return [((dom_index, ("e", box)), dom_index), *pairs]
 
 

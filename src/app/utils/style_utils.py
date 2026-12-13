@@ -712,12 +712,15 @@ def build_style(
     if ff:
         style["fontFamily"] = ff
     shadows = parse_box_shadow(boxShadow)
-    # `text-shadow` 与 `box-shadow` 是同一套 (dx,dy,blur,color) 语义，落成同一条
-    # effects 列表：文本节点由 createText 画成字形投影（t8 热榜 `-4px 0 #ffd8b3`），
-    # 盒子节点本来就只取 box-shadow。两者互斥出现，不会叠出双份。
-    shadows.extend(parse_box_shadow(textShadow))
     if shadows:
         style["shadows"] = shadows
+    # `text-shadow` 与 `box-shadow` 是同一套 (dx,dy,blur,color) 解析，但**话事权不同**：
+    # 前者画在字形上（随 TEXT 节点），后者画在盒子上（随矩形/容器）。必须分开存 ——
+    # 文本元素自带底色时 `_text_paint_style` 会把盒子投影剥给容器，若两者混在
+    # `shadows` 里，字形投影会被一起剥掉（t8 热榜 1/2/3 名就丢在这条路上）。
+    text_shadows = parse_box_shadow(textShadow)
+    if text_shadows:
+        style["textShadows"] = text_shadows
     radius = parse_border_radius(borderRadius, box)
     if radius:
         radius_value = radius[0]
