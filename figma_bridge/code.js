@@ -408,13 +408,16 @@ function applyOpacity(node, params) {
   }
 }
 
-// 盒子投影（computed box-shadow 解析结果）：antd 固定列滚动阴影、卡片/菜单投影。
+// 盒子/字形投影（computed box-shadow / text-shadow 解析结果）：antd 固定列滚动阴影、
+// 卡片/菜单投影、热榜排名的橙色字形投影。
+// `inset: true` 的层是**内阴影**（CSS 画在盒子内侧），Figma 对应 INNER_SHADOW；
+// 旧实现把它当 DROP_SHADOW 画到盒子外面，t10 `议价` 徽章的双重内框因此整片错位。
 function applyEffects(node, params) {
   if (!params.shadows || !params.shadows.length || !("effects" in node)) return;
   node.effects = params.shadows.map((s) => {
     const rgb = hexToRgb(s.color) || { r: 0, g: 0, b: 0 };
     return {
-      type: "DROP_SHADOW",
+      type: s.inset ? "INNER_SHADOW" : "DROP_SHADOW",
       color: { r: rgb.r, g: rgb.g, b: rgb.b, a: s.alpha === undefined ? 1 : s.alpha },
       offset: { x: s.dx || 0, y: s.dy || 0 },
       radius: s.blur || 0,
@@ -496,6 +499,12 @@ async function createFrame(params) {
     // 这个容器整体当 Auto Layout Frame 用：底色/描边/圆角/投影都画在 Frame 自身上
     // （fills 已按上面那条路设好；没有 fillColor 时 applyStyle 不碰 fills）。
     applyStyle(frame, params);
+  } else {
+    // 裁剪容器（`clipsContent`）自身的投影必须画在**它身上**：负载元素在它内部，
+    // 内层节点投出的阴影会被自己的裁剪框切掉，卡片底影整条消失（t7 `b→f` 差 0.07）。
+    // Frame 的 effects 不受自身 clipsContent 影响，画在这里才落得出去。
+    // 无 shadows 时是空操作，老产物不变。
+    applyEffects(frame, params);
   }
   appendToParent(frame, params);
   applyPluginData(frame, params);
@@ -587,13 +596,13 @@ const WEIGHT_LADDER = [
   { w: 100, names: ["Thin", "Hairline"] },
   { w: 200, names: ["Extra Light", "ExtraLight", "Ultra Light", "UltraLight"] },
   { w: 300, names: ["Light"] },
-  { w: 350, names: ["Semilight", "Semi Light", "DemiLight"] },
+  { w: 350, names: ["Semilight", "Semi Light", "DemiLight", "Demi Light"] },
   { w: 400, names: ["Regular", "Normal", "Book", "Roman"] },
   { w: 500, names: ["Medium"] },
   { w: 600, names: ["Semi Bold", "SemiBold", "Demi Bold", "DemiBold"] },
   { w: 700, names: ["Bold"] },
   { w: 800, names: ["Extra Bold", "ExtraBold", "Ultra Bold", "UltraBold"] },
-  { w: 900, names: ["Black", "Heavy"] },
+  { w: 900, names: ["Black", "Heavy", "Ultra Black", "UltraBlack", "Extra Black", "ExtraBlack"] },
 ];
 
 // computed style 的字重可能是 "bold" / "normal" / "700" / 700，先归一成数值。
@@ -608,18 +617,28 @@ function normalizeWeight(fontWeight) {
   return isNaN(num) ? null : num;
 }
 
-// 目标字重 → 依次尝试的样式名，按与目标的距离从近到远（与 CSS 的字体匹配同向：
-// 600 在只有 Regular/Bold 的族里应落到 Bold，而不是 Regular）。
 function fontStyleIsItalic(fontStyle) {
   const raw = String(fontStyle || "").trim().toLowerCase();
   return raw === "italic" || raw === "oblique";
 }
 
+// 目标字重 → 依次尝试的样式名，按与目标的距离从近到远。**同距时的方向**是这里唯一的
+// 判断：可变字体把 650/750 这类中间值当作真值用，静态 face 只有 100 的台阶，等距一对
+// （650 对 600/700、750 对 700/800）必须选对方向，否则整站字重会偏好一档：
+//   - 目标 ≥700（标题/价格这类"粗端"）：等距往**更粗**取（750 → Extra Bold，
+//     而不是压回 Bold；Black 真有就命中 Black）。
+//   - 目标 <700（正文）：等距往**更细**取（650 → Semi Bold，而不是整段加粗）。
+// 这条只在"等距"时生效，700/600/400 这些整数目标的行为与旧实现逐位相同（熟图零漂移）。
 function styleCandidates(fontWeight, fontStyle) {
   const want = normalizeWeight(fontWeight);
   const base = want === null ? ["Regular", "Bold"] : (() => {
-    const ordered = WEIGHT_LADDER.slice().sort(
-      (a, b) => Math.abs(a.w - want) - Math.abs(b.w - want));
+    const boldEnd = want >= 700;
+    const ordered = WEIGHT_LADDER.slice().sort((a, b) => {
+      const da = Math.abs(a.w - want);
+      const db = Math.abs(b.w - want);
+      if (da !== db) return da - db;
+      return boldEnd ? b.w - a.w : a.w - b.w;
+    });
     const out = [];
     const addStyle = (name) => {
       for (const candidate of [
@@ -837,6 +856,20 @@ async function createText(params) {
   text.fontName = resolvedFont;
   text.characters = params.text || "";
   text.fontSize = params.fontSize || 16;
+  // 整段基础色**必须先落**，再逐段 setRangeFills：Figma 的 `text.fills` 是整段覆写，
+  // 写在 richRuns 之后会把每一段的颜色一键抹平（t9 公告区蓝链、t8 橙色价格段全变黑，
+  // 以前只能让 Python 侧把段落拆成独立文本节点绕开，拆出来的边界还会互相轻碰）。
+  const textColor = hexToRgb(params.textColor);
+  if (textColor) {
+    text.fills = [{ type: "SOLID", color: textColor }];
+  }
+  // 折行文本的**最终字符**要在这里先落地：断点由 IR 折好、`richRuns` 偏移也已按折后
+  // 串平移过（v2.6.4）。晚一步再写 characters 会把上面逐段落的颜色/字号整段抹掉，
+  // 多行富文本就只能退化成"单色一整段"。
+  const lines = params.lines;
+  if (lines && lines.length > 0) {
+    text.characters = lines.join("\n");
+  }
   const richRuns = Array.isArray(params.richRuns) ? params.richRuns : [];
   for (const run of richRuns) {
     const start = Math.max(0, Math.min(text.characters.length, Number(run.start) || 0));
@@ -876,10 +909,9 @@ async function createText(params) {
   }
   applyLetterSpacing(text, params);
   applyTextDecoration(text, params);
-  const textColor = hexToRgb(params.textColor);
-  if (textColor) {
-    text.fills = [{ type: "SOLID", color: textColor }];
-  }
+  // 字形投影（`text-shadow`，t8 热榜 1/2/3 名 `-4px 0 #ffd8b3`）：TEXT 节点支持 effects，
+  // 与盒子投影共用同一份解析结果（同一条 `shadows` 列表）。无阴影时是空操作。
+  applyEffects(text, params);
   // 先挂树再定位：x/y 是相对父级的坐标，appendChild 不会保留绝对位置，
   // 先 append 才不会在非原点父级下跳位。
   appendToParent(text, params);
@@ -908,13 +940,12 @@ async function createText(params) {
       text.textAutoResize = "WIDTH_AND_HEIGHT";
     } catch (err) {}
   }
-  const lines = params.lines;
   if (lines && lines.length > 0) {
     // 折行文本：断点已经由 IR（text_wrap）按估算字宽算好，这里只负责落地。
     // 单行截断也必须使用 lines[0]；否则完整原文会覆盖 Python 侧刚补上的省略号。
     // 显式换行 + 固定宽度 + 禁用 auto-resize：Figma 若再按真实字宽自动换行，
     // 会多折出一行把盒子撑破（估算再准也不敢保证与真实字体度量逐字一致）。
-    text.characters = lines.join("\n");
+    // （characters 已在写 richRuns 之前设成折后串，这里只做盒与落点。）
     const boxWidth = params.width || text.width;
     try {
       // Browser-measured line breaks are authoritative. HEIGHT lets Figma wrap
@@ -2935,7 +2966,7 @@ function readNodeTree(node, depth) {
 // 回读真实节点树：Smoke B 用它验证写入后的属性，而不是只看导出 PNG。
 // 参数：{ nodeId?, depth? }；省略 nodeId 时回读当前页。
 // 构建标记：验证插件加载的是哪一份 bundle（调试期用，回读里原样带出）
-const BRIDGE_BUILD = "2026-12-01-v201-baseline";
+const BRIDGE_BUILD = "2026-12-13-v270-bridge-upgrade";
 
 function getNodeTree(params) {
   const nodeId = params && params.nodeId;

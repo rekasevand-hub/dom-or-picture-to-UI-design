@@ -128,8 +128,14 @@ def test_text_render_spec_skips_multiline_without_baseline() -> None:
 
 
 def test_bridge_build_bumped_for_baseline_release() -> None:
+    """build 号必须随每次插件改动递进：探针靠它确认设计师真的重载了插件。
+
+    只钉"格式 + 不等于上一版"，具体日期由当轮改动负责（否则每版都要改这条单测，
+    而改单测又会盖掉"忘了改 build 号"这个真正的护栏作用）。
+    """
     source = Path("figma_bridge/code.js").read_text(encoding="utf-8")
-    assert 'BRIDGE_BUILD = "2026-12-01-v201-baseline"' in source
+    assert 'BRIDGE_BUILD = "2026-12-13-v270-bridge-upgrade"' in source
+    assert 'BRIDGE_BUILD = "2026-12-01-v201-baseline"' not in source
 
 
 def test_audit_splits_empty_and_zero_width_text() -> None:

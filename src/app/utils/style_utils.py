@@ -254,15 +254,17 @@ def parse_box_shadow(value) -> list[dict]:
     那几条 2~4px 渐变竖线在直出稿里没有。输出端据此绘制：SVG 用 rect + feGaussianBlur，
     Figma 用 DROP_SHADOW 效果。
 
-    内阴影（inset）需要反向裁剪，输出端不表达，直接跳过；模糊与扩散都为 0 且没有偏移
-    的层完全被自身盖住，也跳过。返回 [{"dx","dy","blur","spread","color","alpha"}...]。
+    内阴影（`inset`）在 v2.7.0 起**保留**并打 `inset: True`：Figma 侧映射成
+    `INNER_SHADOW`（t10 `议价` 徽章的双重内框就靠它），SVG 侧仍按不支持跳过。
+    非内阴影的字典**不多写** `inset` 键，老产物逐字节不变。
+    模糊与扩散都为 0 且没有偏移的层完全被自身盖住，也跳过。
+    返回 [{"dx","dy","blur","spread","color","alpha"[,"inset"]}...]。
     """
     if not value:
         return []
     shadows: list[dict] = []
     for layer in _split_shadow_layers(str(value)):
-        if "inset" in layer.lower():
-            continue
+        inset = "inset" in layer.lower().split()
         color, rest = None, layer
         m = _SHADOW_FUNC_RE.search(layer) or _SHADOW_HEX_RE.search(layer)
         if m:
@@ -286,6 +288,7 @@ def parse_box_shadow(value) -> list[dict]:
                 "spread": round(spread, 2),
                 "color": hex_color,
                 "alpha": round(alpha, 3),
+                **({"inset": True} if inset else {}),
             }
         )
         if len(shadows) >= tuning.MAX_SHADOWS:
@@ -643,6 +646,7 @@ def build_style(
     borderWidth=None,
     fontFamily=None,
     boxShadow=None,
+    textShadow=None,
     letterSpacing=None,
     opacity=None,
     lineHeight=None,
@@ -708,6 +712,10 @@ def build_style(
     if ff:
         style["fontFamily"] = ff
     shadows = parse_box_shadow(boxShadow)
+    # `text-shadow` 与 `box-shadow` 是同一套 (dx,dy,blur,color) 语义，落成同一条
+    # effects 列表：文本节点由 createText 画成字形投影（t8 热榜 `-4px 0 #ffd8b3`），
+    # 盒子节点本来就只取 box-shadow。两者互斥出现，不会叠出双份。
+    shadows.extend(parse_box_shadow(textShadow))
     if shadows:
         style["shadows"] = shadows
     radius = parse_border_radius(borderRadius, box)

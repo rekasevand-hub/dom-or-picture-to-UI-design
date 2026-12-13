@@ -360,14 +360,15 @@ DOM_JS = r"""
     clipCache.set(el, res);
     return res;
   };
-  // ── 视觉尺度（CSS `transform: scale()`）──────────────────────────────
+  // ── 视觉尺度（CSS `transform: scale()` × CSS `zoom`）────────────────────
   // `transform` 只改变**视觉盒**（getBoundingClientRect），computed 的
   // fontSize / lineHeight / borderRadius / borderWidth / boxShadow 全是**变换前**的
   // CSS px。根节点写 `transform: scale(calc(100vw / 2048px))` 时，盒子按 2544 放大、
   // 字号却停在 2048 —— 全页文字系统性小 19.5%（实测 Figma 14px vs browser 17px，
   // 比值 0.82 ≈ 1/1.2422）。
-  // 必须与 CSS `zoom` 区分：`zoom` **已经并入** computed 样式（p4 的 1.242 就在字号里），
-  // 再乘一次就是二次缩放。所以这里只累乘祖先 `transform` 矩阵的尺度分量。
+  // `zoom` 同样**不进** computed 样式（v2.6.5 实测 t10 54px 字 / 99px 行框 /
+  // zoom 1.5541），所以两条链都必须乘进来。区别只在伪元素：`zoom` 改**布局盒**、
+  // `transform` 只改绘制，那一路只跟 `zoom`（见 `zoomScaleOf`）。
   const transformScaleCache = new WeakMap();
   const matrixScale = (value) => {
     const text = String(value || '').trim();
@@ -812,6 +813,31 @@ DOM_JS = r"""
     // 子取子的）。
     const ownNodes = Array.from(el.childNodes)
       .filter((n) => n.nodeType === 3 && (n.textContent || '').trim());
+    // 直接文本节点 + **只含内联文字**的子孙里的文本节点（行内 `<a>/<span>/<em>`）。
+    // 行内子节点的字与直接文本同属一个行盒：只读直接文本，整行都由链接组成的行
+    // （t9 公告区一行里多个蓝链）在 `textLines` 里根本不存在，输出端只能靠
+    // `richRuns` 拆节点绕，拆出来的段边界还会互相轻碰（`Champion,Gavin`）。
+    // 纯文本叶子（无元素子节点）直接返回 `ownNodes`，老产物逐字节不变。
+    const inlineTextNodes = (() => {
+      if (!hasElementChildren) return ownNodes;
+      const list = [];
+      const walk = (root) => {
+        for (const child of Array.from(root.childNodes)) {
+          if (child.nodeType === 3) {
+            if ((child.textContent || '').trim()) list.push(child);
+          } else if (child.nodeType === 1
+                     && child.tagName !== 'BR'
+                     && (inlineTextOnly(child) || flattenedInlineText(child))) {
+            walk(child);
+          }
+        }
+      };
+      walk(el);
+      return list;
+    })();
+    // 行框量测仍优先用直接文本（老口径）；整段字都在内联子节点里时（`<h2><a>标题</a></h2>`）
+    // 退到展开列表，否则连 textEmBox 都量不出来。
+    const emNodes = ownNodes.length ? ownNodes : inlineTextNodes;
     const ownText = ownNodes.map((n) => n.textContent || '').join('').trim();
     let richRuns = null;
     if (hasElementChildren && ownText
@@ -945,11 +971,11 @@ DOM_JS = r"""
     // <input> 的可见文本来自 value、没有文本节点，自然量不到 —— 输入框不在本机制内。
     let textEmBox = null, textEmLines = 0, textBaseline = null;
     let textLines = null;
-    if (ownNodes.length) {
+    if (emNodes.length) {
       try {
-        const lastText = ownNodes[ownNodes.length - 1];
+        const lastText = emNodes[emNodes.length - 1];
         const emRange = document.createRange();
-        emRange.setStart(ownNodes[0], 0);
+        emRange.setStart(emNodes[0], 0);
         emRange.setEnd(lastText, (lastText.textContent || '').length);
         const emRects = emRange.getClientRects();
         const emRect = emRects.length ? emRects[0] : null;
@@ -991,13 +1017,13 @@ DOM_JS = r"""
         };
       }
     }
-    // 多行文本的真实分行：逐字符 Range 按 top 分组成行，允许元素内含 inline 子节点。
+    // 多行文本的真实分行：逐字符 Range 按 top 分组成行，**含行内子节点的字**。
     // 这是浏览器自己的换行结果，输出端可直接复用，避免离线字体估宽产生不同断点。
-    if (textEmLines >= 1 && ownNodes.length) {
+    if (textEmLines >= 1 && inlineTextNodes.length) {
       try {
         const rng = document.createRange();
         const lines = [];
-        for (const textNode of ownNodes) {
+        for (const textNode of inlineTextNodes) {
           const raw = textNode.data || '';
           for (let i = 0; i < raw.length;) {
             const cp = raw.codePointAt(i);
@@ -1053,7 +1079,7 @@ DOM_JS = r"""
             };
           })
           .filter((line) => line.text && line.box[2] > 0 && line.box[3] > 0);
-        const rawText = ownNodes.map((node) => node.data || '').join('');
+        const rawText = inlineTextNodes.map((node) => node.data || '').join('');
         if (clean.length > 1
             || (clean.length === 1 && rawText.trim().length > 40)) {
           textLines = clean;
@@ -1234,7 +1260,7 @@ DOM_JS = r"""
     if (shouldProbeFont) fontProbeSeen.add(fontKey);
     const fontProbeId = shouldProbeFont
       ? `${fontProbePrefix}-${out.length}` : '';
-    // 本节点的累计视觉尺度（祖先 transform 的乘积，不含 zoom）。
+    // 本节点的累计视觉尺度（祖先 transform 矩阵 × 祖先 CSS zoom 的乘积）。
     const visualScale = transformScaleOf(el);
     const rec = {
       tag: el.tagName.toLowerCase(),
@@ -1431,6 +1457,13 @@ DOM_JS = r"""
     const boxShadow = (cs.boxShadow || '').trim();
     if (boxShadow && boxShadow !== 'none') {
       rec.boxShadow = scaleCssLen(boxShadow, visualScale).slice(0, 400);
+    }
+    // 字形投影（`text-shadow`）：与 `box-shadow` 同为 (dx,dy,blur,color) 语义，
+    // 但画在字形上而不是盒子上（t8 热榜 1/2/3 名的 `-4px 0 #ffd8b3`）。同样按视觉
+    // 尺度换算——zoom/transform 下 CSS px 与 rect 不是同一空间。
+    const textShadow = (cs.textShadow || '').trim();
+    if (textShadow && textShadow !== 'none') {
+      rec.textShadow = scaleCssLen(textShadow, visualScale).slice(0, 400);
     }
     // 字距 / 元素透明度：computed 默认值（letter-spacing: normal / opacity: 1）不写，
     // 没有这两个属性的页面 DOM JSON 与老版本逐字节一致。字距是元素的排版属性，

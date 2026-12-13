@@ -446,8 +446,11 @@ class PrototypeAdapter(ABC):
                 if el_clip is not None and el_clip != clip_key:
                     # 必须挂到 Screen 画板下：挂 currentPage 会变成同级，
                     # 那整段裁剪内容就会画在全部内容之上。
+                    # 容器自己的投影要落在裁剪框上（内层会被 clipsContent 切掉）。
                     clip_frame_id, clip_key = (
-                        self.create_clip_frame(el_clip, frame_id),
+                        self.create_clip_frame(
+                            el_clip, frame_id, shadows=spec.get("shadows") or None
+                        ),
                         el_clip,
                     )
                 elif el_clip is None:
@@ -898,12 +901,16 @@ class PrototypeAdapter(ABC):
         return out
 
     def create_clip_frame(
-        self, rect: tuple[int, int, int, int], parent_id: str | None = None
+        self,
+        rect: tuple[int, int, int, int],
+        parent_id: str | None = None,
+        shadows: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """建一个裁剪容器（矩形裁剪 + 切子元素），返回节点 id。
 
         仅当 supports_clip_frames 为 True 时被调用。clip 的语义只是 overflow 的
         矩形裁剪，圆角 / `mask` 不在其内（capture 侧就只取 overflow 矩形）。
+        `shadows` 是该容器自身的投影（画在裁剪框上，内层会被裁掉）。
         """
         raise NotImplementedError(f"{type(self).__name__} 不支持裁剪容器")
 

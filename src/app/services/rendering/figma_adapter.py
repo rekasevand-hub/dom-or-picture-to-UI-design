@@ -990,25 +990,32 @@ class FigmaBridgeAdapter(PrototypeAdapter):
         )
 
     def create_clip_frame(
-        self, rect: tuple[int, int, int, int], parent_id: str | None = None
+        self,
+        rect: tuple[int, int, int, int],
+        parent_id: str | None = None,
+        shadows: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """建一个 clipsContent 的 FRAME：它自身不画底，只把子元素切到
         该矩形内（DesignSpec 的 clip 就是滚动容器的 padding box）。
+
+        `shadows` 是该容器自己的投影：**必须画在裁剪框上**。卡片/滚动容器的投影
+        以前挂在内层负载元素上，被这个 `clipsContent` 切掉，卡片底影整条消失
+        （t7 四张卡片下缘）。Frame 的 effects 不受自身 clipsContent 影响。
         """
         x, y, w, h = rect
-        return self._send(
-            "create_frame",
-            {
-                "name": "Clip",
-                "x": x,
-                "y": y,
-                "width": w,
-                "height": h,
-                "clipsContent": True,
-                "transparent": True,
-                "parentId": parent_id,
-            },
-        )
+        params: dict[str, Any] = {
+            "name": "Clip",
+            "x": x,
+            "y": y,
+            "width": w,
+            "height": h,
+            "clipsContent": True,
+            "transparent": True,
+            "parentId": parent_id,
+        }
+        if shadows:
+            params["shadows"] = [dict(item) for item in shadows]
+        return self._send("create_frame", params)
 
     def _owned_job_id(self, job_id: str) -> str:
         normalized = str(job_id or "").strip()

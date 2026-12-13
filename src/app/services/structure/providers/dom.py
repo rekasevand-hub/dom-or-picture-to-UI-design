@@ -242,6 +242,7 @@ def _style_from_node(
         borderWidth=node.get("borderWidth"),
         borderStyle=node.get("borderStyle"),
         boxShadow=node.get("boxShadow"),
+        textShadow=node.get("textShadow"),
         keep_page_color=keep_page_color,
         bg_under=bg_under,
         textDecoration=node.get("textDecoration"),

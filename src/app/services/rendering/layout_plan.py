@@ -16,6 +16,11 @@
   行盒窄 8px，用文字盒当列位置整列就散了（audit §14.1）。包装层子树拍出 ≥2 个图元时
   （它自己没当成 Frame）退回用图元自己的盒子；包装层盒子宽高非正时同样退回。
 - **成员 ≥ 2**：只有一个成员的 stack 没有意义（审计 §8 ①：约 3/4 的候选是这种）。
+- **不成帧的"画像素"容器仍然是一个成员（v2.7.0）**：它被自己的子内容覆盖，平铺绘制序
+  （"被覆盖得越多越晚画"）就会把它的底色排到子内容**之后**。t10 2544px `.site-header`
+  整条顶栏被自己的 `#1a1917` 盖死，而 1600px 因为恰好多一条 1px 分隔线凑够两个成员、
+  成了帧反而正常。这类容器交给父级当第一个成员并钉 `paintDepth = 0`（背景先铺）；
+  透明壳不进这条（本来就不落笔）。
 - **成员可以各自落多个节点**（控件 = 底框 + 文本）：输出端会把 Frame 里的子节点全部
   快照复位，落点与扁平渲染相同。只有**容器自己**必须落单节点 —— 带文字的容器当 Frame
   时文字不落盘，这类容器不建 Frame（见 `adapter_base.resolve_frames` 规则 3）。
@@ -214,6 +219,44 @@ def _clamp_small_child_overhang(elements: list[dict], dom_nodes: list[dict]) -> 
     return clamped
 
 
+def _paints_pixels(el: dict) -> bool:
+    """这个容器自己会不会落像素（底色/描边/投影/渐变/像素底）。
+
+    只有"自己会画"的容器才需要"底色必须压在自己的子内容之下"这条保证；透明壳
+    （Figma 里本来就不画底）成不成帧对笔序没有影响，保持旧行为不动。
+    """
+    style = el.get("style") or {}
+    fill = str(style.get("fillColor") or "").strip().lower()
+    if fill and fill not in {"transparent", "none", "rgba(0,0,0,0)", "rgba(0, 0, 0, 0)"}:
+        return True
+    if style.get("gradient") or style.get("shadows"):
+        return True
+    try:
+        if float(style.get("borderWidth") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return bool(el.get("imageBase64"))
+
+
+def _claim_painted_box(dom_index: int, box: int | None, items, geom, elements) -> list:
+    """不成帧的**画像素**容器：把自己当成第一个成员交给父级，并钉住 `paintDepth = 0`。
+
+    平铺绘制序按"被覆盖得越多越晚画"排（`adapter_base._flat_paint_order`）。容器天然被
+    自己的子内容覆盖，于是它的底色会被排到子内容**之后** —— t10 2544px `.site-header`
+    整条顶栏被自己的 `#1a1917` 盖死，而 1600px 因为恰好多一条 1px 分隔线凑够两个成员
+    成了帧、反而正常。两个口径都通用：容器不是帧时，它仍然是父级的一笔"底"。
+    透明壳不进来（本来就不落笔，笔序无从谈起），老产物里的大多数容器因此逐字节不变。
+    """
+    pairs = list(zip(items, geom))
+    if box is None or not pairs:
+        return pairs
+    if not _paints_pixels(elements[box]):
+        return pairs
+    elements[box]["paintDepth"] = 0
+    return [((dom_index, ("e", box)), dom_index), *pairs]
+
+
 def build_layout_plan(elements: list[dict], dom_nodes: list[dict] | None) -> int:
     """给够格的容器元素写上 `layout` / `layoutChildren`；返回写了几个。
 
@@ -337,14 +380,13 @@ def build_layout_plan(elements: list[dict], dom_nodes: list[dict] | None) -> int
             memo[i] = [((i, handle), i)]
             return memo[i]
 
-        memo[i] = list(zip(items, geom))
+        memo[i] = _claim_painted_box(i, box, items, geom, elements)
         return memo[i]
 
     for i in range(n):
         prepare(i)
     if not plans:
         return 0
-
     # 每个 Frame 的插入位置 = 它的第一个「叶子成员」在 elements 里的下标（子 Frame 递归取
     # 自己的插入位置）。按位置降序插，先插的下标不会被后来的插入推移；位置相同时子 Frame
     # 先插（它在 `fresh` 里更靠前）、父 Frame 后插落在它前面。
