@@ -2463,20 +2463,10 @@ def build_grounding_pack(
         evidence=_leading_icon_evidence,
         blob_of=_leading_blob,
     )
-    recovered_cells: list[list[int]] = []
-    cells_recovered = _repair.repair_missing_cells(
-        texts, image, recheck=_ocr_recheck, recovered_boxes=recovered_cells
-    )
     interior_icons_fixed = _repair.strip_interior_icons(
         texts, image, recheck=_ocr_recheck
     )
     word_gaps_fixed = _repair.repair_word_gaps(texts, image, recheck=_ocr_recheck)
-    if icon_slot_fixed or cells_recovered:
-        texts = _reading_order(texts)
-    # 逐条坐标只落在 ocr_truth.json（内部核对/覆盖率用），**永不进 pack**。
-    (out_dir / "ocr_truth.json").write_text(
-        json.dumps(texts, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
-    )
 
     containers = [
         n for n in nodes if n.get("type") == "container" and n.get("parent_id") is None
@@ -2605,10 +2595,20 @@ def build_grounding_pack(
         profile=profile,
     )
     assets = media_assets + ([logo_record] if logo_record else []) + crop_records
-    # 补回文字的格子上那几块图标切片要驳回：同一片像素不能既当图又当字。
-    cell_duplicate_assets = 0
-    if recovered_cells:
-        cell_duplicate_assets = _repair.drop_cell_duplicate_assets(assets, recovered_cells)
+    # v2.8.0 A2：同列跨行结构不一致的格（同列多数行是文本、个别行被切成图标片）——
+    # 复检验真后把文本写回 texts 并驳回那几块假切片。必须在 assets 生成之后：
+    # "这一列有没有别的行是文本"和"这块切片能不能被复检读出同形词"都依赖它。
+    reclaimed = _repair.reclaim_fake_bitmap_cells(
+        texts, assets, image, recheck=_ocr_recheck
+    )
+    cells_recovered = int(reclaimed.get("cells") or 0)
+    cell_duplicate_assets = int(reclaimed.get("assets") or 0)
+    if cells_recovered:
+        texts = _reading_order(texts)
+    # 逐条坐标只落在 ocr_truth.json（内部核对/覆盖率用），**永不进 pack**。
+    (out_dir / "ocr_truth.json").write_text(
+        json.dumps(texts, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    )
     # 已烘焙进 crop 的短标签（`热门` / `涨薪` / `免费发布`）不能再出现在文案清单里：
     # 模型只会照着清单逐字排，清单一撤它就不会叠第二枚。
     baked_counts: dict[str, int] = {}
@@ -2878,6 +2878,8 @@ __COLUMNS_RULE__
     - `media` 图与其它素材一样：全页只用一次，`width/height` 按记录值，不拉伸。
 15. 配色用 hex；渐变用 `linear-gradient`；圆角/描边/阴影按图还原。字体栈统一：
     `'Noto Sans SC','Open Sans','Microsoft YaHei',sans-serif`。
+    暗色界面必须有**多阶层次**：画布 / 卡片 / 表头各用一档明确不同的暗灰，并配
+    `1px` 低对比边框（比所在底色亮 8~12 级）；**禁止**整片同色死黑，也**禁止**在暗底上用纯白描边。
 
 【浮层】
 16. 跨屏吸底横幅（Sticky / Overlay Banner）、贴边悬浮挂件（客服/返回顶部/二维码浮窗）：
@@ -2893,6 +2895,9 @@ __COLUMNS_RULE__
   没给就表头居中、正文左对齐；**不要**整表统一用一种对齐。
 - 单元格里放多个操作项（图标 + 文字）时用 `display:flex; gap:8px;`，
   不许让它们首尾相顶或叠在一起。
+- 分组表（一根总表头下再分若干组）用**独立的分组表头行**
+  （`<tr class="group"><td colspan=N>组名</td></tr>`），**不要**把组名塞进第一列；
+  列宽仍由 `<colgroup>` 的百分比给。
 
 【多列表单与原生控件】
 - 多列表单优先 `display:grid`，标签列用固定比例（如 `grid-template-columns: 120px 1fr`）
@@ -2906,6 +2911,8 @@ __COLUMNS_RULE__
   24×24 内联 `<svg>`**，`fill="none" stroke="currentColor"`，随文字颜色走。
 - **严禁**拿汉字（如 `山`、`文`）、空方框（`□`、`■`）、几何符号（`▲`、`※`、`▣`）
   冒充图标——它们在导出端要么变成缺字空洞，要么变成色块。
+- 纯文字按钮与表格操作格**不许**用切片位图占位：它们必须是真 `<button>` / `<td>` 文本，
+  图标只作为同行的小 `<svg>`。
 - **严禁**用 `border-x-transparent` 之类的零宽高边框三角形画装饰；
   需要三角就用 `<svg><path d="…"/></svg>`。
 
@@ -2918,6 +2925,8 @@ __COLUMNS_RULE__
   `display:grid; grid-template-columns: repeat(N, minmax(0, 1fr)); gap:Xpx`，
   图片区写明确宽高比（`aspect-ratio` 或固定高度）+ `object-fit: cover`，
   **禁止**用 `flex` + 各卡自定义宽度拼出来（列宽会随内容抖动）。
+- 凡 `display:grid` 的单元格、凡带 `text-overflow:ellipsis` 的容器，**一律补 `min-width:0`**：
+  否则一个长标题就把整列撑爆，省略号永远不出现。
 - 多级字号的价格（`$9.46`）用 `display:flex; align-items:baseline;` 拆成
   `<span>` 分别设字号，小数字号那一截也要能单行显示。
 

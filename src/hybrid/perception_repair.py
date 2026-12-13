@@ -7,12 +7,16 @@
 "复检框里的高置信词"就是真值，"原文本里多出来的字"就是混进来的图标。
 
 - `repair_icon_slots()`（A1）：同一 `x` 列 ≥3 行有图标槽位证据时，对起点仍在图标槽内
-  的行做行内复检；只有复检结果恰等于原文本去掉首字符的后缀才剥前缀。
-- `repair_missing_cells()`（A2）：按**其它行**建立的列窗口，找"本行缺格但格内有墨迹"
-  的数据格，复检后把文本补回表格；`strip_interior_icons()` 再按复检框把夹在词群之间
-  的孤立图标摘掉（`编辑亡删除` → `编辑 删除`）。
-- `repair_word_gaps()`（A3）：复检必须拆出 ≥2 个独立词框、每框 ≥2 字、词间空白
-  ≥0.35×字高，且拼回去与原文逐字一致，才补一个空格。
+  的行复检**正文区**（切点用该行自己的首簇边界）；只有复检结果恰等于原文去掉首字符
+  的后缀才剥前缀。汉字首字还要求"同列重复 ≥3 行"——字体偏淡被 OCR 丢掉的首字
+  （`工艺建模` → `艺建模`）在像素上和图标无法区分，只能靠这个结构信号。
+- `reclaim_fake_bitmap_cells()`（A2）：一行里的小切片按**水平邻近**聚成一格；该 x 区间
+  在别的数据行里是"多词多字"的文本、而这一行只剩切片时，2× 复检若读出**同形**的词
+  就驳回那几块假切片并把文本补回（`编辑亡删除` 的单元格就是这样恢复的）。
+- `strip_interior_icons()`（A2）：格内夹在两个词群之间的孤立图标块，复检后摘掉。
+- `repair_word_gaps()`（A3）：在行内"宽空白列"处把行切两半各自复检，左半是前缀（或
+  右半是后缀）才补一个空格；拉丁↔拉丁的空格还要先用同行已被证实的 CJK↔拉丁 空格
+  当标尺量过。
 
 任何一条判据不满足都保持原样：宁可留脏字，也不误杀业务文案。
 """
@@ -27,8 +31,8 @@ import numpy as np
 
 #: 复检 OCR 的最大调用次数（单页）。超了就停：感知不能因为复检变慢。
 MAX_RECHECK = 24
-#: 缺格补文开关：RapidOCR 窄条碎片不可靠，默认关（详见 `repair_missing_cells`）。
-RECOVER_MISSING_CELLS = False
+#: A3 单页复检预算：一行常有 3~4 个宽空白列，每个要两次复检（左右半段）。
+MAX_RECHECK_GAPS = 120
 #: 复检放大倍数（A1/A2/A3 统一口径）。
 RECHECK_SCALE = 2
 #: 复检框的最小置信度与最少字数：低于这条线的多半是图标被读成的单字。
@@ -235,6 +239,18 @@ def repair_icon_slots(
     slots = _icon_slot_columns(texts, image, blob_of=blob_of, evidence=evidence, tol=tol)
     if not slots:
         return 0
+    # 同列同首字的行数：汉字开头的行**只有**在这一列里重复出现时才可能是图标误读。
+    # 菜单项不会同列同首字，但"字体偏淡被 OCR 丢掉首字"（`工艺建模` → `艺建模`）在
+    # 像素上和图标一模一样，只能靠这个结构信号区分。
+    head_counts: dict[tuple[str, int], int] = {}
+    for other in texts:
+        raw = str(other.get("text") or "").strip()
+        obox = list(other.get("box") or [])
+        if not raw or len(obox) != 4:
+            continue
+        head_counts[(raw[0], int(round(obox[0] / tol)))] = (
+            head_counts.get((raw[0], int(round(obox[0] / tol))), 0) + 1
+        )
     fixed = 0
     budget = MAX_RECHECK
     for item in texts:
@@ -255,12 +271,31 @@ def repair_icon_slots(
         tail = text[1:]
         if len(tail) < 2:
             continue
+        head = text[0]
+        if "\u4e00" <= head <= "\u9fff":
+            if head_counts.get((head, int(round(box[0] / tol))), 0) < 3:
+                continue  # 汉字首字且同列不重复：更像"OCR 丢了个字"，不是图标
         budget -= 1
+        # 复检**正文区**，不是整框：整框里还带着图标，图标会被读成字（`8往来对象` 的
+        # `8` 有时读成 `83`），把真字带偏。正文区读出来是 `物理建模` 才说明首字是图标；
+        # 读出 `工艺建模`（= 原文）说明图标压根没进文本，不许剥。
+        # 切点用**这一行自己的**首簇边界（`blob.offset`），不用列中位 `text_x`：
+        # 中位偏右时会把首字的左半边切掉，OCR 于是读成 `艺建模`，白剥一个真字。
+        blob = blob_of(image, box) or {}
+        cut = int(blob.get("offset") or 0)
+        if cut <= 0:
+            cut = text_x - box[0]
+        # 留 3px 左余量：正好贴着字形边缘切会把首字的抗锯齿边裁掉，OCR 于是丢字
+        # （`工艺建模` 被读成 `艺建模`，白剥一个真字）。
+        cut = max(0, min(cut - 3, box[2] - 4))
+        text_box = [box[0] + cut, box[1], max(2, box[2] - cut), box[3]]
         joined = _norm(
-            "".join(_norm(row["text"]) for row in _words(_recheck(image, box, recheck)))
+            "".join(_norm(row["text"]) for row in _words(_recheck(image, text_box, recheck)))
         )
         if joined != _norm(tail):
             continue
+        if joined == _norm(text):
+            continue  # 正文区读出来就是原文：图标没进文本，不许剥
         item["text"] = tail
         item["leading_icon"] = True
         item["box"] = [text_x, box[1], max(2, box[0] + box[2] - text_x), box[3]]
@@ -275,123 +310,201 @@ def _row_key(box: list[int]) -> int:
     return int(round((int(box[1]) + int(box[3]) / 2.0) / 6.0))
 
 
-def _column_windows(texts: list[dict], tol: int = 24) -> list[tuple[int, int]]:
-    """用**所有行**的左边界建立列：列窗口 = [本列起点-4, 下一列起点-6]。
-
-    下一列太远时窗口最多取 260px：数据表的操作列常常只有一两枚按钮，
-    拉到整行最右会把后面的空白也算进来。
-    """
-    starts: list[int] = []
-    for item in texts:
-        box = list(item.get("box") or [])
-        if len(box) == 4:
-            starts.append(int(box[0]))
-    starts.sort()
-    groups: list[list[int]] = []
-    for value in starts:
-        if groups and value - groups[-1][-1] <= tol:
-            groups[-1].append(value)
-        else:
-            groups.append([value])
-    # 至少 2 行同一起点才算一列（单行噪声不成列）
-    columns = [int(np.median(group)) for group in groups if len(group) >= 2]
-    windows: list[tuple[int, int]] = []
-    for index, start_x in enumerate(columns):
-        nxt = columns[index + 1] if index + 1 < len(columns) else None
-        end_x = start_x + 260 if nxt is None else min(nxt - 6, start_x + 260)
-        if end_x - start_x >= 24:
-            windows.append((start_x - 4, end_x))
-    return windows
-
-
-def repair_missing_cells(
-    texts: list[dict],
-    image,
-    *,
-    recheck: Callable | None = None,
-    flat_test: Callable | None = None,
-    recovered_boxes: list[list[int]] | None = None,
-) -> int:
-    """数据行里"列窗口内没有文字、却有平底色墨迹"的格子：2× 复检后补回文本。
-
-    列窗口来自其它行（同列跨行对齐），不依赖表格模型；真实图片列进不来——
-    照片不是平底色，`_flat_text_crop` 直接挡掉。
-    """
-    # **默认关闭**：RapidOCR 在窄条上会给出高置信碎片（`丁艺建模`/`06`/`主来`），
-    # 补进设计树比留空格子更糟。开它需要先有一个可靠的分词器，见待办。
-    if not RECOVER_MISSING_CELLS:
-        return 0
-    if image is None or not texts or recheck is None:
-        return 0
-    flat_test = flat_test or _flat_text_crop
-    windows = _column_windows(texts)
-    if not windows:
-        return 0
+def _row_groups(texts: list[dict]) -> dict[int, list[dict]]:
+    """按 y 中位分组成"行"：同组至少 3 段文字才算数据行（标题/单标签行不算）。"""
     rows: dict[int, list[dict]] = {}
     for item in texts:
         box = list(item.get("box") or [])
         if len(box) == 4:
             rows.setdefault(_row_key(box), []).append(item)
-    fixed = 0
+    return rows
+
+
+def _column_cells(
+    window: tuple[int, int], rows: dict[int, list[dict]]
+) -> tuple[dict[int, list[dict]], float]:
+    """列窗口内有文字的"行 → 该行的词列表"，以及该列的中位字高。"""
+    x0, x1 = window
+    cells: dict[int, list[dict]] = {}
+    heights: list[int] = []
+    for key, members in rows.items():
+        inside = [
+            m
+            for m in members
+            if x0 <= m["box"][0] + m["box"][2] / 2.0 <= x1
+        ]
+        if not inside:
+            continue
+        cells[key] = inside
+        heights.extend(int(m["box"][3]) for m in inside)
+    return cells, (float(np.median(heights)) if heights else 0.0)
+
+
+def _slice_groups(assets: list[dict], line_h: float) -> list[tuple[int, list[dict]]]:
+    """把"小切片"聚成"同一格里的图标片"：**先按行，再按水平邻近**。
+
+    一行里往往有好几列各自带小图标（状态标、按钮图标）。只按行分组会把整行并成
+    一大块（p4 上从 x=1144 一直并到 2457），复检就变成"整行扫一遍"，什么也验不出来。
+    同一格内的图标之间只隔几个像素，跨列的距离远大于字高，按 `1.2×字高` 切就够了。
+    """
+    by_row: dict[int, list[dict]] = {}
+    for asset in assets:
+        box = list(asset.get("box") or [])
+        if len(box) != 4:
+            continue
+        if box[2] > 300 or (line_h > 0 and box[3] > line_h * 2.6):
+            continue  # 照片/大图不是图标片
+        if str(asset.get("kind") or "") in {"illustration", "logo", "photo"}:
+            continue  # 插画/品牌 logo 是确定的真实图片，不参与驳回
+        by_row.setdefault(_row_key(box), []).append(asset)
+    reach = max(24.0, line_h * 1.2)
+    groups: list[tuple[int, list[dict]]] = []
+    for key, members in sorted(by_row.items()):
+        members.sort(key=lambda a: int(a["box"][0]))
+        cluster: list[dict] = []
+        cluster_end = None
+        for asset in members:
+            x0 = int(asset["box"][0])
+            x1 = x0 + int(asset["box"][2])
+            if cluster and cluster_end is not None and x0 - cluster_end <= reach:
+                cluster.append(asset)
+                cluster_end = max(cluster_end, x1)
+            else:
+                if cluster:
+                    groups.append((key, cluster))
+                cluster, cluster_end = [asset], x1
+        if cluster:
+            groups.append((key, cluster))
+    return [item for item in groups if item[1]]
+
+
+def reclaim_fake_bitmap_cells(
+    texts: list[dict],
+    assets: list[dict],
+    image,
+    *,
+    recheck: Callable | None = None,
+) -> dict:
+    """同列跨行结构不一致的格：同列多数行是文本，个别行被切成图标片 → 驳回并补文。
+
+    触发条件（全部是几何/结构，零词表）：
+
+    1. 取"小切片"（宽 ≤300、高 ≤2.6×字高）按行分组成"被切片占据的行"；
+       **格框 = 该行这几块切片的并集**（不靠列窗口：操作列第 2 行自己没有文字，
+       它参与不了建列；而图标 x0 又会把列窗口切碎，`删除` 会被切到窗外面）；
+    2. 同列跨行一致性：该 x 区间在**别的数据行**里被文字占据的占
+       （文本行 + 本行）≥ 60%，且至少 1 行是"多词多字"的文本行（模板来源）。
+       真实图片列（商品图 / 车图 / 头像 / 品牌 logo）**每一行都是切片、一行文字
+       都没有**，拿不到模板，这条天然把它们挡在外面；
+    3. 该格是"平底色 + 细笔画"（`_flat_text_crop`）：照片/彩色徽标过不了；
+    4. 2× 复检在该格里读出 ≥2 个高置信词，且**词数与每词字数与同列模板完全同形**
+       （`编辑 删除` 的模板就是 [2,2]）—— 碎字（`口` / `丁艺`）进不来；
+    5. 该行还没有同样文案。
+
+    满足则把复检文本写回 `texts`、并驳回被它覆盖的切片（同一片像素不能又当图又当字）。
+    返回 `{"cells": 补回格数, "assets": 驳回切片数, "boxes": [补回框]}`。
+    """
+    out = {"cells": 0, "assets": 0, "boxes": []}
+    if image is None or not texts or not assets or recheck is None:
+        return out
+    # 行锚点按 ≥2 段文字算：数据表里有的行只有两三个格子（`编号 + 名称`），
+    # 门槛定在 3 会把它们整行漏掉，离群格就永远没有行带可对。
+    rows = {key: members for key, members in _row_groups(texts).items() if len(members) >= 2}
+    if not rows:
+        return out
+    heights = [int(m["box"][3]) for members in rows.values() for m in members]
+    line_h = float(np.median(heights)) if heights else 0.0
+    groups = _slice_groups(assets, line_h)
+    if not groups:
+        return out
     budget = MAX_RECHECK
-    for _key, members in sorted(rows.items()):
+    for key, group in groups:
         if budget <= 0:
             break
-        if len(members) < 3:  # 数据行：至少 3 段文字（表单行/标题行不算）
-            continue
-        row_top = min(int(m["box"][1]) for m in members)
-        row_bottom = max(int(m["box"][1] + m["box"][3]) for m in members)
-        for x0, x1 in windows:
-            if budget <= 0:
-                break
-            cell = [x0, row_top, max(2, x1 - x0), max(4, row_bottom - row_top)]
-            # 同列跨行一致性：这一列必须在**别的行**里真有文字，否则就是空白区
-            if sum(
-                1
-                for other_key, other_members in rows.items()
-                if other_key != _key
-                and any(
-                    max(0, min(x1, m["box"][0] + m["box"][2]) - max(x0, m["box"][0])) > 2
-                    for m in other_members
-                )
-            ) < 3:
+        members = rows.get(key)
+        if not members:
+            continue  # 这一行没有别的文字锚点，不敢断定它是数据格
+        union_x0 = min(int(a["box"][0]) for a in group)
+        union_x1 = max(int(a["box"][0] + a["box"][2]) for a in group)
+        # 同列跨行：该 x 区间在别的数据行里被文字占据的行数
+        text_rows: list[list[dict]] = []
+        for other_key, other in rows.items():
+            if other_key == key:
                 continue
             if any(
-                max(0, min(cell[0] + cell[2], m["box"][0] + m["box"][2]) - max(cell[0], m["box"][0]))
-                > cell[2] * 0.5
-                for m in members
+                max(
+                    0,
+                    min(union_x1, m["box"][0] + m["box"][2]) - max(union_x0, m["box"][0]),
+                )
+                >= min(m["box"][2], union_x1 - union_x0) * 0.5
+                for m in other
             ):
-                continue  # 本行该列已有文字（或窗口大半被占）
-            if _ink_ratio(image, cell) < 0.02:
-                continue  # 真空格
-            if not flat_test(image, cell):
-                continue  # 照片/彩色：真实图片列
-            if not (60 <= cell[2] <= 300):
-                continue  # 太窄/太宽的窗口不是单元格
-            budget -= 1
-            found = _words(_recheck(image, cell, recheck))
-            if not found:
-                continue
-            # 复检词必须**整框落在格内**且贴着列起点：越界的只是相邻文案的碎片
-            words = [
+                text_rows.append(other)
+        if not text_rows:
+            continue
+        if len(text_rows) / float(len(text_rows) + 1) < 0.6:
+            continue  # 同列多数行都被切片占据 → 这是图片列
+        template = None
+        for other in text_rows:
+            for member in other:
+                words = [w for w in str(member.get("text") or "").split() if w]
+                if len(words) < 2:
+                    continue
+                shape = sorted(len(_norm(w)) for w in words)
+                if min(shape) < 2:
+                    continue
+                if template is None or len(shape) > len(template):
+                    template = shape
+        if not template:
+            continue  # 同列没有"多词多字"的文本模板：不猜
+        band_top = min(int(m["box"][1]) for m in members)
+        band_bottom = max(int(m["box"][1] + m["box"][3]) for m in members)
+        cell = [
+            union_x0,
+            min(band_top, min(int(a["box"][1]) for a in group)),
+            max(2, union_x1 - union_x0),
+            max(int(a["box"][3]) for a in group),
+        ]
+        cell[3] = max(cell[3], band_bottom - cell[1])
+        # 这一格已经有文字（`新建`/`删除` 的图标是独立切片、字是另一条 OCR）：
+        # 再补一遍只会把同一句话写两次。
+        if any(
+            max(0, min(cell[0] + cell[2], m["box"][0] + m["box"][2]) - max(cell[0], m["box"][0]))
+            >= cell[2] * 0.35
+            for m in members
+        ):
+            continue
+        if _ink_ratio(image, cell) < 0.02 or not _flat_text_crop(image, cell):
+            continue
+        budget -= 1
+        words: list[dict] = []
+        for candidate in (cell, _pad_box(cell)):
+            found = _recheck(image, candidate, recheck)
+            kept = [
                 row
                 for row in found
-                if row["box"][0] >= cell[0] - 4
-                and row["box"][0] + row["box"][2] <= cell[0] + cell[2] + 4
-                and row["box"][1] + row["box"][3] <= cell[1] + cell[3] + 4
+                if row["confidence"] >= 0.9
+                and len(_norm(row["text"])) >= 2
+                and row["box"][0] >= cell[0] - 8
+                and row["box"][0] + row["box"][2] <= cell[0] + cell[2] + 8
             ]
-            if not words or words[0]["box"][0] > cell[0] + 14:
+            if len(kept) < 2:
                 continue
-            text = " ".join(row["text"] for row in words)
-            if len(_norm(text)) < 2:
-                continue
-            if any(_norm(text) == _norm(m["text"]) for m in members):
-                continue  # 这行已经有同样文案
-            texts.append({"text": text, "box": cell, "recovered": True})
-            if recovered_boxes is not None:
-                recovered_boxes.append(cell)
-            fixed += 1
-    return fixed
+            kept.sort(key=lambda row: row["box"][0])
+            # 与同列正常行**同形**才算这一格的内容；碎片（`口` / `亡删除`）形状对不上
+            if sorted(len(_norm(row["text"])) for row in kept) == template:
+                words = kept
+                break
+        if not words:
+            continue
+        text = " ".join(row["text"].strip() for row in words)
+        if any(_norm(text) == _norm(m.get("text")) for m in members):
+            continue
+        texts.append({"text": text, "box": cell, "recovered": True})
+        out["boxes"].append(cell)
+        out["cells"] += 1
+        out["assets"] += drop_cell_duplicate_assets(assets, [cell])
+    return out
 
 
 def drop_cell_duplicate_assets(
@@ -470,6 +583,11 @@ def strip_interior_icons(
             continue
         if len(joined) >= len(_norm(text)):
             continue
+        # 只认"恰好摘掉 1 个汉字"：`编辑亡删除` 的 `亡`。标点、数字、货币符号掉下来
+        # 都不是图标（`￥0.0232` → `23`、`共2条数据` → `条数据` 就是这么误伤的）。
+        dropped = [char for char in _norm(text) if char not in set(_norm(joined))]
+        if len(dropped) != 1 or not ("\u4e00" <= dropped[0] <= "\u9fff"):
+            continue
         clusters, line_h = _ink_clusters(image, box)
         if line_h <= 0 or len(clusters) < 3:
             continue
@@ -490,21 +608,198 @@ def strip_interior_icons(
     return fixed
 
 
-# ── A3：2× 复检词框间隙补空格 ───────────────────────────────────────────
+# ── A3：行内"宽空白列" + 词符序列自证补空格 ─────────────────────────────
 
-
-def _leading_evidence(image, box: list[int]) -> dict | None:
-    """首簇图标证据（复用 core 的像素判据；循环导入时懒加载）。"""
-    try:
-        from src.hybrid.core import _leading_blob, _leading_icon_evidence
-
-        return _leading_icon_evidence(_leading_blob(image, box))
-    except Exception:  # noqa: BLE001 - 判据不可用就当无证据
-        return None
+#: 行宽空白列的判据：既要是"真实词间距量级"，又要明显大于本行的字偶微缝。
+#: `0.35×字高` 是词间距下限；`2.5×本行中位缝` 用来挡住窄字号下把字偶缝当空格。
+GAP_RATIO_OF_LINE = 0.35
+GAP_RATIO_OF_MEDIAN = 2.5
+#: 窄缝档（中英之间那种 ~0.25em 的空隙）：像素证据弱，必须左右两侧切口**完全一致**。
+GAP_RATIO_OF_LINE_WEAK = 0.22
+#: 缝太宽（≥0.8×字高，约一个全角）就不是"一个空格"了：破折号/分隔线/多空格，
+#: 一律不动（`StarRC——三个工具` 的 `——` 就落在这条线上）。
+GAP_RATIO_OF_LINE_MAX = 0.8
+#: 拉丁↔拉丁的空格必须"同行有标定"：先有一个被证实的 CJK↔拉丁 空格（汉字是
+#: 全宽字形、侧边距≈0，那种缝只可能是空格），再用它的宽度当标尺，放宽 0.55~1.8 倍。
+#: 没有标尺就不动——`秦PLUS` / `ctrl+k` 里 `L|U`、`r|l` 的缝和真空格一样宽，只能靠标尺区分。
+ANCHOR_LOW = 0.55
+ANCHOR_HIGH = 1.8
 
 
 def _has_latin(text: str) -> bool:
     return any(ch.isascii() and ch.isalpha() for ch in text)
+
+
+def _char_class(char: str) -> str:
+    if not char:
+        return "none"
+    if char.isdigit():
+        return "digit"
+    if char.isascii() and char.isalpha():
+        return "latin"
+    if 0x4E00 <= ord(char) <= 0x9FFF:
+        return "cjk"
+    return "other"
+
+
+def _word_seq(text: str) -> tuple[str, list[int]]:
+    """只留"词符"（CJK/拉丁/数字）的字符序列，以及每个字符在原文里的下标。
+
+    复检与原文比对时必须忽略标点与空格：RapidOCR 会把 ASCII 引号读成全角引号、
+    漏掉句读，但词符是稳的。插入位置按词符序列定，再映射回原文下标。
+    """
+    chars: list[str] = []
+    index: list[int] = []
+    for position, char in enumerate(text):
+        if _is_word_char(char) and char.isalnum():
+            chars.append(char)
+            index.append(position)
+    return "".join(chars), index
+
+
+def _pad_box(box: list[int]) -> list[int]:
+    """复检框加竖直余量：字形上下被裁掉时 RapidOCR 会把 `等到` 读成 `金`。"""
+    x, y, w, h = (int(v) for v in box)
+    pad = max(2, min(8, int(round(h * 0.18))))
+    return [x, y - pad, max(2, w), h + 2 * pad]
+
+
+def _wide_gaps(image, box: list[int]) -> tuple[list[tuple[int, int, bool]], int]:
+    """行内"宽空白列"的像素区间（相对框左缘），以及它是否达到"宽缝"档。"""
+    clusters, line_h = _ink_clusters(image, box)
+    if line_h <= 0 or len(clusters) < 2:
+        return [], line_h
+    gaps = [
+        (int(clusters[i][1]), int(clusters[i + 1][0]))
+        for i in range(len(clusters) - 1)
+    ]
+    widths = [end - start for start, end in gaps]
+    # "本行中位缝"只在缝够多时才有统计意义：一行只有一两段墨迹时，中位数就是那条
+    # 缝本身，会把阈值反推高、把真词间距全挡掉。
+    median_gap = float(np.median(widths)) if len(widths) >= 3 else 0.0
+    threshold = max(
+        GAP_RATIO_OF_LINE * line_h,
+        GAP_RATIO_OF_MEDIAN * median_gap,
+        3.0,
+    )
+    ceiling = GAP_RATIO_OF_LINE_MAX * line_h
+    wide = [
+        (start, end, (end - start) >= threshold)
+        for start, end in gaps
+        if min(threshold, GAP_RATIO_OF_LINE_WEAK * line_h) <= (end - start) <= ceiling
+    ]
+    wide.sort(key=lambda item: item[1] - item[0], reverse=True)
+    return wide, line_h
+
+
+def _half_text(image, box: list[int], recheck: Callable) -> str:
+    """复检半段并拼成词符序列；任何一框低于 0.9 就当这次没读到。"""
+    found = _recheck(image, box, recheck)
+    if not found or any(row["confidence"] < 0.9 for row in found):
+        return ""
+    ordered = sorted(found, key=lambda row: row["box"][0])
+    return _norm_letters("".join(row["text"] for row in ordered))
+
+
+def _norm_letters(text: str) -> str:
+    seq, _index = _word_seq(text)
+    return seq
+
+
+def _apply_gaps(
+    item: dict,
+    image,
+    recheck: Callable,
+    budget: list[int],
+    *,
+    strong_tier: bool,
+    max_gaps_per_line: int,
+) -> bool:
+    """对一行做"宽空白列 → 半段自证 → 补空格"，只处理指定档位的缝。"""
+    text = str(item.get("text") or "").strip()
+    box = list(item.get("box") or [])
+    if len(box) != 4 or len(text) < 4 or not _has_latin(text):
+        return False
+    if "://" in text or "@" in text or "\\" in text:
+        return False
+    wide, line_h = _wide_gaps(image, box)
+    if not wide or line_h <= 0:
+        return False
+    seq, raw_index = _word_seq(text)
+    if len(seq) < 4:
+        return False
+    found_gaps: list[tuple[int, int, set[str]]] = []  # (插入下标, 缝宽, 边界类型)
+    used = 0
+    for start, end, strong in wide:
+        if budget[0] <= 0 or used >= max_gaps_per_line:
+            break
+        if strong != strong_tier:
+            continue
+        if start < 2 or box[2] - end < 2:
+            continue
+        used += 1
+        left_box = [box[0], box[1], start, box[3]]
+        right_box = [box[0] + end, box[1], max(2, box[2] - end), box[3]]
+        cut_left = 0
+        for candidate in (left_box, _pad_box(left_box)):
+            budget[0] -= 1
+            left = _half_text(image, candidate, recheck)
+            if 2 <= len(left) < len(seq) and seq.startswith(left):
+                cut_left = len(left)
+                break
+        cut_right = 0
+        # 宽缝只需一侧；窄缝必须两侧切口**完全一致**（中英之间 ~0.25em 的空隙也可能是
+        # 破折号/字偶缝，单侧证据不够）。
+        if strong or not cut_left:
+            for candidate in (right_box, _pad_box(right_box)):
+                budget[0] -= 1
+                right = _half_text(image, candidate, recheck)
+                if 2 <= len(right) < len(seq) and seq.endswith(right):
+                    cut_right = len(seq) - len(right)
+                    break
+        if cut_left and cut_right and cut_left != cut_right:
+            continue  # 两侧切口对不上：这一刀不干净
+        if not strong and not (cut_left and cut_right):
+            continue
+        cut = cut_left or cut_right
+        if not cut or cut < 2 or len(seq) - cut < 2:
+            continue
+        boundary = {_char_class(seq[cut - 1]), _char_class(seq[cut])}
+        if "digit" in boundary:
+            continue  # 版本号 / 编号内部不插空格
+        if not (boundary == {"cjk", "latin"} or boundary == {"latin"}):
+            continue  # 标点侧、CJK↔CJK 不动
+        # 切口落在原文哪两个字符之间：中间夹着标点（`corner（rc_worst`）说明这里是
+        # **括号/引号里的一份新词**，不是漏了空格；已经空着就是补过了，不再插。
+        between = text[raw_index[cut - 1] + 1: raw_index[cut]]
+        if between.strip():
+            continue
+        if " " in between:
+            continue
+        found_gaps.append((raw_index[cut], end - start, boundary))
+    if not found_gaps:
+        return False
+    anchors = [
+        width
+        for _pos, width, boundary in found_gaps
+        if boundary == {"cjk", "latin"}
+    ] + list(item.get("_space_anchor") or [])
+    insertions = []
+    for position, width, boundary in found_gaps:
+        if boundary == {"cjk", "latin"}:
+            insertions.append(position)
+        elif boundary == {"latin"}:
+            if any(ANCHOR_LOW * a <= width <= ANCHOR_HIGH * a for a in anchors):
+                insertions.append(position)
+    if not insertions:
+        return False
+    if anchors:
+        item["_space_anchor"] = anchors[:4]
+    for position in sorted(set(insertions), reverse=True):
+        text = text[:position] + " " + text[position:]
+    item["text"] = text
+    item["word_gap_fixed"] = True
+    return True
 
 
 def repair_word_gaps(
@@ -512,43 +807,48 @@ def repair_word_gaps(
     image,
     *,
     recheck: Callable | None = None,
+    max_gaps_per_line: int = 6,
 ) -> int:
-    """只按 2× 复检**拆出的独立词框**补空格；单字符前缀与合法驼峰专名除外。"""
+    """行内宽空白列 + 半段复检"自证"，才补回一个空格。
+
+    为什么不用"复检拆出的词框"当判据：DBNet 按**行**检框，2× 下整行往往仍只有
+    一个框，于是旧实现 0 触发。
+
+    为什么不用"按像素位置等比推算字下标"：同一行里 CJK 宽、拉丁窄，等比推算会
+    偏一两个字符，把空格插到词中间。
+
+    自证方式：在每个宽空白列处把行切成左右两半各自复检。只要**左半的词符序列是
+    原文的前缀**（或**右半是原文的后缀**），切口就是真实词边界，插入下标由字符串
+    长度精确得出 —— 不推算、不猜。OCR 漏标点/引号归一化都不影响词符序列。
+
+    证据分两档，**先跑宽缝、再跑窄缝**：宽缝便宜且结论硬，先保证它不被预算挤掉；
+    窄缝（中英之间 ~0.25em）必须两侧切口完全一致才动手。
+
+    护栏（任一不满足就一个字都不动）：
+    - 切口两侧都必须是 ≥2 个词符的真词（单字符前缀 `Q` 一律拒绝）；
+    - 边界类型必须是 CJK↔拉丁 或 拉丁↔拉丁（标点侧、数字侧不动）；
+    - 含 URL / 邮箱 / 反斜杠转义的串整条跳过；单驼峰专名（`DeepSeek`/`JavaScript`/…）
+      在原图里本来就没有宽空白，像素层就过不了第一关。
+    """
     if image is None or not texts or recheck is None:
         return 0
+    budget = [MAX_RECHECK_GAPS]
     fixed = 0
-    budget = MAX_RECHECK
+    for strong_tier in (True, False):
+        for item in texts:
+            if budget[0] <= 0:
+                break
+            if item.get("word_gap_fixed") and not strong_tier:
+                continue
+            if _apply_gaps(
+                item,
+                image,
+                recheck,
+                budget,
+                strong_tier=strong_tier,
+                max_gaps_per_line=max_gaps_per_line,
+            ):
+                fixed += 1
     for item in texts:
-        if budget <= 0:
-            break
-        text = str(item.get("text") or "").strip()
-        box = list(item.get("box") or [])
-        if len(box) != 4 or len(text) < 4 or " " in text or not _has_latin(text):
-            continue
-        if _CAMEL_TOKEN.match(text):
-            continue
-        clusters, line_h = _ink_clusters(image, box)
-        if line_h <= 0 or len(clusters) < 2:
-            continue
-        if not any(
-            clusters[index + 1][0] - clusters[index][1] >= max(2, int(line_h * 0.35))
-            for index in range(len(clusters) - 1)
-        ):
-            continue
-        budget -= 1
-        words = _words(_recheck(image, box, recheck))
-        if len(words) < 2:
-            continue
-        if _norm("".join(_norm(row["text"]) for row in words)) != _norm(text):
-            continue  # 复检必须与原文逐字一致，只多空格
-        line_h = int(np.median([row["box"][3] for row in words])) or box[3]
-        if not all(
-            words[index + 1]["box"][0]
-            - (words[index]["box"][0] + words[index]["box"][2])
-            >= 0.35 * line_h
-            for index in range(len(words) - 1)
-        ):
-            continue
-        item["text"] = " ".join(row["text"].strip() for row in words)
-        fixed += 1
+        item.pop("_space_anchor", None)
     return fixed
