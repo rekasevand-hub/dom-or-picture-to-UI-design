@@ -2429,7 +2429,7 @@ def build_grounding_pack(
     out_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
     plan, report = build_physical_plan(str(image_path), omniparser_url="")
-    seconds_perception = time.time() - started
+    seconds_perception = time.time() - started  # 仅内部基础感知段，落盘见 meta
     image = _read_rgb(image_path)
     height, width = image.shape[:2]
     canvas = (int(width), int(height))
@@ -2453,20 +2453,57 @@ def build_grounding_pack(
     from src.app.services.structure.image_contract import extract_ocr_observations
     from src.hybrid import perception_repair as _repair
 
+    repair_state = {"calls": 0, "clock_started": None}
+    repair_seconds = {"A1": 0.0, "A2": 0.0, "A3": 0.0}
+    repair_calls_by_stage = {"A1": 0, "A2": 0, "A3": 0}
+
     def _ocr_recheck(path: str) -> list[dict]:
+        # 单页确定性安全上限：A1/A2 先跑（图标槽位与假位图优先），A3 后用剩余预算；
+        # 触达总调用上限或时间软上限后新复检返回空结果（=该处证据不足，保持原样）。
+        now = time.time()
+        if repair_state["clock_started"] is None:
+            repair_state["clock_started"] = now
+        if repair_state["calls"] >= int(_repair.MAX_PAGE_REPAIR_CALLS):
+            return []
+        if now - float(repair_state["clock_started"]) >= float(_repair.PAGE_REPAIR_SOFT_SECONDS):
+            return []
+        repair_state["calls"] += 1
         return extract_ocr_observations(path)
 
-    icon_slot_fixed = _repair.repair_icon_slots(
+    def _timed_repair(stage: str, fn, *args, **kwargs):
+        calls_before = repair_state["calls"]
+        started_repair = time.time()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            repair_seconds[stage] += time.time() - started_repair
+            repair_calls_by_stage[stage] += repair_state["calls"] - calls_before
+
+    icon_slot_fixed = _timed_repair(
+        "A1",
+        _repair.repair_icon_slots,
         texts,
         image,
         recheck=_ocr_recheck,
         evidence=_leading_icon_evidence,
         blob_of=_leading_blob,
+        batch=True,
     )
-    interior_icons_fixed = _repair.strip_interior_icons(
-        texts, image, recheck=_ocr_recheck
+    interior_icons_fixed = _timed_repair(
+        "A2",
+        _repair.strip_interior_icons,
+        texts,
+        image,
+        recheck=_ocr_recheck,
     )
-    word_gaps_fixed = _repair.repair_word_gaps(texts, image, recheck=_ocr_recheck)
+    word_gaps_fixed = _timed_repair(
+        "A3",
+        _repair.repair_word_gaps,
+        texts,
+        image,
+        recheck=_ocr_recheck,
+        batch=True,
+    )
 
     containers = [
         n for n in nodes if n.get("type") == "container" and n.get("parent_id") is None
@@ -2598,8 +2635,13 @@ def build_grounding_pack(
     # v2.8.0 A2：同列跨行结构不一致的格（同列多数行是文本、个别行被切成图标片）——
     # 复检验真后把文本写回 texts 并驳回那几块假切片。必须在 assets 生成之后：
     # "这一列有没有别的行是文本"和"这块切片能不能被复检读出同形词"都依赖它。
-    reclaimed = _repair.reclaim_fake_bitmap_cells(
-        texts, assets, image, recheck=_ocr_recheck
+    reclaimed = _timed_repair(
+        "A2",
+        _repair.reclaim_fake_bitmap_cells,
+        texts,
+        assets,
+        image,
+        recheck=_ocr_recheck,
     )
     cells_recovered = int(reclaimed.get("cells") or 0)
     cell_duplicate_assets = int(reclaimed.get("assets") or 0)
@@ -2643,6 +2685,13 @@ def build_grounding_pack(
     for entry in outline:
         entry.pop("_band_y", None)
 
+    # v2.8.1 记账口径：`perception_seconds` 是包含 A1~A3 全部复检在内的全段感知墙钟；
+    # `base` = 全段 - A1~A3（其余确定性感知）；`repair` = A1~A3 之和；调用次数带分项。
+    total_perception_s = time.time() - started
+    repair_total_s = sum(repair_seconds.values())
+    base_perception_s = max(0.0, total_perception_s - repair_total_s)
+    repair_calls_total = sum(repair_calls_by_stage.values())
+
     pack = {
         "schema_version": SCHEMA_VERSION,
         "image": str(image_path),
@@ -2683,7 +2732,16 @@ def build_grounding_pack(
             "seconds": pixel_ruler["seconds"],
         },
         "meta": {
-            "perception_seconds": round(seconds_perception, 2),
+            "perception_seconds": round(total_perception_s, 2),
+            "perception_base_seconds": round(base_perception_s, 2),
+            "perception_repair_seconds": round(repair_total_s, 2),
+            "repair_ocr_calls": {
+                "total": int(repair_calls_total),
+                "A1": int(repair_calls_by_stage["A1"]),
+                "A2": int(repair_calls_by_stage["A2"]),
+                "A3": int(repair_calls_by_stage["A3"]),
+            },
+            "perception_physical_seconds": round(seconds_perception, 2),
             "containers": report.containers,
             "rows": report.rows,
             "icons": report.icons,

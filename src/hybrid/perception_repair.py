@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -31,10 +32,23 @@ import numpy as np
 
 #: 复检 OCR 的最大调用次数（单页）。超了就停：感知不能因为复检变慢。
 MAX_RECHECK = 24
-#: A3 单页复检预算：一行常有 3~4 个宽空白列，每个要两次复检（左右半段）。
+#: A3 候选缝上限（每页最多尝试的高置信宽缝数，与旧 OCR 调用预算同量级）。
 MAX_RECHECK_GAPS = 120
+#: A3 拼图批量复检的单页调用上限（每次调用可同时复检多个裁框，确定性封顶）。
+MAX_A3_BATCH_CALLS = 12
+#: A3 单页时间软上限（秒）：逼近即停止发起新批次，已证实的切口照常收口。
+A3_SOFT_SECONDS = 10.0
+#: 单页 A1~A3 复检总调用上限（跨阶段确定性封顶，A1/A2 先跑、A3 后用剩余预算）。
+MAX_PAGE_REPAIR_CALLS = 40
+#: 单页 A1~A3 复检总时间软上限（秒，从首次复检起算）：到点后新复检返回空结果，
+#: 已完成的修复照常保留，不阻塞整页感知。
+PAGE_REPAIR_SOFT_SECONDS = 13.5
 #: 复检放大倍数（A1/A2/A3 统一口径）。
 RECHECK_SCALE = 2
+#: 拼图批量复检：裁框之间/四周的留白与单张拼图画布上限（像素）。
+MONTAGE_GAP = 24
+MONTAGE_MAX_WIDTH = 3200
+MONTAGE_MAX_HEIGHT = 3600
 #: 复检框的最小置信度与最少字数：低于这条线的多半是图标被读成的单字。
 MIN_CONF = 0.75
 MIN_CHARS = 2
@@ -96,6 +110,109 @@ def _recheck(image, box: list[int], recheck: Callable | None) -> list[dict]:
         )
     out.sort(key=lambda row: (row["box"][1], row["box"][0]))
     return out
+
+
+def _recheck_boxes(
+    image,
+    boxes: list[list[int]],
+    recheck: Callable,
+    *,
+    call_budget: list[int] | None = None,
+    deadline: float | None = None,
+    gap: int = MONTAGE_GAP,
+    max_width: int = MONTAGE_MAX_WIDTH,
+    max_height: int = MONTAGE_MAX_HEIGHT,
+) -> list[list[dict]]:
+    """一次 OCR 批量复检多个裁框（2× 放大后拼成若干张图），结果坐标还原回原图。
+
+    与逐框 `_recheck` 同一口径：每个裁框内仍按 2× 裁切、结果框 `x,y,w,h // 2`
+    加回原框起点，最后按 `(y, x)` 排序。拼图用白底、留白隔开，避免行被合并；
+    超出张数预算 / 时间软上限就干净收口（剩余裁框返回空结果，不抛错）。
+    """
+    results: list[list[dict]] = [[] for _ in boxes]
+    patches: list[tuple[int, list[int], object]] = []
+    for index, box in enumerate(boxes):
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        patch = _crop_2x(image, box)
+        if patch is not None:
+            patches.append((index, [int(v) for v in box], patch))
+    if not patches:
+        return results
+    # 单列竖排：每张裁框独占一行（横向并排会被 DBNet 的 unclip 横向扩张并成一行，
+    # 整行 OCR 文本会串到相邻裁框上）。留白 `gap`，超限自动另起拼图批次。
+    batches: list[list[tuple[int, list[int], object, int, int]]] = []
+    current: list[tuple[int, list[int], object, int, int]] = []
+    x = y = gap
+    row_h = max_x = 0
+    for index, box, patch in patches:
+        ph, pw = int(patch.shape[0]), int(patch.shape[1])
+        del pw
+        if current and y + ph + gap > max_height:
+            batches.append(current)
+            current = []
+            y = gap
+        current.append((index, box, patch, gap, y))
+        y += ph + gap
+        row_h = max(row_h, ph)
+        max_x = max(max_x, patch.shape[1])
+    if current:
+        batches.append(current)
+    del row_h, max_x
+
+    for batch in batches:
+        if call_budget is not None and call_budget[0] <= 0:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        width = max(item[3] + int(item[2].shape[1]) + gap for item in batch)
+        height = max(item[4] + int(item[2].shape[0]) + gap for item in batch)
+        canvas = np.full((height, width, 3), 255, dtype=np.uint8)
+        regions: list[tuple[int, list[int], int, int, int, int]] = []
+        for index, box, patch, px, py in batch:
+            ph, pw = int(patch.shape[0]), int(patch.shape[1])
+            canvas[py:py + ph, px:px + pw] = patch
+            regions.append((index, box, px, py, pw, ph))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "recheck_many.png"
+            try:
+                from PIL import Image
+
+                Image.fromarray(canvas).save(path)
+            except Exception:  # noqa: BLE001 - 没有 PIL 就跳过这一批
+                continue
+            if call_budget is not None:
+                call_budget[0] -= 1
+            found = recheck(str(path)) or []
+        for item in found:
+            bbox = list(item.get("bbox") or [])
+            if len(bbox) != 4:
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            cx = float(bbox[0]) + float(bbox[2]) / 2.0
+            cy = float(bbox[1]) + float(bbox[3]) / 2.0
+            for index, box, px, py, pw, ph in regions:
+                if px <= cx <= px + pw and py <= cy <= py + ph:
+                    lx = int(bbox[0]) - px
+                    ly = int(bbox[1]) - py
+                    results[index].append(
+                        {
+                            "text": text,
+                            "box": [
+                                box[0] + lx // RECHECK_SCALE,
+                                box[1] + ly // RECHECK_SCALE,
+                                max(1, int(bbox[2]) // RECHECK_SCALE),
+                                max(1, int(bbox[3]) // RECHECK_SCALE),
+                            ],
+                            "confidence": float(item.get("confidence") or 0.0),
+                        }
+                    )
+                    break
+    for rows in results:
+        rows.sort(key=lambda row: (row["box"][1], row["box"][0]))
+    return results
 
 
 def _words(found: list[dict]) -> list[dict]:
@@ -228,6 +345,7 @@ def repair_icon_slots(
     evidence: Callable | None = None,
     blob_of: Callable | None = None,
     tol: int = 8,
+    batch: bool = False,
 ) -> int:
     """图标列里"框起点仍在图标槽内"的行：行内 2× 复检恰等于"去掉首字"的后缀才剥。
 
@@ -253,6 +371,7 @@ def repair_icon_slots(
         )
     fixed = 0
     budget = MAX_RECHECK
+    pending: list[tuple[dict, str, str, list[int], int]] = []
     for item in texts:
         if budget <= 0:
             break
@@ -272,6 +391,10 @@ def repair_icon_slots(
         if len(tail) < 2:
             continue
         head = text[0]
+        # 图标只会被 OCR 读成词符（数字/字母/汉字）；货币符号 `¥￥$`、标点、箭头
+        # 不是图标——`¥4.64` 被 2× 复检裁掉符号读成 `4.64` 时绝不能把价格符号剥掉。
+        if not _is_word_char(head):
+            continue
         if "\u4e00" <= head <= "\u9fff":
             if head_counts.get((head, int(round(box[0] / tol))), 0) < 3:
                 continue  # 汉字首字且同列不重复：更像"OCR 丢了个字"，不是图标
@@ -289,13 +412,27 @@ def repair_icon_slots(
         # （`工艺建模` 被读成 `艺建模`，白剥一个真字）。
         cut = max(0, min(cut - 3, box[2] - 4))
         text_box = [box[0] + cut, box[1], max(2, box[2] - cut), box[3]]
+        pending.append((item, text, tail, text_box, text_x))
+    if not pending:
+        return 0
+    if batch:
+        found_rows = _recheck_boxes(
+            image,
+            [entry[3] for entry in pending],
+            recheck,
+            call_budget=[MAX_RECHECK],
+        )
+    else:
+        found_rows = [_recheck(image, entry[3], recheck) for entry in pending]
+    for (item, text, tail, _text_box, text_x), found in zip(pending, found_rows):
         joined = _norm(
-            "".join(_norm(row["text"]) for row in _words(_recheck(image, text_box, recheck)))
+            "".join(_norm(row["text"]) for row in _words(found))
         )
         if joined != _norm(tail):
             continue
         if joined == _norm(text):
             continue  # 正文区读出来就是原文：图标没进文本，不许剥
+        box = list(item.get("box") or [])
         item["text"] = tail
         item["leading_icon"] = True
         item["box"] = [text_x, box[1], max(2, box[0] + box[2] - text_x), box[3]]
@@ -802,12 +939,211 @@ def _apply_gaps(
     return True
 
 
+def _half_sequence(found: list[dict]) -> str:
+    """从已复检的框列表拼半段词符序列；任一框低于 0.9 视为这次没读到。"""
+    if not found or any(row["confidence"] < 0.9 for row in found):
+        return ""
+    ordered = sorted(found, key=lambda row: row["box"][0])
+    return _norm_letters("".join(row["text"] for row in ordered))
+
+
+def _plausible_boundary(text: str, item: dict) -> bool:
+    """轻量文本预筛：整行没有任何可能被补空格的相邻词符边界就跳过。
+
+    强缝只接受 CJK↔拉丁（无需标尺）或拉丁↔拉丁（须同行已有 CJK↔拉丁空格作标尺）。
+    纯拉丁/纯数字行（`YOURNECKBREAK`、`ctrl+k`）连标尺都拿不到，提前跳过省掉
+    无效复检调用；符号/空白隔开的边界不算候选。
+    """
+    seq, raw = _word_seq(text)
+    has_cross = False
+    has_latin = False
+    for index in range(1, len(seq)):
+        if raw[index] != raw[index - 1] + 1:
+            continue
+        pair = {_char_class(seq[index - 1]), _char_class(seq[index])}
+        if pair == {"cjk", "latin"}:
+            has_cross = True
+        elif pair == {"latin"}:
+            has_latin = True
+    if has_cross:
+        return True
+    return has_latin and bool(item.get("_space_anchor"))
+
+
+def _repair_word_gaps_batch(
+    texts: list[dict],
+    image,
+    recheck: Callable,
+    *,
+    max_gaps_per_line: int = 6,
+) -> int:
+    """A3 批量版：先拼图批量复检左右半段，再按同一自证规则补空格。"""
+    started = time.monotonic()
+    deadline = started + A3_SOFT_SECONDS
+    call_budget = [MAX_A3_BATCH_CALLS]
+    gap_budget = MAX_RECHECK_GAPS
+    candidates: list[dict] = []
+    for item in texts:
+        text = str(item.get("text") or "").strip()
+        box = list(item.get("box") or [])
+        if len(box) != 4 or len(text) < 4 or not _has_latin(text):
+            continue
+        if "://" in text or "@" in text or "\\" in text:
+            continue
+        if not _plausible_boundary(text, item):
+            continue
+        wide, line_h = _wide_gaps(image, box)
+        if not wide or line_h <= 0:
+            continue
+        seq, raw_index = _word_seq(text)
+        if len(seq) < 4:
+            continue
+        picked: list[dict] = []
+        used = 0
+        for start, end, strong in wide:
+            if used >= max_gaps_per_line or gap_budget <= 0:
+                break
+            if not strong:
+                continue
+            if start < 2 or box[2] - end < 2:
+                continue
+            used += 1
+            gap_budget -= 1
+            left_box = [box[0], box[1], start, box[3]]
+            right_box = [box[0] + end, box[1], max(2, box[2] - end), box[3]]
+            picked.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "width": end - start,
+                    "left": [left_box, _pad_box(left_box)],
+                    "right": [right_box, _pad_box(right_box)],
+                }
+            )
+        if picked:
+            candidates.append(
+                {"item": item, "seq": seq, "raw_index": raw_index, "gaps": picked}
+            )
+    if not candidates:
+        for item in texts:
+            item.pop("_space_anchor", None)
+        return 0
+
+    # 三轮自适应批量复检（宽缝只需一侧自证）：
+    #   ① 全部候选缝的左半原框；② 左半原框没证成的，再把「左半加余量 + 右半原框」
+    #   合进同一批；③ 仍没证成的，再试「右半加余量」。失败样本才进入下一轮，避免
+    #   把四倍裁框都塞进 OCR。
+    half_results: dict[tuple[int, int, str, int], str] = {}
+
+    def _run_batch(specs: list[tuple[int, int, str, int, list[int]]]) -> None:
+        if not specs:
+            return
+        boxes = [spec[4] for spec in specs]
+        found = _recheck_boxes(
+            image, boxes, recheck, call_budget=call_budget, deadline=deadline
+        )
+        for spec, rows in zip(specs, found):
+            half_results[(spec[0], spec[1], spec[2], spec[3])] = _half_sequence(rows)
+
+    def _left_ok(ci: int, gi: int, seq: str, variants: int) -> int:
+        for vi in range(variants):
+            left = half_results.get((ci, gi, "L", vi), "")
+            if 2 <= len(left) < len(seq) and seq.startswith(left):
+                return len(left)
+        return 0
+
+    def _right_ok(ci: int, gi: int, seq: str, variants: int, start: int) -> int:
+        for vi in range(start, variants):
+            right = half_results.get((ci, gi, "R", vi), "")
+            if 2 <= len(right) < len(seq) and seq.endswith(right):
+                return len(seq) - len(right)
+        return 0
+
+    first_batch: list[tuple[int, int, str, int, list[int]]] = []
+    for ci, cand in enumerate(candidates):
+        for gi, gap in enumerate(cand["gaps"]):
+            first_batch.append((ci, gi, "L", 0, gap["left"][0]))
+    _run_batch(first_batch)
+
+    second_batch: list[tuple[int, int, str, int, list[int]]] = []
+    for ci, cand in enumerate(candidates):
+        for gi, gap in enumerate(cand["gaps"]):
+            if _left_ok(ci, gi, cand["seq"], 1):
+                continue
+            second_batch.append((ci, gi, "L", 1, gap["left"][1]))
+            second_batch.append((ci, gi, "R", 0, gap["right"][0]))
+    _run_batch(second_batch)
+
+    third_batch: list[tuple[int, int, str, int, list[int]]] = []
+    for ci, cand in enumerate(candidates):
+        for gi, gap in enumerate(cand["gaps"]):
+            seq = cand["seq"]
+            if _left_ok(ci, gi, seq, 2):
+                continue
+            if _right_ok(ci, gi, seq, 1, 0):
+                continue
+            third_batch.append((ci, gi, "R", 1, gap["right"][1]))
+    _run_batch(third_batch)
+
+    fixed = 0
+    for ci, cand in enumerate(candidates):
+        item = cand["item"]
+        seq = cand["seq"]
+        raw_index = cand["raw_index"]
+        text = str(item.get("text") or "").strip()
+        found_gaps: list[tuple[int, int, set[str]]] = []
+        for gi, gap in enumerate(cand["gaps"]):
+            cut = _left_ok(ci, gi, seq, len(gap["left"]))
+            if not cut:
+                cut = _right_ok(ci, gi, seq, len(gap["right"]), 0)
+            if not cut or cut < 2 or len(seq) - cut < 2:
+                continue
+            boundary = {_char_class(seq[cut - 1]), _char_class(seq[cut])}
+            if "digit" in boundary:
+                continue
+            if not (boundary == {"cjk", "latin"} or boundary == {"latin"}):
+                continue
+            between = text[raw_index[cut - 1] + 1:raw_index[cut]]
+            if between.strip():
+                continue
+            if " " in between:
+                continue
+            found_gaps.append((raw_index[cut], gap["width"], boundary))
+        if not found_gaps:
+            continue
+        anchors = [
+            width
+            for _pos, width, boundary in found_gaps
+            if boundary == {"cjk", "latin"}
+        ] + list(item.get("_space_anchor") or [])
+        insertions = []
+        for position, width, boundary in found_gaps:
+            if boundary == {"cjk", "latin"}:
+                insertions.append(position)
+            elif boundary == {"latin"}:
+                if any(ANCHOR_LOW * a <= width <= ANCHOR_HIGH * a for a in anchors):
+                    insertions.append(position)
+        if not insertions:
+            continue
+        if anchors:
+            item["_space_anchor"] = anchors[:4]
+        for position in sorted(set(insertions), reverse=True):
+            text = text[:position] + " " + text[position:]
+        item["text"] = text
+        item["word_gap_fixed"] = True
+        fixed += 1
+    for item in texts:
+        item.pop("_space_anchor", None)
+    return fixed
+
+
 def repair_word_gaps(
     texts: list[dict],
     image,
     *,
     recheck: Callable | None = None,
     max_gaps_per_line: int = 6,
+    batch: bool = False,
 ) -> int:
     """行内宽空白列 + 半段复检"自证"，才补回一个空格。
 
@@ -821,34 +1157,39 @@ def repair_word_gaps(
     原文的前缀**（或**右半是原文的后缀**），切口就是真实词边界，插入下标由字符串
     长度精确得出 —— 不推算、不猜。OCR 漏标点/引号归一化都不影响词符序列。
 
-    证据分两档，**先跑宽缝、再跑窄缝**：宽缝便宜且结论硬，先保证它不被预算挤掉；
-    窄缝（中英之间 ~0.25em）必须两侧切口完全一致才动手。
+    证据只走**高置信宽缝**（`>=0.35×字高` 且不大于 `0.8×字高`）：旧实现里的窄缝档
+    单侧切口永远对不上两侧一致、从未产生有效修复，v2.8.1 起直接剪掉，不再空白
+    烧复检预算；批量路径按「左半原框 → 左半加余量+右半原框 → 右半加余量」三轮
+    自适应复检，失败样本才进入下一轮。
 
     护栏（任一不满足就一个字都不动）：
     - 切口两侧都必须是 ≥2 个词符的真词（单字符前缀 `Q` 一律拒绝）；
     - 边界类型必须是 CJK↔拉丁 或 拉丁↔拉丁（标点侧、数字侧不动）；
     - 含 URL / 邮箱 / 反斜杠转义的串整条跳过；单驼峰专名（`DeepSeek`/`JavaScript`/…）
       在原图里本来就没有宽空白，像素层就过不了第一关。
+    - `batch=True` 时把全部候选半段拼图批量复检（单页调用封顶 + 时间软上限），
+      证据判据与逐条复检完全一致；默认 `batch=False` 保持逐框路径（单测桩用）。
     """
     if image is None or not texts or recheck is None:
         return 0
+    if batch:
+        return _repair_word_gaps_batch(
+            texts, image, recheck, max_gaps_per_line=max_gaps_per_line
+        )
     budget = [MAX_RECHECK_GAPS]
     fixed = 0
-    for strong_tier in (True, False):
-        for item in texts:
-            if budget[0] <= 0:
-                break
-            if item.get("word_gap_fixed") and not strong_tier:
-                continue
-            if _apply_gaps(
-                item,
-                image,
-                recheck,
-                budget,
-                strong_tier=strong_tier,
-                max_gaps_per_line=max_gaps_per_line,
-            ):
-                fixed += 1
+    for item in texts:
+        if budget[0] <= 0:
+            break
+        if _apply_gaps(
+            item,
+            image,
+            recheck,
+            budget,
+            strong_tier=True,
+            max_gaps_per_line=max_gaps_per_line,
+        ):
+            fixed += 1
     for item in texts:
         item.pop("_space_anchor", None)
     return fixed
