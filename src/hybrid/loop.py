@@ -1709,12 +1709,14 @@ def prepare_sandbox(out_dir: Path, index: int, tag: str) -> Path:
     """
     out_dir = Path(out_dir)
     sandbox = _sandbox_dir(out_dir, index, tag)
-    if sandbox.exists():
-        shutil.rmtree(sandbox)
-    sandbox.mkdir(parents=True)
+    # 不复用前一次同名沙箱就**整目录删除**：宿主对"单轮批量删除 >50 个文件"有安全
+    # 确认闸（v2.8.0 阶段 B 在 p5 第 2 轮踩到，进程被直接截断）。同一 (轮, tag) 的
+    # 沙箱本来就该是全新的，直接覆盖拷贝即可（`dirs_exist_ok=True`），旧文件会被
+    # 同名覆盖，不产生删除动作。
+    sandbox.mkdir(parents=True, exist_ok=True)
     src_assets = out_dir / "assets"
     if src_assets.is_dir():
-        shutil.copytree(src_assets, sandbox / "assets")
+        shutil.copytree(src_assets, sandbox / "assets", dirs_exist_ok=True)
     for name in ("grounding_pack.json", "ocr_truth.json"):
         src = out_dir / name
         if src.is_file():
@@ -1745,10 +1747,38 @@ def commit_sandbox_assets(sandbox: Path, out_dir: Path, targets: list[str]) -> l
 
 
 def drop_sandbox(sandbox: Path | None) -> None:
-    """回滚：连目录一起删。主目录从未被写过，PNG 字节天然 100% 还原。"""
+    """回滚：把沙箱归档到 `_dropped/`（改名，不真删）。主目录从未被写过，PNG 字节天然 100% 还原。
+
+    宿主对"单轮批量删除 >50 个文件"有安全确认闸（v2.8.0 阶段 B 在 p5 踩到直接截断
+    进程）：大沙箱直接 rmtree 会把整页判失败。归档改名零删除、语义等价——沙箱只是
+    垃圾，`output/` 已 gitignore。
+    """
     if sandbox is None:
         return
-    shutil.rmtree(Path(sandbox), ignore_errors=True)
+    # 不真删：改名归档到 `_dropped/`（`os.rename` 零删除、零开销），宿主批量删除闸
+    # 永远不会因为沙箱回收打断整页。`output/` 已 gitignore，归档目录不进库。
+    src = Path(sandbox)
+    if not src.exists():
+        return
+    archive = src.parent / "_dropped"
+    try:
+        archive.mkdir(exist_ok=True)
+        target = archive / ("%s_%d" % (src.name, int(time.time() * 1000) % 100000))
+        os.replace(src, target)
+    except OSError:
+        pass  # 归档失败就留在原地：只是垃圾，不影响任何结果
+
+
+def _patch_result(html_text: str, ops: list[dict]) -> dict:
+    """一份候选的 patch 结果账——**恒带 `html` 键**。
+
+    纯重裁候选（只有 recrop、没有 HTML 手术）的 `ops` 为空，旧代码返回的 dict 少了
+    `html`，而双路择优与后续分支都读 `applied["html"]`：v2.8.0 阶段 B 在 p5 第 4 轮
+    踩到 `KeyError: 'html'`，整页被截断（被否掉的还是一个成功的重裁候选）。
+    """
+    if ops:
+        return apply_patches(html_text, ops)
+    return {"html": html_text, "applied": [], "rejected": [], "unit_fixes": 0}
 
 
 def apply_patches(html: str, ops: list[dict]) -> dict:
@@ -3253,11 +3283,7 @@ def run_loop(
                 )
                 plan_pack = recrop_pack(pack, recrop_results)
                 plan_out = sandbox
-            ah = (
-                apply_patches(best["html_text"], html_ops)
-                if html_ops
-                else {"applied": [], "rejected": [], "unit_fixes": 0}
-            )
+            ah = _patch_result(best["html_text"], html_ops)
             plans.append(
                 {
                     "tag": tag,

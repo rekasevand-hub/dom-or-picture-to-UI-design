@@ -423,3 +423,41 @@ def test_asset_content_rois_sort_by_diff_and_cap():
     )
     assert len(rows) == 1
     assert rows[0]["src"] == "assets/a.png"
+
+
+# ── v2.8.0 阶段 B 真机跑出来的两处回归护栏 ────────────────────────────────
+
+
+def test_prepare_sandbox_is_idempotent_and_drop_archives(project):
+    """沙箱重入不再整目录 rmtree（会撞宿主批量删除闸），回收改成归档改名。
+
+    v2.8.0 阶段 B 里 p5 第 2 轮因为 `prepare_sandbox` 对同名沙箱 `shutil.rmtree`（>50
+    文件）被宿主安全闸截断；同一 (轮, tag) 本来就不该重建，覆盖同名文件即可。
+    """
+    out = project["out_dir"]
+    first = loop.prepare_sandbox(out, 1, "p0")
+    stale = first / "assets" / "_stale_from_prev.png"
+    stale.write_bytes(b"stale")
+
+    again = loop.prepare_sandbox(out, 1, "p0")  # 重入：不许删目录
+    assert again == first
+    assert stale.exists()
+    assert (first / "assets" / "brand_logo.png").is_file()
+
+    loop.drop_sandbox(first)  # 回收：归档到 _dropped/，不删文件
+    assert not first.exists()
+    dropped = out / "_dropped"
+    assert dropped.is_dir() and any(dropped.iterdir())
+
+
+def test_patch_result_always_has_html_key():
+    """纯重裁候选（html_ops 为空）也要带 `html`：p5 第 4 轮的 KeyError: 'html'。"""
+    res = loop._patch_result("<html>base</html>", [])
+    assert res["html"] == "<html>base</html>"
+    assert res["applied"] == [] and res["rejected"] == []
+
+    patched = loop._patch_result(
+        "<p>old</p>",
+        [{"op": "replace_text", "find": "old", "replace": "new"}],
+    )
+    assert "html" in patched and patched["html"].endswith("new</p>")
