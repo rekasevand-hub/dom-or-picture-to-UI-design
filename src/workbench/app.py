@@ -360,11 +360,13 @@ def create_app(
         services_probe = await run_in_threadpool(probe_all, config_obj)
         running_job = await run_in_threadpool(db.get_running_job)
         queued = await run_in_threadpool(db.count_by_status, "queued")
+        client_host = auth.client_ip(request)
         return {
             "status": "ok",
             "version": __version__,
             "app_version": app_version(),
             "lan_mode": config_obj.lan_mode,
+            "client_is_local": auth.is_loopback_ip(client_host),
             "bind": {"host": config_obj.host, "port": config_obj.port},
             "urls": config_obj.advertised_urls(),
             "auth_required": config_obj.auth_required,
@@ -1085,11 +1087,54 @@ def create_app(
             },
         )
 
-    # 预留静态前端挂载位（v3.0.1）：目录存在时才挂载，不影响当前 API
+    # ── v3.0.1 静态前端托管（零构建原生前端；不影响既有 /api/* 路由） ──
     static_dir = PROJECT_ROOT / "src" / "workbench" / "static"
-    if static_dir.is_dir():
-        from fastapi.staticfiles import StaticFiles
+    index_path = static_dir / "index.html"
+    static_media_types = {
+        ".html": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".js": "text/javascript; charset=utf-8",
+        ".mjs": "text/javascript; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".json": "application/json; charset=utf-8",
+        ".png": "image/png",
+        ".ico": "image/x-icon",
+        ".woff2": "font/woff2",
+    }
 
-        app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
+    @app.get("/", include_in_schema=False)
+    async def frontend_index() -> FileResponse:
+        if not index_path.is_file():
+            raise HTTPException(status_code=404, detail="前端静态资源未安装")
+        return FileResponse(
+            str(index_path),
+            media_type=static_media_types[".html"],
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
+    @app.get("/static/{asset_path:path}", include_in_schema=False)
+    async def frontend_static(asset_path: str) -> FileResponse:
+        if not static_dir.is_dir():
+            raise HTTPException(status_code=404, detail="前端静态资源未安装")
+        try:
+            base = static_dir.resolve()
+            target = (static_dir / asset_path).resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="静态资源不存在") from exc
+        if not target.is_relative_to(base) or not target.is_file():
+            raise HTTPException(status_code=404, detail="静态资源不存在")
+        media_type = static_media_types.get(target.suffix.lower())
+        return FileResponse(
+            str(target),
+            media_type=media_type,
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     return app
