@@ -1,4 +1,4 @@
-/* 主次 Tab 提交台：截图上传/拖拽/粘贴 + 网页零 Token URL 提交 */
+/* 提交台：截图上传/拖拽/粘贴 + 网页零 Token URL 提交 */
 
 import { createJobWithImage, createJobWithUrl } from './api.js';
 import { escapeHtml, formatBytes, toast } from './ui.js';
@@ -9,15 +9,15 @@ const ALLOWED_EXT = /\.(png|jpe?g|webp)$/i;
 const STORAGE_KEY = 'workbench.submittedBy';
 
 const TIER_HINTS = {
-  economy: '$0.20 · 省钱',
-  medium: '$0.50 · 均衡',
-  flagship: '$0.70 · 旗舰',
+  economy: '$0.20',
+  medium: '$0.50',
+  flagship: '$0.70',
 };
 
 const PRESET_HINTS = {
-  fast: '~1.5–2 min',
-  quality: '~7–9 min',
-  refine: '4 轮闭环',
+  fast: '~2 min',
+  quality: '~8 min',
+  refine: '4 轮',
 };
 
 export function createSubmitController({ getHealth, onJobCreated } = {}) {
@@ -108,6 +108,7 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
     });
     setFormError('');
     updateSubmitLabel();
+    updateFigmaWarnings();
   }
 
   function isAllowedImage(file) {
@@ -125,7 +126,7 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
     if (!hasImage) return;
     previewImg.src = state.previewUrl;
     previewName.textContent = state.imageFile.name || 'clipboard.png';
-    const dims = state.imageWidth && state.imageHeight ? `${state.imageWidth}×${state.imageHeight}px · ` : '';
+    const dims = state.imageWidth && state.imageHeight ? `${state.imageWidth}×${state.imageHeight} · ` : '';
     previewSub.textContent = `${dims}${formatBytes(state.imageFile.size)}`;
   }
 
@@ -193,8 +194,8 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
   function updateFigmaWarnings() {
     const bridge = state.health && state.health.services && state.health.services.figma_bridge;
     const offline = Boolean(state.health && bridge && bridge.ok === false);
-    const showImage = offline && state.activeTab === 'screenshot' && imageTool.value === 'figma';
-    const showPage = offline && state.activeTab === 'webpage' && pageTool.value === 'figma';
+    const showImage = offline && state.activeTab === 'screenshot' && imageTool && imageTool.value === 'figma';
+    const showPage = offline && state.activeTab === 'webpage' && pageTool && pageTool.value === 'figma';
     if (figmaWarning) figmaWarning.classList.toggle('hidden', !showImage);
     if (pageFigmaWarning) pageFigmaWarning.classList.toggle('hidden', !showPage);
   }

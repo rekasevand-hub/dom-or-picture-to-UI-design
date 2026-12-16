@@ -1,4 +1,4 @@
-/* 共享 UI 工具：转义、图标、Toast、格式化、常量映射 */
+/* 共享 UI 工具：转义、图标、Toast、格式化、状态与阶段映射 */
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -30,6 +30,14 @@ export const STATUS_META = {
 
 export const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 
+export function statusDotClass(status) {
+  if (status === 'running') return 'dot run';
+  if (status === 'succeeded') return 'dot ok';
+  if (status === 'failed') return 'dot err';
+  if (status === 'cancelled' || status === 'interrupted') return 'dot warn';
+  return 'dot';
+}
+
 export const STAGE_META = {
   queued: { label: '排队', full: '排队中' },
   preparing: { label: '准备', full: '准备中' },
@@ -49,6 +57,12 @@ export const ROUTE_LABELS = {
   dom: 'DOM 零 Token',
 };
 
+export const ROUTE_SHORTS = {
+  hybrid: 'Hybrid',
+  'omni-cv': 'Omni-CV',
+  dom: 'DOM',
+};
+
 export function statusLabel(status) {
   return (STATUS_META[status] && STATUS_META[status].label) || status || '未知';
 }
@@ -59,6 +73,10 @@ export function stageLabel(stage) {
 
 export function routeLabel(route) {
   return ROUTE_LABELS[route] || route || '—';
+}
+
+export function routeShort(route) {
+  return ROUTE_SHORTS[route] || route || '—';
 }
 
 export function formatDuration(seconds) {

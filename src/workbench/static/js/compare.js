@@ -1,14 +1,20 @@
-/* 卷帘像素验收台（卷帘拖拽 / 并排 / 适应画布 / 100%）+ 一键交付栏 */
+/* 卷帘像素验收台（卷帘 / 并排 / 适应 / 100%）+ 动作条内联交付按钮 */
 
 import { bundleUrl } from './api.js';
 import { escapeHtml, formatBytes, icon, toast } from './ui.js';
 
+function openReuseMenu(open) {
+  const menu = document.getElementById('reuse-menu');
+  const btn = document.getElementById('reuse-menu-btn');
+  if (!menu) return;
+  menu.classList.toggle('hidden', !open);
+  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
 export function createCompareController({ onReuse } = {}) {
   const panel = document.getElementById('compare-panel');
-  const jobLabel = document.getElementById('compare-job-label');
   const compareEmpty = document.getElementById('compare-empty');
   const compareBody = document.getElementById('compare-body');
-  const selectors = document.getElementById('compare-selectors');
   const baseSelect = document.getElementById('compare-base-select');
   const overlaySelect = document.getElementById('compare-overlay-select');
   const note = document.getElementById('compare-note');
@@ -21,7 +27,6 @@ export function createCompareController({ onReuse } = {}) {
   const labelA = document.getElementById('compare-label-a');
   const labelB = document.getElementById('compare-label-b');
   const percent = document.getElementById('compare-percent');
-  const ruler = document.getElementById('compare-ruler');
   const modeGroup = document.getElementById('compare-mode');
   const zoomGroup = document.getElementById('compare-zoom');
   const deliveryCard = document.getElementById('delivery-card');
@@ -53,7 +58,7 @@ export function createCompareController({ onReuse } = {}) {
       views.push({
         key: 'ref',
         role: 'ref',
-        label: `上传原图 REF${refInfo.fileName ? ` · ${refInfo.fileName}` : ''}`,
+        label: `REF · ${refInfo.fileName || '上传原图'}`,
         url: refInfo.previewUrl,
       });
       seen.add('ref');
@@ -66,10 +71,10 @@ export function createCompareController({ onReuse } = {}) {
       let label;
       if (artifact.role === 'screenshot') {
         label = artifact.path.startsWith('run_figma/')
-          ? '浏览器截图 · final.html'
+          ? 'final.html 截图'
           : '浏览器截图 · 00_screenshot.png';
       } else if (artifact.role === 'figma_export') {
-        label = 'Figma 导出图 · export.png';
+        label = 'Figma 导出 · export.png';
       } else if (artifact.role === 'render_png' || artifact.path === 'render.png') {
         label = '渲染预览 · render.png';
       } else if (artifact.path.endsWith('11_som.png')) {
@@ -121,7 +126,6 @@ export function createCompareController({ onReuse } = {}) {
         button.classList.toggle('active', button.dataset.mode === state.mode);
       });
     }
-    if (ruler) ruler.classList.toggle('is-hidden', state.mode !== 'curtain');
     if (state.mode === 'curtain') applySplit();
   }
 
@@ -141,12 +145,18 @@ export function createCompareController({ onReuse } = {}) {
   function updateNote() {
     if (!note) return;
     const count = state.views.length;
+    if (!count) {
+      note.textContent = '';
+      return;
+    }
     if (count <= 1) {
-      note.textContent = '仅检测到 1 张图像，已同图对照占位（等待更多产物）';
+      note.textContent = '单图视图 · 暂无可对照产物';
+    } else if (state.mode === 'side') {
+      note.textContent = `并排对比 · ${count} 个视图`;
     } else if (state.zoom === '100') {
-      note.textContent = `100% 原始像素 · ${state.natural.width}×${state.natural.height} · 可滚动查看`;
+      note.textContent = `100% 原始像素 · ${state.natural.width}×${state.natural.height}`;
     } else {
-      note.textContent = `${count} 个图像视图 · 拖拽分割线 0%–100% 对比`;
+      note.textContent = `${count} 个视图 · 拖拽分割线对比`;
     }
   }
 
@@ -178,7 +188,6 @@ export function createCompareController({ onReuse } = {}) {
 
   function renderCompare() {
     const views = state.views;
-    if (jobLabel) jobLabel.textContent = state.job ? `#${String(state.job.id).slice(0, 8)}` : '';
     renderSelectors();
     if (!views.length) {
       if (compareBody) compareBody.classList.add('hidden');
@@ -186,9 +195,9 @@ export function createCompareController({ onReuse } = {}) {
         compareEmpty.classList.remove('hidden');
         const emptyText = compareEmpty.querySelector('span');
         if (emptyText) {
-          if (!state.job) emptyText.textContent = '选择一个任务后，这里会加载上传原图 / 浏览器截图 / Figma 导出图用于卷帘验收';
+          if (!state.job) emptyText.textContent = '选择或提交一个任务，完成后在此卷帘对比像素产物';
           else if (state.job.status === 'queued' || state.job.status === 'running') emptyText.textContent = '任务运行中，图像产物生成后会自动出现在这里';
-          else emptyText.textContent = '该任务暂无可用于对比的图像产物（上传原图 / 浏览器截图 / Figma 导出图）';
+          else emptyText.textContent = '该任务暂无可用于对比的图像产物';
         }
       }
       return;
@@ -211,52 +220,40 @@ export function createCompareController({ onReuse } = {}) {
     const job = state.job;
     const artifacts = state.artifacts || [];
     if (!job) {
-      deliveryCard.innerHTML = `
-        <div class="card-head"><div class="card-title">${icon('i-package')}一键交付</div></div>
-        <div class="ledger-empty">提交任务并完成后，这里会按实际产物点亮下载按钮。</div>
-      `;
+      deliveryCard.innerHTML = '';
       return;
     }
-    const rp = findArtifact(artifacts, 'prototype_rp', 'axure');
-    const finalHtml = findArtifact(artifacts, 'final_html');
-    const bundleReady = artifacts.length > 0;
-    const rpLabel = rp ? `下载 Axure .rp <span class="deliver-meta">${formatBytes(rp.size)}</span>` : 'Axure .rp <span class="deliver-meta">暂无</span>';
-    const htmlLabel = finalHtml ? `新标签预览 final.html <span class="deliver-meta">沙箱只读</span>` : 'final.html <span class="deliver-meta">暂无</span>';
-    const bundleLabel = bundleReady ? `下载整包 bundle.zip <span class="deliver-meta">${artifacts.length} 个产物</span>` : 'bundle.zip <span class="deliver-meta">暂无</span>';
-
-    const rpButton = rp
-      ? `<a class="deliver-btn is-primary" href="${escapeHtml(rp.url)}" download data-artifact-role="prototype_rp">${icon('i-download')}<span>${rpLabel}</span></a>`
-      : `<span class="deliver-btn is-disabled" data-artifact-role="prototype_rp">${icon('i-download')}<span>${rpLabel}</span></span>`;
-    const htmlButton = finalHtml
-      ? `<a class="deliver-btn" href="${escapeHtml(finalHtml.url)}" target="_blank" rel="noopener" data-action="preview_html">${icon('i-external')}<span>${htmlLabel}</span></a>`
-      : `<span class="deliver-btn is-disabled" data-action="preview_html">${icon('i-external')}<span>${htmlLabel}</span></span>`;
-    const bundleButton = bundleReady
-      ? `<a class="deliver-btn" href="${bundleUrl(job.id)}" download data-action="bundle">${icon('i-package')}<span>${bundleLabel}</span></a>`
-      : `<span class="deliver-btn is-disabled" data-action="bundle">${icon('i-package')}<span>${bundleLabel}</span></span>`;
-
+    const rp = artifacts.find((item) => item && item.role === 'prototype_rp');
+    const finalHtml = artifacts.find((item) => item && item.role === 'final_html');
+    const parts = [];
+    if (rp) {
+      parts.push(
+        `<a class="action-btn" href="${escapeHtml(rp.url)}" download data-artifact-role="prototype_rp" title="下载 Axure 原型 .rp">${icon('i-download')}<span>下载 .rp</span><span class="ab-meta">${formatBytes(rp.size)}</span></a>`
+      );
+    }
+    if (finalHtml) {
+      parts.push(
+        `<a class="action-btn" href="${escapeHtml(finalHtml.url)}" target="_blank" rel="noopener" data-action="preview_html" title="新标签安全预览 final.html">${icon('i-external')}<span>HTML</span></a>`
+      );
+    }
+    if (artifacts.length > 0) {
+      parts.push(
+        `<a class="action-btn" href="${bundleUrl(job.id)}" download data-action="bundle" title="下载整包 bundle.zip">${icon('i-package')}<span>bundle.zip</span></a>`
+      );
+    }
     const showReuse = job.route === 'hybrid' && job.status === 'succeeded';
-    const reuseHtml = showReuse
-      ? `<div class="reuse-row">
-           <button type="button" class="reuse-btn" data-reuse-tool="axure" ${state.reusing ? 'disabled' : ''}>${icon('i-zap')}<span>零成本补发 Axure</span></button>
-           <button type="button" class="reuse-btn" data-reuse-tool="figma" ${state.reusing ? 'disabled' : ''}>${icon('i-zap')}<span>零成本补发 Figma</span></button>
-         </div>
-         <div class="delivery-hint">--hybrid-reuse 复用既有真值包与 final.html，不再调用视觉模型。</div>`
-      : '';
-    let hint = '';
-    if (job.status === 'queued' || job.status === 'running') hint = '任务运行中，产物生成后按钮会自动点亮。';
-    else if (job.status === 'succeeded') hint = '按钮按实际产物点亮；bundle.zip 打包关键交付物。';
-    else hint = `任务状态：${job.status}，暂无完整交付物。`;
-
-    deliveryCard.innerHTML = `
-      <div class="card-head"><div class="card-title">${icon('i-package')}一键交付</div><span class="card-tag">artifacts</span></div>
-      <div class="delivery-actions" id="delivery-actions">
-        ${rpButton}
-        ${htmlButton}
-        ${bundleButton}
-      </div>
-      ${reuseHtml}
-      <div class="delivery-hint">${escapeHtml(hint)}</div>
-    `;
+    if (showReuse) {
+      parts.push(
+        `<div class="reuse-wrap">
+           <button type="button" class="action-btn" id="reuse-menu-btn" aria-haspopup="menu" aria-expanded="false" title="--hybrid-reuse 零 LLM 复用既有真值包" ${state.reusing ? 'disabled' : ''}>${icon('i-zap')}<span>${state.reusing ? '复用中…' : '零成本复用'}</span></button>
+           <div class="reuse-menu hidden" id="reuse-menu" role="menu">
+             <button type="button" class="menu-item" data-reuse-tool="axure" role="menuitem">补发 Axure</button>
+             <button type="button" class="menu-item" data-reuse-tool="figma" role="menuitem">补发 Figma</button>
+           </div>
+         </div>`
+      );
+    }
+    deliveryCard.innerHTML = parts.join('');
   }
 
   function update({ job, artifacts, report, refInfo } = {}) {
@@ -292,8 +289,18 @@ export function createCompareController({ onReuse } = {}) {
   }
 
   function handleDeliveryClick(event) {
+    const menuButton = event.target.closest('#reuse-menu-btn');
+    if (menuButton) {
+      event.stopPropagation();
+      const menu = document.getElementById('reuse-menu');
+      const willOpen = Boolean(menu && menu.classList.contains('hidden'));
+      openReuseMenu(willOpen);
+      return;
+    }
     const reuseButton = event.target.closest('[data-reuse-tool]');
-    if (!reuseButton || state.reusing || !state.job) return;
+    if (!reuseButton) return;
+    openReuseMenu(false);
+    if (state.reusing || !state.job) return;
     const tool = reuseButton.dataset.reuseTool;
     if (typeof onReuse !== 'function') return;
     state.reusing = true;
@@ -397,6 +404,9 @@ export function createCompareController({ onReuse } = {}) {
     if (deliveryCard) {
       deliveryCard.addEventListener('click', handleDeliveryClick);
     }
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('.reuse-wrap')) openReuseMenu(false);
+    });
   }
 
   function init() {

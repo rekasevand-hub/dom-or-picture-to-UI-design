@@ -1,4 +1,4 @@
-/* 应用入口：鉴权编排 + 健康条 / 提交台 / 队列详情 / 卷帘对比 控制器接线 */
+/* 应用入口：主题切换 / 鉴权编排 / 健康条 / 提交台 / 队列详情 / 卷帘验收台 */
 
 import {
   getAuthStatus,
@@ -18,6 +18,7 @@ const authToken = document.getElementById('auth-token');
 const authError = document.getElementById('auth-error');
 const authLoginBtn = document.getElementById('auth-login-btn');
 const logoutBtn = document.getElementById('logout-btn');
+const themeToggle = document.getElementById('theme-toggle');
 
 const refStore = new Map();
 let healthCtl = null;
@@ -25,6 +26,38 @@ let submitCtl = null;
 let jobsCtl = null;
 let compareCtl = null;
 let started = false;
+
+function applyTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  if (themeToggle) {
+    const label = next === 'dark' ? '切换到浅色主题' : '切换到暗色主题';
+    themeToggle.title = label;
+    themeToggle.setAttribute('aria-label', label);
+  }
+}
+
+function initTheme() {
+  let saved = 'light';
+  try {
+    saved = window.localStorage.getItem('workbench.theme') || 'light';
+  } catch {
+    saved = 'light';
+  }
+  applyTheme(saved === 'dark' ? 'dark' : 'light');
+  if (themeToggle) {
+    themeToggle.addEventListener('click', () => {
+      const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+      const next = current === 'dark' ? 'light' : 'dark';
+      applyTheme(next);
+      try {
+        window.localStorage.setItem('workbench.theme', next);
+      } catch {
+        /* ignore */
+      }
+    });
+  }
+}
 
 function showAuthOverlay(message = '') {
   if (!authOverlay) return;
@@ -62,6 +95,9 @@ function startWorkbench() {
         refInfo: job ? refStore.get(job.id) : null,
       });
     },
+    onQueueChange: () => {
+      if (healthCtl) healthCtl.refresh();
+    },
   });
 
   compareCtl = createCompareController({
@@ -72,6 +108,7 @@ function startWorkbench() {
         await jobsCtl.refreshList({ silent: true });
         await jobsCtl.selectJob(newJob.id);
       }
+      if (healthCtl) healthCtl.refresh();
     },
   });
 
@@ -83,6 +120,7 @@ function startWorkbench() {
         await jobsCtl.refreshList({ silent: true });
         await jobsCtl.selectJob(job.id);
       }
+      if (healthCtl) healthCtl.refresh();
     },
   });
 
@@ -118,7 +156,7 @@ function bindGlobalEvents() {
   if (authForm) {
     authForm.addEventListener('submit', async (event) => {
       event.preventDefault();
-      const token = (authToken && authToken.value ? authToken.value.trim() : '');
+      const token = authToken && authToken.value ? authToken.value.trim() : '';
       if (!token) {
         if (authError) {
           authError.textContent = '请输入访问口令';
@@ -159,6 +197,7 @@ function bindGlobalEvents() {
 }
 
 function main() {
+  initTheme();
   bindGlobalEvents();
   checkAuthAndBoot();
 }

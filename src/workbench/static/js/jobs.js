@@ -1,4 +1,4 @@
-/* 双栏任务队列 + 任务详情（SSE 进度 / 指标账本 / 日志 / 操作） */
+/* 任务队列 + 详情动作条 / 内联步骤 / 单行指标带 / SSE / 底部日志抽屉 */
 
 import {
   cancelJob,
@@ -11,35 +11,34 @@ import {
   retryJob,
 } from './api.js';
 import {
-  $,
+  copyText,
   escapeHtml,
-  formatClock,
   formatDuration,
   formatMoney,
   formatPercent,
   formatTime,
   icon,
+  routeShort,
   STAGE_INDEX,
   STAGE_META,
   STAGE_ORDER,
+  statusDotClass,
   statusLabel,
-  routeLabel,
+  stageLabel,
   TERMINAL_STATUSES,
   toast,
-  copyText,
 } from './ui.js';
 
 function escapeAttr(value) {
   return escapeHtml(value).replace(/\n/g, ' ');
 }
 
-export function createJobsController({ onContext } = {}) {
+export function createJobsController({ onContext, onQueueChange } = {}) {
   const jobList = document.getElementById('job-list');
   const jobCount = document.getElementById('job-count');
   const jobFilter = document.getElementById('job-filter');
   const jobsRefresh = document.getElementById('jobs-refresh');
-  const detailEmpty = document.getElementById('detail-empty');
-  const detailContent = document.getElementById('detail-content');
+
   const detailId = document.getElementById('detail-id');
   const detailStatus = document.getElementById('detail-status');
   const detailRoute = document.getElementById('detail-route');
@@ -49,11 +48,14 @@ export function createJobsController({ onContext } = {}) {
   const detailCancel = document.getElementById('detail-cancel');
   const detailRetry = document.getElementById('detail-retry');
   const sseStatus = document.getElementById('sse-status');
+
   const progressTrack = document.getElementById('progress-track');
   const stageMessage = document.getElementById('stage-message');
   const detailError = document.getElementById('detail-error');
   const ledgerCard = document.getElementById('ledger-card');
+
   const logPanel = document.getElementById('log-panel');
+  const logToggle = document.getElementById('log-toggle');
   const logMeta = document.getElementById('log-meta');
   const logOutput = document.getElementById('log-output');
   const logStreamSegment = document.getElementById('log-stream-segment');
@@ -71,17 +73,24 @@ export function createJobsController({ onContext } = {}) {
     loadToken: 0,
     eventSource: null,
     sseFinished: new Set(),
+    liveJobs: new Set(),
     lastEventIds: new Map(),
     runtimeStages: new Map(),
     stageMessages: new Map(),
+    logOpen: false,
     logStream: 'stdout',
     logLines: [],
+    logCounts: { stdout: 0, stderr: 0 },
+    logCountsLoaded: false,
     logTimer: null,
     artifactTimer: null,
     listTimer: null,
-    firstListDone: false,
     actionBusy: false,
   };
+
+  function notifyQueueChange() {
+    if (typeof onQueueChange === 'function') onQueueChange();
+  }
 
   function jobSummaryFromCache(jobId) {
     return state.jobs.find((item) => item.id === jobId) || null;
@@ -96,7 +105,7 @@ export function createJobsController({ onContext } = {}) {
 
   function durationOf(job) {
     const summary = job && job.result_summary;
-    if (summary && (summary.total_seconds !== null && summary.total_seconds !== undefined)) {
+    if (summary && summary.total_seconds !== null && summary.total_seconds !== undefined) {
       return formatDuration(summary.total_seconds);
     }
     if (job && job.started_at && job.finished_at) {
@@ -108,7 +117,7 @@ export function createJobsController({ onContext } = {}) {
     return '—';
   }
 
-  // ── 任务列表 ─────────────────────────────────────────────
+  // ── 任务列表（Linear 风高密度两行） ──────────────────────
   function renderList() {
     if (!jobList) return;
     if (jobCount) jobCount.textContent = String(state.jobs.length);
@@ -119,28 +128,29 @@ export function createJobsController({ onContext } = {}) {
     jobList.innerHTML = state.jobs
       .map((job) => {
         const selected = job.id === state.selectedJobId;
-        const pos = job.status === 'queued' && job.queue_position ? `<span class="queue-pos">#${escapeHtml(job.queue_position)} 排队</span>` : '';
         const summary = job.result_summary || {};
+        const dur = summary.total_seconds !== null && summary.total_seconds !== undefined
+          ? formatDuration(summary.total_seconds)
+          : durationOf(job);
         const toolText = String(job.tool || '').toUpperCase();
-        const routeCls = job.route === 'dom' ? 'route-dom' : '';
+        const presetBits = [job.preset, job.tier].filter(Boolean).join(' · ');
+        const pos = job.status === 'queued' && job.queue_position
+          ? `<span class="job-pos">排队 #${escapeHtml(job.queue_position)}</span>`
+          : '';
         return `
           <button type="button" class="job-item ${selected ? 'is-selected' : ''}" data-job-id="${escapeAttr(job.id)}" role="listitem" aria-pressed="${selected ? 'true' : 'false'}">
-            <div class="job-item-top">
-              <span class="status-badge status-${escapeAttr(job.status)}">${escapeHtml(statusLabel(job.status))}</span>
+            <span class="job-row1">
+              <span class="${statusDotClass(job.status)}"></span>
               <span class="job-id">#${escapeHtml(String(job.id).slice(0, 6))}</span>
-              <span class="job-time">${escapeHtml(formatTime(job.created_at))}</span>
-            </div>
-            <div class="job-item-mid">
-              <span class="job-route ${routeCls}">${escapeHtml(routeLabel(job.route))}</span>
+              <span class="job-route">${escapeHtml(routeShort(job.route))}</span>
               <span class="job-tool">${escapeHtml(toolText)}</span>
-              ${job.preset ? `<span class="job-tool">${escapeHtml(job.preset)}</span>` : ''}
-              ${job.tier ? `<span class="job-tool">${escapeHtml(job.tier)}</span>` : ''}
-            </div>
-            <div class="job-item-bottom">
-              <span class="job-submitter">${icon('i-user')}${escapeHtml(job.submitted_by || 'anonymous')}</span>
+              <span class="job-dur">${escapeHtml(dur)}</span>
+            </span>
+            <span class="job-row2">
+              <span class="job-sub">${escapeHtml(job.submitted_by || 'anonymous')}${presetBits ? ` · ${escapeHtml(presetBits)}` : ''}</span>
               ${pos}
-              <span class="job-duration">${summary.total_seconds !== null && summary.total_seconds !== undefined ? escapeHtml(formatDuration(summary.total_seconds)) : escapeHtml(durationOf(job))}</span>
-            </div>
+              <span class="job-time">${escapeHtml(formatTime(job.created_at))}</span>
+            </span>
           </button>
         `;
       })
@@ -157,7 +167,11 @@ export function createJobsController({ onContext } = {}) {
       if (state.selectedJobId) {
         const cached = jobSummaryFromCache(state.selectedJobId);
         if (cached && state.selectedJob) {
-          state.selectedJob = { ...state.selectedJob, ...cached, result_summary: state.selectedJob.result_summary || cached.result_summary };
+          state.selectedJob = {
+            ...state.selectedJob,
+            ...cached,
+            result_summary: state.selectedJob.result_summary || cached.result_summary,
+          };
         }
       }
       if (autoSelect && !state.selectedJobId && state.jobs.length > 0) {
@@ -168,40 +182,7 @@ export function createJobsController({ onContext } = {}) {
     }
   }
 
-  // ── 详情渲染 ─────────────────────────────────────────────
-  function renderHeader() {
-    const job = state.selectedJob;
-    if (!job) return;
-    if (detailEmpty) detailEmpty.classList.add('hidden');
-    if (detailContent) detailContent.classList.remove('hidden');
-    if (detailId) detailId.textContent = `#${job.id}`;
-    if (detailStatus) {
-      detailStatus.textContent = statusLabel(job.status);
-      detailStatus.className = `status-badge status-${job.status}`;
-    }
-    if (detailRoute) detailRoute.textContent = routeLabel(job.route);
-    if (detailTool) detailTool.textContent = String(job.tool || '').toUpperCase();
-    if (detailSubmitter) detailSubmitter.textContent = `by ${job.submitted_by || 'anonymous'}`;
-    if (detailTime) {
-      const finished = job.finished_at ? ` · 结束 ${formatClock(job.finished_at)}` : '';
-      detailTime.textContent = `提交 ${formatClock(job.created_at)}${finished} · 耗时 ${durationOf(job)}`;
-    }
-    const isTerminal = TERMINAL_STATUSES.has(job.status);
-    if (detailCancel) detailCancel.classList.toggle('hidden', !(job.status === 'queued' || job.status === 'running'));
-    if (detailRetry) detailRetry.classList.toggle('hidden', !isTerminal);
-    if (detailError) {
-      if (job.error) {
-        const warn = job.status === 'cancelled' || job.status === 'interrupted';
-        detailError.classList.remove('hidden');
-        detailError.classList.toggle('is-warn', warn);
-        detailError.innerHTML = `${icon('i-alert')}<div><strong>${escapeHtml(statusLabel(job.status))}：</strong>${escapeHtml(job.error)}</div>`;
-      } else {
-        detailError.classList.add('hidden');
-        detailError.innerHTML = '';
-      }
-    }
-  }
-
+  // ── 动作条 / 步骤 / 错误 ─────────────────────────────────
   function effectiveStage(job) {
     if (!job) return 'queued';
     if (job.status === 'succeeded') return 'done';
@@ -210,16 +191,77 @@ export function createJobsController({ onContext } = {}) {
     return state.runtimeStages.get(job.id) || (job.stage && job.stage !== 'done' ? job.stage : 'preparing');
   }
 
+  function completionSummary(job) {
+    if (!job) return '';
+    const summary = job.result_summary || {};
+    const dur = summary.total_seconds ?? (job.started_at && job.finished_at ? Math.max(0, job.finished_at - job.started_at) : null);
+    if (job.status === 'succeeded') return dur !== null && dur !== undefined ? `已完成 · ${formatDuration(dur)}` : '已完成';
+    if (job.status === 'failed') return `失败于 ${stageLabel(effectiveStage(job))}`;
+    if (job.status === 'cancelled') return '已取消';
+    if (job.status === 'interrupted') return '已中断';
+    if (job.status === 'queued') return '排队中 · 等待前序任务';
+    if (job.status === 'running') {
+      const msg = state.stageMessages.get(job.id);
+      if (msg) return msg;
+      return `当前阶段 · ${stageLabel(effectiveStage(job))}`;
+    }
+    return '';
+  }
+
+  function renderHeader() {
+    const job = state.selectedJob;
+    if (!job) {
+      if (detailId) detailId.textContent = '未选择任务';
+      if (detailStatus) {
+        detailStatus.className = 'status-inline';
+        detailStatus.innerHTML = '';
+      }
+      if (detailRoute) detailRoute.textContent = '';
+      if (detailTool) detailTool.textContent = '';
+      if (detailSubmitter) detailSubmitter.textContent = '';
+      if (detailTime) detailTime.textContent = '';
+      if (progressTrack) progressTrack.innerHTML = '';
+      if (stageMessage) stageMessage.textContent = '从左侧提交任务开始';
+      if (detailCancel) detailCancel.classList.add('hidden');
+      if (detailRetry) detailRetry.classList.add('hidden');
+      if (detailError) {
+        detailError.classList.add('hidden');
+        detailError.innerHTML = '';
+      }
+      if (ledgerCard) {
+        ledgerCard.classList.add('hidden');
+        ledgerCard.innerHTML = '';
+      }
+      if (sseStatus) {
+        sseStatus.textContent = '';
+        sseStatus.className = 'sse-status';
+      }
+      return;
+    }
+    if (detailId) detailId.textContent = `#${String(job.id).slice(0, 8)}`;
+    if (detailStatus) {
+      detailStatus.className = `status-inline is-${job.status}`;
+      detailStatus.innerHTML = `<span class="${statusDotClass(job.status)}"></span><span>${escapeHtml(statusLabel(job.status))}</span>`;
+    }
+    if (detailRoute) detailRoute.textContent = routeShort(job.route);
+    if (detailTool) detailTool.textContent = String(job.tool || '').toUpperCase();
+    if (detailSubmitter) detailSubmitter.textContent = job.submitted_by ? `@${job.submitted_by}` : '';
+    if (detailTime) detailTime.textContent = `提交 ${formatTime(job.created_at)}`;
+    const isTerminal = TERMINAL_STATUSES.has(job.status);
+    if (detailCancel) detailCancel.classList.toggle('hidden', !(job.status === 'queued' || job.status === 'running'));
+    if (detailRetry) detailRetry.classList.toggle('hidden', !isTerminal);
+  }
+
   function renderProgress() {
     const job = state.selectedJob;
-    if (!progressTrack || !job) return;
+    if (!job || !progressTrack) return;
     const current = effectiveStage(job);
     const currentIdx = STAGE_INDEX[current] !== undefined ? STAGE_INDEX[current] : 0;
     const terminal = TERMINAL_STATUSES.has(job.status);
     const failed = job.status === 'failed' || job.status === 'interrupted';
     const cancelled = job.status === 'cancelled';
     const skipped = job.route !== 'hybrid' ? new Set(['r1', 'loop']) : new Set();
-    const nodes = STAGE_ORDER.map((stage) => {
+    progressTrack.innerHTML = STAGE_ORDER.map((stage) => {
       const idx = STAGE_INDEX[stage];
       const meta = STAGE_META[stage];
       let cls = '';
@@ -232,20 +274,25 @@ export function createJobsController({ onContext } = {}) {
       } else if (idx < currentIdx) {
         cls = 'is-done';
       }
-      const dot = cls === 'is-done' ? icon('i-check') : '';
-      return `<div class="stage-node ${cls}" data-stage="${stage}" title="${escapeAttr(meta.full)}">
-        <div class="stage-dot">${dot}</div>
-        <div class="stage-label">${escapeHtml(meta.label)}</div>
-        <div class="stage-sub">${escapeHtml(meta.full)}</div>
-      </div>`;
+      return `<div class="stage-node ${cls}" data-stage="${stage}" title="${escapeAttr(meta.full)}"><span class="stage-dot"></span><span class="stage-label">${escapeHtml(meta.label)}</span></div>`;
     }).join('');
-    progressTrack.innerHTML = nodes;
-    if (stageMessage) {
-      const message = state.stageMessages.get(job.id) || (job.stage ? `当前阶段：${(STAGE_META[job.stage] && STAGE_META[job.stage].full) || job.stage}` : '');
-      stageMessage.textContent = message;
-    }
+    if (stageMessage) stageMessage.textContent = completionSummary(job);
   }
 
+  function renderError() {
+    if (!detailError) return;
+    const job = state.selectedJob;
+    if (!job || !job.error) {
+      detailError.classList.add('hidden');
+      detailError.innerHTML = '';
+      return;
+    }
+    const err = job.status === 'failed';
+    detailError.className = `detail-error ${err ? 'is-err' : 'is-warn'}`;
+    detailError.innerHTML = `<span class="dot ${err ? 'err' : 'warn'}"></span><span class="de-stage">${escapeHtml(stageLabel(effectiveStage(job)))}</span><span class="de-msg" title="${escapeAttr(job.error)}">${escapeHtml(job.error)}</span>`;
+  }
+
+  // ── 指标带（单行紧凑，只展示有数据的指标） ────────────────
   function findRefBrowserMetrics(raw) {
     const comp = raw && raw.composition;
     if (!comp) return null;
@@ -283,26 +330,26 @@ export function createJobsController({ onContext } = {}) {
     return found ? total : null;
   }
 
+  function metricTile(label, value, sub = '', title = '') {
+    const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
+    return `<div class="metric"${titleAttr}><span class="m-label">${escapeHtml(label)}</span><span class="m-value">${escapeHtml(value)}</span><span class="m-sub">${escapeHtml(sub)}</span></div>`;
+  }
+
   function renderLedger() {
     if (!ledgerCard) return;
     const job = state.selectedJob;
     if (!job) {
+      ledgerCard.classList.add('hidden');
       ledgerCard.innerHTML = '';
       return;
     }
+    ledgerCard.classList.remove('hidden');
     const reportEnvelope = state.selectedReport;
     const summary = (reportEnvelope && reportEnvelope.result_summary) || job.result_summary || null;
     const raw = (reportEnvelope && reportEnvelope.report) || null;
-    const source = reportEnvelope && reportEnvelope.source;
     if (!summary || (!summary.report_type && !raw)) {
       const waiting = job.status === 'queued' || job.status === 'running';
-      ledgerCard.innerHTML = `
-        <div class="card-head">
-          <div class="card-title">${icon('i-activity')}指标账本</div>
-          <span class="card-tag">${waiting ? 'waiting' : 'no report'}</span>
-        </div>
-        <div class="ledger-empty">${waiting ? '任务运行中，完成后自动汇总指标：Ref→Figma / b→f / Ref→browser、可编辑率、耗时拆解、折后成本与 Axure 控件数。' : '当前任务暂无指标报告（失败或未进入发射阶段）。'}</div>
-      `;
+      ledgerCard.innerHTML = `<div class="metrics-empty">${waiting ? '任务运行中，完成后汇总耗时 / 可编辑率 / 成本 / Axure 控件' : '暂无指标报告'}</div>`;
       return;
     }
     const figRef = summary.figma_vs_ref || null;
@@ -312,69 +359,83 @@ export function createJobsController({ onContext } = {}) {
     const editability = summary.editability ?? quality.editability;
     const completeness = summary.text_completeness ?? quality.text_completeness;
     const elements = summary.elements ?? quality.elements;
-    const totalSeconds = summary.total_seconds ?? summary.duration_seconds;
+    const totalSeconds = summary.total_seconds ?? summary.duration_seconds
+      ?? (job.started_at && job.finished_at ? Math.max(0, job.finished_at - job.started_at) : null);
     const perception = summary.perception_seconds ?? (raw && raw.pack && raw.pack.perception_seconds);
     const llm = raw && raw.cost && Number.isFinite(Number(raw.cost.vlm_seconds_total)) ? Number(raw.cost.vlm_seconds_total) : null;
     const emit = emitSeconds(raw);
-    const breakdown = [
+    let breakdown = [
       perception !== null && perception !== undefined ? `感知 ${Number(perception).toFixed(1)}s` : null,
       llm !== null ? `模型 ${llm.toFixed(1)}s` : null,
       emit !== null ? `发射 ${emit.toFixed(1)}s` : null,
-    ].filter(Boolean).join(' · ') || '暂无分项';
-    const axure = summary.axure || {};
-    const axureWidgets = summary.axure_widgets ?? axure.widgets;
-    let axureSub = '—';
-    if (axure.identical === true) axureSub = '双跑一致';
-    else if (axure.identical === false) axureSub = '双跑不一致';
-    else if (axure.comparison_ok || axure.integrity_ok) axureSub = '校验通过';
-    if (axure.content_mismatches !== null && axure.content_mismatches !== undefined) {
-      axureSub += ` · 错配 ${axure.content_mismatches}`;
+    ].filter(Boolean).join(' · ');
+    if (!breakdown && (summary.cost_usd === null || summary.cost_usd === undefined || Number(summary.cost_usd) === 0)) {
+      breakdown = '零 Token · 无模型调用';
+    }
+
+    const tiles = [];
+    if (totalSeconds !== null && totalSeconds !== undefined) {
+      tiles.push(metricTile('总耗时', formatDuration(totalSeconds), breakdown, breakdown || '总耗时'));
+    }
+    const scoreTile = (label, metric) => {
+      if (!metric) return null;
+      const within30 = Number(metric.within30);
+      if (!Number.isFinite(within30)) return null;
+      const parts = [];
+      if (metric.within15 !== null && metric.within15 !== undefined && Number.isFinite(Number(metric.within15))) {
+        parts.push(`w15 ${Number(metric.within15).toFixed(1)}%`);
+      }
+      if (metric.mean !== null && metric.mean !== undefined && Number.isFinite(Number(metric.mean))) {
+        parts.push(`mean ${Number(metric.mean).toFixed(1)}`);
+      }
+      return metricTile(label, `${within30.toFixed(1)}%`, parts.join(' · ') || 'w30');
+    };
+    for (const [label, metric] of [['Ref→Figma', figRef], ['b→f', figBrowser], ['Ref→browser', refBrowser]]) {
+      const tile = scoreTile(label, metric);
+      if (tile) tiles.push(tile);
+    }
+    if (editability !== null && editability !== undefined) {
+      tiles.push(metricTile('可编辑率', formatPercent(editability), elements !== null && elements !== undefined ? `元素 ${elements}` : ''));
+    }
+    if (completeness !== null && completeness !== undefined) {
+      tiles.push(metricTile('文案完整率', formatPercent(completeness), ''));
     }
     const cost = summary.cost_usd;
-    const rawCost = summary.raw_cost_usd;
-    let costSub = '零 Token';
-    if (cost !== null && cost !== undefined && Number(cost) > 0) {
-      costSub = rawCost !== null && rawCost !== undefined && Number(rawCost) > Number(cost)
-        ? `原价 ${formatMoney(rawCost)}`
-        : '折后价';
-    } else if (cost === null || cost === undefined) {
-      costSub = '—';
-    }
-    const scoreTile = (label, metric, fallbackSub) => {
-      if (!metric) {
-        return `<div class="metric"><div class="metric-label">${escapeHtml(label)}</div><div class="metric-value">—</div><div class="metric-sub">${escapeHtml(fallbackSub || '暂无数据')}</div></div>`;
+    if (cost !== null && cost !== undefined) {
+      let costSub = '零 Token';
+      const rawCost = summary.raw_cost_usd;
+      if (Number(cost) > 0) {
+        costSub = rawCost !== null && rawCost !== undefined && Number(rawCost) > Number(cost)
+          ? `原价 ${formatMoney(rawCost)}`
+          : '折后价';
       }
-      const within30 = Number(metric.within30);
-      const within15 = metric.within15 !== null && metric.within15 !== undefined ? Number(metric.within15) : null;
-      const mean = metric.mean !== null && metric.mean !== undefined ? Number(metric.mean) : null;
-      const value = Number.isFinite(within30) ? `${within30.toFixed(1)}%` : '—';
-      const subParts = [];
-      if (within15 !== null && Number.isFinite(within15)) subParts.push(`w15 ${within15.toFixed(1)}%`);
-      if (mean !== null && Number.isFinite(mean)) subParts.push(`mean ${mean.toFixed(1)}`);
-      return `<div class="metric is-accent"><div class="metric-label">${escapeHtml(label)}</div><div class="metric-value">${escapeHtml(value)}</div><div class="metric-sub">${escapeHtml(subParts.join(' · ') || '—')}</div></div>`;
-    };
-    const editValue = formatPercent(editability);
-    const compValue = formatPercent(completeness);
-    const costValue = formatMoney(cost);
-    const totalValue = formatDuration(totalSeconds);
-    const tiles = [
-      `<div class="metric"><div class="metric-label">总耗时</div><div class="metric-value">${escapeHtml(totalValue)}</div><div class="metric-sub" title="${escapeAttr(breakdown)}">${escapeHtml(breakdown)}</div></div>`,
-      scoreTile('Ref→Figma', figRef, '暂无 Figma 导出'),
-      scoreTile('b→f', figBrowser, '浏览器稿→Figma'),
-      scoreTile('Ref→browser', refBrowser, '暂无浏览器稿分数'),
-      `<div class="metric"><div class="metric-label">可编辑率</div><div class="metric-value">${escapeHtml(editValue)}</div><div class="metric-sub">文案完整 ${escapeHtml(compValue)}</div></div>`,
-      `<div class="metric"><div class="metric-label">折后成本</div><div class="metric-value">${escapeHtml(costValue)}</div><div class="metric-sub">${escapeHtml(costSub)}</div></div>`,
-      `<div class="metric"><div class="metric-label">Axure 控件</div><div class="metric-value">${axureWidgets === null || axureWidgets === undefined ? '—' : escapeHtml(axureWidgets)}</div><div class="metric-sub">${escapeHtml(axureSub)}</div></div>`,
-      `<div class="metric"><div class="metric-label">元素数</div><div class="metric-value">${elements === null || elements === undefined ? '—' : escapeHtml(elements)}</div><div class="metric-sub">${escapeHtml(routeLabel(job.route))} · ${escapeHtml(String(job.tool || '').toUpperCase())}</div></div>`,
-    ];
-    ledgerCard.innerHTML = `
-      <div class="card-head">
-        <div class="card-title">${icon('i-activity')}指标账本</div>
-        <span class="card-tag">${escapeHtml(source || summary.report_type || 'report')}</span>
-      </div>
-      <div class="metric-grid">${tiles.join('')}</div>
-      <div class="ledger-note" title="指标口径来自 hybrid_report.json / manifest.json / 12_design.json">${escapeHtml(summary.winner_label ? `胜出稿 ${summary.winner_label}` : `路线 ${routeLabel(job.route)}${job.preset ? ` · ${job.preset}` : ''}${job.tier ? ` · ${job.tier}` : ''}`)}${summary.tier_degraded ? ' · 档位已降级' : ''}</div>
-    `;
+      tiles.push(metricTile('折后成本', formatMoney(cost), costSub));
+    }
+    const axure = summary.axure || {};
+    const axureWidgets = summary.axure_widgets ?? axure.widgets;
+    if (axureWidgets !== null && axureWidgets !== undefined) {
+      let axureSub = 'Axure 产物';
+      if (axure.identical === true) axureSub = '双跑一致';
+      else if (axure.identical === false) axureSub = '双跑不一致';
+      else if (axure.comparison_ok || axure.integrity_ok) axureSub = '校验通过';
+      if (axure.content_mismatches !== null && axure.content_mismatches !== undefined) {
+        axureSub += ` · 错配 ${axure.content_mismatches}`;
+      }
+      tiles.push(metricTile('Axure 控件', String(axureWidgets), axureSub));
+    }
+    if (elements !== null && elements !== undefined) {
+      tiles.push(metricTile('元素数', String(elements), `${routeShort(job.route)} · ${String(job.tool || '').toUpperCase()}`));
+    }
+    ledgerCard.innerHTML = tiles.length
+      ? tiles.join('')
+      : `<div class="metrics-empty">暂无可展示指标</div>`;
+  }
+
+  function renderDetail() {
+    renderHeader();
+    renderProgress();
+    renderError();
+    renderLedger();
   }
 
   function notifyContext() {
@@ -387,35 +448,55 @@ export function createJobsController({ onContext } = {}) {
     }
   }
 
+  // ── 日志抽屉 ─────────────────────────────────────────────
+  function renderLogMeta() {
+    if (!logMeta) return;
+    const counts = state.logCounts;
+    logMeta.textContent = `stdout ${counts.stdout} · stderr ${counts.stderr} 行`;
+  }
+
+  function syncLogStreamButtons() {
+    if (!logStreamSegment) return;
+    logStreamSegment.querySelectorAll('[data-stream]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.stream === state.logStream);
+    });
+  }
+
   function renderLogs() {
-    if (logOutput) {
-      logOutput.textContent = state.logLines.length ? state.logLines.join('\n') : '（暂无日志输出）';
-      if (logAutoscroll && logAutoscroll.checked) {
-        logOutput.scrollTop = logOutput.scrollHeight;
-      }
-    }
+    if (!logOutput) return;
+    logOutput.textContent = state.logLines.length ? state.logLines.join('\n') : '（暂无日志）';
+    if (logAutoscroll && logAutoscroll.checked) logOutput.scrollTop = logOutput.scrollHeight;
   }
 
-  function scheduleLogsRefresh() {
-    if (logPanel && logPanel.open) loadLogs();
-  }
-
-  async function loadLogs() {
+  async function refreshLogs() {
     const job = state.selectedJob;
-    if (!job || !logPanel || !logPanel.open) return;
+    if (!job) return;
     const jobId = job.id;
     try {
-      const data = await getLogs(jobId, state.logStream, 500);
+      const [outData, errData] = await Promise.all([
+        getLogs(jobId, 'stdout', 500),
+        getLogs(jobId, 'stderr', 500),
+      ]);
       if (!state.selectedJob || state.selectedJob.id !== jobId) return;
-      state.logLines = data.lines || [];
-      if (logMeta) {
-        logMeta.textContent = `${state.logStream} · ${state.logLines.length} 行${data.truncated ? ' · 已截断' : ''}`;
+      const outLines = outData.lines || [];
+      const errLines = errData.lines || [];
+      state.logCounts = { stdout: outLines.length, stderr: errLines.length };
+      state.logCountsLoaded = true;
+      // 展开时自动优先切到有日志的流
+      if (state.logOpen && state.logStream === 'stdout' && outLines.length === 0 && errLines.length > 0) {
+        state.logStream = 'stderr';
+        syncLogStreamButtons();
+      } else if (state.logOpen && state.logStream === 'stderr' && errLines.length === 0 && outLines.length > 0) {
+        state.logStream = 'stdout';
+        syncLogStreamButtons();
       }
-      renderLogs();
+      state.logLines = state.logStream === 'stderr' ? errLines : outLines;
+      renderLogMeta();
+      if (state.logOpen) renderLogs();
     } catch (err) {
-      if (state.selectedJob && state.selectedJob.id === jobId) {
-        if (logMeta) logMeta.textContent = `${state.logStream} · 加载失败`;
-        if (logOutput) logOutput.textContent = (err && (err.detail || err.message)) || '日志加载失败';
+      if (state.logOpen && logOutput) {
+        logMeta.textContent = '日志加载失败';
+        logOutput.textContent = (err && (err.detail || err.message)) || '日志加载失败';
       }
     }
   }
@@ -427,19 +508,38 @@ export function createJobsController({ onContext } = {}) {
     }
   }
 
-  function ensureLogPolling() {
+  function ensureLogTimer() {
     clearLogTimer();
     const job = state.selectedJob;
-    if (!job || !logPanel || !logPanel.open) return;
-    if (job.status === 'queued' || job.status === 'running') {
-      state.logTimer = window.setInterval(() => {
-        if (!state.selectedJob || state.selectedJob.status !== 'running' && state.selectedJob.status !== 'queued') {
-          clearLogTimer();
-          return;
-        }
-        loadLogs();
-      }, 1500);
-    }
+    if (!job || !(job.status === 'queued' || job.status === 'running')) return;
+    const jobId = job.id;
+    state.logTimer = window.setInterval(() => {
+      const current = state.selectedJob;
+      if (!current || current.id !== jobId || !(current.status === 'queued' || current.status === 'running')) {
+        clearLogTimer();
+        return;
+      }
+      refreshLogs();
+    }, 2200);
+  }
+
+  function toggleLogs() {
+    if (!state.selectedJob) return;
+    state.logOpen = !state.logOpen;
+    if (logPanel) logPanel.classList.toggle('is-open', state.logOpen);
+    if (logToggle) logToggle.setAttribute('aria-expanded', state.logOpen ? 'true' : 'false');
+    if (state.logOpen) refreshLogs();
+  }
+
+  function resetLogState() {
+    clearLogTimer();
+    state.logStream = 'stdout';
+    state.logLines = [];
+    state.logCounts = { stdout: 0, stderr: 0 };
+    state.logCountsLoaded = false;
+    syncLogStreamButtons();
+    renderLogMeta();
+    renderLogs();
   }
 
   // ── SSE 订阅 ─────────────────────────────────────────────
@@ -472,15 +572,17 @@ export function createJobsController({ onContext } = {}) {
     try {
       source = new EventSource(eventsUrl(job.id, afterId));
     } catch {
-      setSseStatus('● SSE 不可用', 'is-wait');
+      setSseStatus('● 不可用', 'is-wait');
       return;
     }
     state.eventSource = source;
-    setSseStatus('● 连接中…', 'is-wait');
+    const liveEligible = job.status === 'queued' || job.status === 'running';
+    if (liveEligible) state.liveJobs.add(job.id);
+    setSseStatus('● 连接中', 'is-wait');
 
     source.addEventListener('open', () => {
       if (state.eventSource !== source) return;
-      setSseStatus('● SSE 实时', 'is-live');
+      setSseStatus('● 实时', 'is-live');
     });
 
     const remember = (event) => {
@@ -500,12 +602,14 @@ export function createJobsController({ onContext } = {}) {
       if (data.message) state.stageMessages.set(job.id, String(data.message));
       if (state.selectedJob && state.selectedJob.id === job.id) {
         if (data.status) {
+          if (liveEligible && (data.status === 'queued' || data.status === 'running')) state.liveJobs.add(job.id);
           state.selectedJob.status = data.status;
           if (data.stage && data.status === 'running') state.selectedJob.stage = data.stage;
           upsertCachedJob({ ...state.selectedJob });
           renderHeader();
           renderProgress();
           renderList();
+          notifyQueueChange();
         }
       }
     });
@@ -561,7 +665,7 @@ export function createJobsController({ onContext } = {}) {
         setSseStatus('● 已结束', 'is-off');
         return;
       }
-      setSseStatus('● 重连中…', 'is-wait');
+      setSseStatus('● 重连中', 'is-wait');
     };
   }
 
@@ -578,36 +682,36 @@ export function createJobsController({ onContext } = {}) {
       try {
         const fresh = await getJob(jobId);
         if (state.selectedJobId !== jobId || token !== state.loadToken) {
-          // 用户已切换任务，仅同步缓存
           upsertCachedJob(fresh);
           refreshList({ silent: true });
           return;
         }
         state.selectedJob = fresh;
         upsertCachedJob(fresh);
-        renderHeader();
-        renderProgress();
+        renderDetail();
         await loadExtras(fresh, token);
         clearLogTimer();
-        if (logPanel && logPanel.open) {
-          await loadLogs();
-        }
+        await refreshLogs();
       } catch (err) {
         toast((err && (err.detail || err.message)) || '任务结果刷新失败', 'error');
       }
-      if (status === 'succeeded') {
-        const cost = summary && summary.cost_usd;
-        const suffix = Number.isFinite(Number(cost)) && Number(cost) > 0 ? ` · 成本 $${Number(cost).toFixed(4)}` : '';
-        toast(`任务完成 · ${String(jobId).slice(0, 6)}${suffix}`, 'success');
-      } else if (status === 'failed') {
-        toast(data.error || `任务失败 · ${String(jobId).slice(0, 6)}`, 'error', 4500);
-      } else if (status === 'cancelled') {
-        toast(`任务已取消 · ${String(jobId).slice(0, 6)}`, 'info');
-      } else if (status === 'interrupted') {
-        toast(`任务已中断 · ${String(jobId).slice(0, 6)}`, 'warn', 4500);
+      if (state.liveJobs.has(jobId)) {
+        state.liveJobs.delete(jobId);
+        if (status === 'succeeded') {
+          const cost = summary && summary.cost_usd;
+          const suffix = Number.isFinite(Number(cost)) && Number(cost) > 0 ? ` · 成本 $${Number(cost).toFixed(4)}` : '';
+          toast(`任务完成 · ${String(jobId).slice(0, 6)}${suffix}`, 'success');
+        } else if (status === 'failed') {
+          toast(data.error || `任务失败 · ${String(jobId).slice(0, 6)}`, 'error', 4500);
+        } else if (status === 'cancelled') {
+          toast(`任务已取消 · ${String(jobId).slice(0, 6)}`, 'info');
+        } else if (status === 'interrupted') {
+          toast(`任务已中断 · ${String(jobId).slice(0, 6)}`, 'warn', 4500);
+        }
       }
     }
     refreshList({ silent: true });
+    notifyQueueChange();
   }
 
   // ── 数据加载 ─────────────────────────────────────────────
@@ -650,34 +754,23 @@ export function createJobsController({ onContext } = {}) {
   function resetDetailForJob(job) {
     state.selectedReport = null;
     state.selectedArtifacts = [];
-    state.logLines = [];
-    clearLogTimer();
-    if (logPanel && logPanel.open) {
-      if (logMeta) logMeta.textContent = '加载中…';
-      if (logOutput) logOutput.textContent = '（加载日志中…）';
-    } else {
-      if (logMeta) logMeta.textContent = '点击展开';
-      if (logOutput) logOutput.textContent = '（展开后加载日志）';
-    }
-    renderHeader();
-    renderProgress();
-    renderLedger();
+    resetLogState();
+    renderDetail();
     notifyContext();
-    if (job) setSseStatus('● 连接中…', 'is-wait');
+    if (job) setSseStatus('● 连接中', 'is-wait');
   }
 
   async function selectJob(jobId, { force = false } = {}) {
     if (!jobId) return;
     const jobKey = String(jobId);
     if (!force && state.selectedJobId === jobKey && state.selectedJob) {
-      // 同任务重复点击：刷新一次数据即可
       try {
         const fresh = await getJob(jobKey);
         state.selectedJob = fresh;
         upsertCachedJob(fresh);
-        renderHeader();
-        renderProgress();
+        renderDetail();
         await loadExtras(fresh, state.loadToken);
+        refreshLogs();
       } catch {
         /* ignore */
       }
@@ -690,34 +783,19 @@ export function createJobsController({ onContext } = {}) {
     state.selectedJob = cached ? { ...cached } : null;
     renderList();
     if (cached) {
-      state.selectedJob = { ...cached };
-      // 保留已完成任务里已有的 result_summary
-      renderHeader();
-      renderProgress();
-      renderLedger();
+      renderDetail();
       notifyContext();
-    } else {
-      if (detailEmpty) {
-        detailEmpty.classList.remove('hidden');
-        detailEmpty.querySelector('.empty-title').textContent = '正在加载任务…';
-      }
-      if (detailContent) detailContent.classList.add('hidden');
     }
     try {
       const job = await getJob(jobKey);
       if (token !== state.loadToken || state.selectedJobId !== jobKey) return;
       state.selectedJob = job;
       upsertCachedJob(job);
-      if (detailEmpty) {
-        detailEmpty.querySelector('.empty-title').textContent = '还没有选中的任务';
-      }
       resetDetailForJob(job);
       connectSSE(job);
       await loadExtras(job, token);
-      if (logPanel && logPanel.open) {
-        loadLogs();
-        ensureLogPolling();
-      }
+      refreshLogs();
+      ensureLogTimer();
     } catch (err) {
       if (token !== state.loadToken) return;
       toast((err && (err.detail || err.message)) || '加载任务详情失败', 'error');
@@ -734,6 +812,7 @@ export function createJobsController({ onContext } = {}) {
     try {
       const updated = await cancelJob(job.id);
       toast(updated.status === 'cancelled' ? '任务已取消' : '已请求取消，正在终止进程树…', 'info');
+      notifyQueueChange();
       await refreshList({ silent: true });
       await selectJob(job.id, { force: true });
     } catch (err) {
@@ -752,6 +831,7 @@ export function createJobsController({ onContext } = {}) {
     try {
       const newJob = await retryJob(job.id);
       toast(`已创建重试任务 · #${String(newJob.id).slice(0, 6)}`, 'success');
+      notifyQueueChange();
       await refreshList({ silent: true });
       await selectJob(newJob.id);
     } catch (err) {
@@ -781,29 +861,21 @@ export function createJobsController({ onContext } = {}) {
     if (detailCancel) detailCancel.addEventListener('click', handleCancel);
     if (detailRetry) detailRetry.addEventListener('click', handleRetry);
 
-    if (logPanel) {
-      logPanel.addEventListener('toggle', () => {
-        if (logPanel.open) {
-          loadLogs();
-          ensureLogPolling();
-        } else {
-          clearLogTimer();
-        }
-      });
-    }
+    if (logToggle) logToggle.addEventListener('click', toggleLogs);
     if (logStreamSegment) {
       logStreamSegment.addEventListener('click', (event) => {
         const button = event.target.closest('[data-stream]');
         if (!button || button.dataset.stream === state.logStream) return;
         state.logStream = button.dataset.stream;
-        logStreamSegment.querySelectorAll('[data-stream]').forEach((btn) => {
-          btn.classList.toggle('active', btn.dataset.stream === state.logStream);
-        });
-        loadLogs();
+        syncLogStreamButtons();
+        refreshLogs();
       });
     }
-    if (logRefresh) {
-      logRefresh.addEventListener('click', () => loadLogs());
+    if (logRefresh) logRefresh.addEventListener('click', () => refreshLogs());
+    if (logAutoscroll) {
+      logAutoscroll.addEventListener('change', () => {
+        if (logAutoscroll.checked && logOutput) logOutput.scrollTop = logOutput.scrollHeight;
+      });
     }
     if (logCopy) {
       logCopy.addEventListener('click', async () => {
@@ -820,6 +892,8 @@ export function createJobsController({ onContext } = {}) {
 
   function start() {
     bindEvents();
+    renderDetail();
+    renderLogMeta();
     refreshList({ silent: true, autoSelect: true });
     if (state.listTimer) window.clearInterval(state.listTimer);
     state.listTimer = window.setInterval(() => {
