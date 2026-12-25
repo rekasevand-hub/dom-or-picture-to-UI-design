@@ -120,8 +120,8 @@ netsh advfirewall firewall add rule name="Figma Workbench" dir=in action=allow p
 - **顶栏**：`Figma 桥接` / `OmniParser 本地挂载` / `LLM` / 队列与版本号（读取 `/api/health.version`，当前 `v3.1.1`），
   10 秒轮询 + 手动刷新；右端「Figma 插件」入口、明暗主题（记忆在浏览器 `localStorage`）与退出按钮。
 - **左栏**：上段提交台（主 Tab「截图复刻」：复刻路线 `LLM`（提交 `route=hybrid`）/ `Omni-CV`，
-  拖拽 / 点击 / `Ctrl+V` 粘贴截图；`LLM` 路线只选档位（`economy · $0.20` / `medium · $0.50 · ~2 min` /
-  `flagship · $0.70 · ~3-4 min`），**v3.1.1 起已去掉「预设」下拉**，由后端按档位自动映射
+  拖拽 / 点击 / `Ctrl+V` 粘贴截图；`LLM` 路线只选档位（`economy · $0.20` / `medium · $0.50` /
+  `flagship · $0.70`，不显示预计耗时），**v3.1.1 起已去掉「预设」下拉**，由后端按档位自动映射
   `economy → fast`、`medium → refine`、`flagship → refine`（API 显式传 `preset` 仍生效）；
   次 Tab「网页直出」：`dom` URL 零 Token；选 Figma 时显示一行克制说明，不再弹 `:8765` 离线警告）；
   下段单车道任务队列，按署名与排队位次辨认归属。

@@ -324,10 +324,14 @@ class UiPolishStaticTests(unittest.TestCase):
         self.assertIn('id="hybrid-tier"', index)
         for label in (
             "economy · $0.20",
-            "medium · $0.50 · ~2 min",
-            "flagship · $0.70 · ~3-4 min",
+            "medium · $0.50",
+            "flagship · $0.70",
         ):
             self.assertIn(label, index, label)
+        # 档位选项不显示预计耗时
+        self.assertNotIn("~2 min", index)
+        self.assertNotIn("~3-4 min", index)
+        self.assertNotIn("min</option>", index)
         self.assertNotIn("form-row-2", index)
 
     def test_submit_js_no_preset_submission(self) -> None:
