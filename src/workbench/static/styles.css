@@ -577,6 +577,108 @@ html[data-theme="dark"] .icon-moon { display: none; }
 }
 .menu-item:hover { background: var(--bg-hover); }
 
+/* ── Feedback (thumbs up / down) ───────────────────────── */
+.feedback-group { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+.fb-btn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.fb-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); color: var(--text); }
+.fb-btn:disabled { opacity: 0.5; cursor: progress; }
+.fb-btn .icon { width: 14px; height: 14px; }
+.fb-btn.is-active { background: var(--text); border-color: var(--text); color: var(--bg); }
+.fb-btn.is-active::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--dot-ok);
+  box-shadow: 0 0 0 1px var(--text);
+}
+#feedback-btn-down.is-active::after { background: var(--dot-warn); }
+.feedback-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 80;
+  width: 296px;
+  padding: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-float);
+}
+.fb-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
+.fb-title { font-size: 12px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+.fb-close {
+  width: 22px; height: 22px;
+  display: inline-grid; place-items: center;
+  border: none; border-radius: 5px;
+  background: transparent; color: var(--text-3); cursor: pointer;
+}
+.fb-close:hover { background: var(--bg-hover); color: var(--text); }
+.fb-close .icon { width: 11px; height: 11px; }
+.fb-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+.fb-tag {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.fb-tag:hover { color: var(--text); border-color: var(--border-strong); }
+.fb-tag.is-active { background: var(--text); border-color: var(--text); color: var(--bg); }
+.fb-note {
+  width: 100%;
+  min-height: 52px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.fb-note::placeholder { color: var(--text-3); }
+.fb-note:focus { border-color: var(--text-3); box-shadow: 0 0 0 3px var(--focus); }
+.fb-foot { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.fb-error { font-size: 10.5px; color: var(--dot-err); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fb-count { margin-left: auto; font-size: 10px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.fb-submit {
+  height: 26px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: var(--btn);
+  color: var(--btn-fg);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fb-submit:hover:not(:disabled) { background: var(--btn-hover); }
+.fb-submit:disabled { opacity: 0.5; cursor: progress; }
+
 /* error strip (slim, only on failure) */
 .detail-error {
   flex: none;
@@ -751,29 +853,6 @@ html[data-theme="dark"] .compare-frame img { filter: drop-shadow(0 3px 12px rgba
 }
 .compare-handle .icon { width: 12px; height: 12px; }
 
-.compare-tag {
-  position: absolute;
-  top: 8px;
-  z-index: 5;
-  max-width: 42%;
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: var(--glass);
-  border: 1px solid var(--glass-border);
-  color: var(--text-2);
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-}
-.tag-a { left: 8px; }
-.tag-b { right: 8px; }
-
 /* side-by-side mode */
 .compare-stage[data-mode="side"] .compare-scroll { display: block; overflow: auto; padding: 54px 24px 28px; }
 .compare-stage[data-mode="side"] .compare-frame {
@@ -815,10 +894,6 @@ html[data-theme="dark"] .compare-frame img { filter: drop-shadow(0 3px 12px rgba
   object-fit: contain;
 }
 .compare-stage[data-mode="side"] .compare-divider { display: none; }
-.compare-stage[data-mode="side"] .compare-tag { top: -22px; }
-.compare-stage[data-mode="side"] .tag-a { left: 0; }
-.compare-stage[data-mode="side"] .tag-b { right: 0; }
-
 /* 100% zoom */
 .compare-stage[data-zoom="100"] .compare-scroll { display: block; overflow: auto; padding: 54px 24px 28px; }
 .compare-stage[data-zoom="100"] .compare-frame {
@@ -848,7 +923,6 @@ html[data-theme="dark"] .compare-frame img { filter: drop-shadow(0 3px 12px rgba
   max-height: none;
 }
 .compare-stage[data-zoom="100"][data-mode="side"] .compare-overlay-wrap { width: auto; height: auto; display: flex; }
-.compare-stage[data-zoom="100"][data-mode="side"] .compare-tag { position: absolute; top: -22px; max-width: none; }
 
 /* ── Log drawer ────────────────────────────────────────── */
 .log-drawer {
@@ -984,6 +1058,13 @@ html[data-theme="dark"] .auth-overlay { background: rgba(0, 0, 0, 0.58); }
 @keyframes toastIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 
 /* ── Compact viewport ──────────────────────────────────── */
+@media (max-width: 1520px) {
+  .meta-time { display: none; }
+  .steps { margin-left: 2px; padding-left: 8px; }
+  .stage-node { font-size: 10px; }
+  .stage-node + .stage-node { margin-left: 5px; }
+  .stage-node:not(:last-child)::after { width: 4px; margin-left: 3px; }
+}
 @media (max-width: 1360px) {
   .meta-time { display: none; }
   .meta-sub { max-width: 96px; }

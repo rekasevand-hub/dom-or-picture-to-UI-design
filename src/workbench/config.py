@@ -185,6 +185,10 @@ class WorkbenchConfig:
     def services_dir(self) -> Path:
         return self.data_dir / "services"
 
+    @property
+    def feedback_path(self) -> Path:
+        return self.data_dir / "feedback.jsonl"
+
     def ensure_dirs(self) -> None:
         for path in (self.data_dir, self.uploads_dir, self.jobs_dir, self.services_dir):
             path.mkdir(parents=True, exist_ok=True)

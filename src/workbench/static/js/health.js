@@ -24,6 +24,7 @@ export function createHealthController({ onUpdate } = {}) {
   const queueDot = document.getElementById('queue-dot');
   const queueText = document.getElementById('queue-text');
   const refreshBtn = document.getElementById('health-refresh');
+  const brandVer = document.getElementById('brand-ver');
 
   let timer = null;
   let lastHealth = null;
@@ -91,6 +92,9 @@ export function createHealthController({ onUpdate } = {}) {
   function render(health) {
     renderItems(health);
     renderQueue(health);
+    if (brandVer && health && health.version) {
+      brandVer.textContent = `v${health.version}`;
+    }
     if (refreshBtn) {
       refreshBtn.title = `刷新服务与队列状态${health ? ` · 更新于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}` : ''}`;
     }

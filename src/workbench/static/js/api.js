@@ -120,6 +120,14 @@ export function reuseJob(jobId, tool) {
   return apiPost(`/api/jobs/${encodeURIComponent(jobId)}/reuse`, { tool });
 }
 
+export function submitFeedback(jobId, payload) {
+  return apiPost(`/api/jobs/${encodeURIComponent(jobId)}/feedback`, payload);
+}
+
+export function getFeedback(jobId) {
+  return apiGet(`/api/jobs/${encodeURIComponent(jobId)}/feedback`);
+}
+
 export function getLogs(jobId, stream = 'stdout', tail = 500) {
   const params = new URLSearchParams({ stream, tail: String(tail) });
   return apiGet(`/api/jobs/${encodeURIComponent(jobId)}/logs?${params.toString()}`);

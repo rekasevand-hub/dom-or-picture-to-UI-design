@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "figma-auto-agent"
+dynamic = ["version"]
+description = "UI 自动还原 Agent：DOM/视觉多路线生成 SVG、Figma 与 Axure 原型，附局域网 Web 工作台"
+readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = ">=3.10"
+dependencies = [
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+    "pillow>=10.0.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+ocr = [
+    "easyocr>=1.7.0",
+    "pytesseract>=0.3.10",
+]
+llm = [
+    "openai>=1.0.0",
+    "anthropic>=0.25.0",
+    "python-dotenv>=1.0.0",
+    "json-repair>=0.30.0",
+]
+server = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "websockets>=12.0",
+    "python-multipart>=0.0.9",
+]
+workbench = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "pydantic>=2.0",
+    "python-multipart>=0.0.9",
+    "websockets>=12.0",
+    "httpx>=0.24.0",
+    "psutil>=5.9.0",
+    "filelock>=3.12.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "cryptography>=42.0.0",
+    "httpx>=0.24.0",
+    "playwright>=1.40.0",
+]
+
+[project.scripts]
+figma-auto-agent = "src.main:main"
+figma-workbench = "src.workbench.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.workbench" = ["static/*.html", "static/*.css", "static/js/*.js"]

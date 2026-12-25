@@ -9,6 +9,7 @@ import {
   getReport,
   listJobs,
   retryJob,
+  submitFeedback,
 } from './api.js';
 import {
   copyText,
@@ -63,6 +64,17 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
   const logRefresh = document.getElementById('log-refresh');
   const logCopy = document.getElementById('log-copy');
 
+  const feedbackGroup = document.getElementById('feedback-group');
+  const fbUp = document.getElementById('feedback-btn-up');
+  const fbDown = document.getElementById('feedback-btn-down');
+  const fbPopover = document.getElementById('feedback-popover');
+  const fbClose = document.getElementById('feedback-close');
+  const fbTags = document.getElementById('feedback-tags');
+  const fbNote = document.getElementById('feedback-note');
+  const fbError = document.getElementById('feedback-error');
+  const fbCount = document.getElementById('feedback-count');
+  const fbSubmit = document.getElementById('feedback-submit');
+
   const state = {
     jobs: [],
     filter: '',
@@ -86,6 +98,8 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
     artifactTimer: null,
     listTimer: null,
     actionBusy: false,
+    feedbackOpen: false,
+    feedbackBusy: false,
   };
 
   function notifyQueueChange() {
@@ -431,11 +445,159 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
       : `<div class="metrics-empty">暂无可展示指标</div>`;
   }
 
+  // ── 用户轻量反馈（赞 / 踩） ───────────────────────────────
+  function setFeedbackError(message) {
+    if (!fbError) return;
+    if (!message) {
+      fbError.classList.add('hidden');
+      fbError.textContent = '';
+      return;
+    }
+    fbError.textContent = message;
+    fbError.classList.remove('hidden');
+  }
+
+  function selectedFeedbackTags() {
+    if (!fbTags) return [];
+    return Array.from(fbTags.querySelectorAll('.fb-tag.is-active')).map((el) => el.dataset.fbTag);
+  }
+
+  function applyFeedbackControls(feedback) {
+    if (fbUp) {
+      const active = Boolean(feedback && feedback.verdict === 'up');
+      fbUp.classList.toggle('is-active', active);
+      fbUp.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (fbDown) {
+      const active = Boolean(feedback && feedback.verdict === 'down');
+      fbDown.classList.toggle('is-active', active);
+      fbDown.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+
+  function updateFeedbackCount() {
+    if (fbCount && fbNote) fbCount.textContent = `${fbNote.value.length}/500`;
+  }
+
+  function fillFeedbackPopover() {
+    const job = state.selectedJob;
+    const feedback = job && job.feedback && job.feedback.verdict === 'down' ? job.feedback : null;
+    const tags = new Set(feedback && Array.isArray(feedback.tags) ? feedback.tags : []);
+    if (fbTags) {
+      fbTags.querySelectorAll('.fb-tag').forEach((el) => {
+        el.classList.toggle('is-active', tags.has(el.dataset.fbTag));
+      });
+    }
+    if (fbNote) fbNote.value = feedback && feedback.note ? String(feedback.note) : '';
+    updateFeedbackCount();
+    setFeedbackError('');
+  }
+
+  function closeFeedbackPopover() {
+    state.feedbackOpen = false;
+    if (fbPopover) fbPopover.classList.add('hidden');
+    if (fbDown) fbDown.setAttribute('aria-expanded', 'false');
+    setFeedbackError('');
+  }
+
+  function openFeedbackPopover() {
+    if (!fbPopover || state.feedbackBusy) return;
+    fillFeedbackPopover();
+    fbPopover.classList.remove('hidden');
+    state.feedbackOpen = true;
+    if (fbDown) fbDown.setAttribute('aria-expanded', 'true');
+    window.setTimeout(() => {
+      if (fbNote) fbNote.focus();
+    }, 20);
+  }
+
+  function setFeedbackBusy(busy) {
+    state.feedbackBusy = Boolean(busy);
+    if (fbSubmit) {
+      fbSubmit.disabled = state.feedbackBusy;
+      fbSubmit.textContent = state.feedbackBusy ? '提交中…' : '提交吐槽';
+    }
+    if (fbUp) fbUp.disabled = state.feedbackBusy;
+    if (fbDown) fbDown.disabled = state.feedbackBusy;
+  }
+
+  function renderFeedback() {
+    const job = state.selectedJob;
+    const terminal = Boolean(job && TERMINAL_STATUSES.has(job.status));
+    if (feedbackGroup) feedbackGroup.classList.toggle('hidden', !terminal);
+    if (!terminal) {
+      closeFeedbackPopover();
+      applyFeedbackControls(null);
+      return;
+    }
+    applyFeedbackControls(job.feedback || null);
+  }
+
+  async function submitJobFeedback(payload, successMessage) {
+    const job = state.selectedJob;
+    if (!job) return null;
+    const jobId = job.id;
+    const result = await submitFeedback(jobId, payload);
+    const feedback = result && result.feedback ? result.feedback : null;
+    if (state.selectedJob && state.selectedJob.id === jobId) {
+      state.selectedJob.feedback = feedback;
+      upsertCachedJob({ id: jobId, feedback });
+      applyFeedbackControls(feedback);
+    }
+    if (successMessage) toast(successMessage, 'success', 2400);
+    return feedback;
+  }
+
+  async function handleFeedbackUp() {
+    const job = state.selectedJob;
+    if (!job || state.feedbackBusy) return;
+    closeFeedbackPopover();
+    setFeedbackBusy(true);
+    try {
+      await submitJobFeedback({ verdict: 'up' }, '已记录：赞');
+    } catch (err) {
+      toast((err && (err.detail || err.message)) || '反馈提交失败', 'error');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  }
+
+  function handleFeedbackDown() {
+    if (!state.selectedJob || state.feedbackBusy) return;
+    if (state.feedbackOpen) closeFeedbackPopover();
+    else openFeedbackPopover();
+  }
+
+  async function handleFeedbackSubmit() {
+    if (!state.selectedJob || state.feedbackBusy) return;
+    const note = fbNote ? fbNote.value.trim() : '';
+    if (note.length > 500) {
+      setFeedbackError('吐槽内容最多 500 字');
+      return;
+    }
+    const tags = selectedFeedbackTags();
+    if (!tags.length && !note) {
+      setFeedbackError('请选择至少一个槽点标签，或填写吐槽内容');
+      return;
+    }
+    setFeedbackBusy(true);
+    setFeedbackError('');
+    try {
+      await submitJobFeedback({ verdict: 'down', tags, note }, '吐槽已记录，感谢反馈');
+      closeFeedbackPopover();
+    } catch (err) {
+      setFeedbackError((err && (err.detail || err.message)) || '反馈提交失败');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  }
+
   function renderDetail() {
     renderHeader();
     renderProgress();
     renderError();
     renderLedger();
+    renderFeedback();
   }
 
   function notifyContext() {
@@ -549,6 +711,12 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
     sseStatus.className = `sse-status${cls ? ` ${cls}` : ''}`;
   }
 
+  function hideSseStatus() {
+    if (!sseStatus) return;
+    sseStatus.textContent = '';
+    sseStatus.className = 'sse-status';
+  }
+
   function closeEventSource() {
     if (state.eventSource) {
       try {
@@ -563,8 +731,8 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
   function connectSSE(job) {
     closeEventSource();
     if (!job) return;
-    if (state.sseFinished.has(job.id)) {
-      setSseStatus('● 已结束', 'is-off');
+    if (TERMINAL_STATUSES.has(job.status) || state.sseFinished.has(job.id)) {
+      hideSseStatus();
       return;
     }
     const afterId = state.lastEventIds.get(job.id) || 0;
@@ -652,9 +820,7 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
       }
       closeEventSource();
       state.sseFinished.add(job.id);
-      if (state.selectedJob && state.selectedJob.id === job.id) {
-        setSseStatus('● 已结束', 'is-off');
-      }
+      hideSseStatus();
       handleJobDone(job.id, data);
     });
 
@@ -662,7 +828,7 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
       if (state.eventSource !== source) return;
       if (state.sseFinished.has(job.id)) {
         closeEventSource();
-        setSseStatus('● 已结束', 'is-off');
+        hideSseStatus();
         return;
       }
       setSseStatus('● 重连中', 'is-wait');
@@ -757,7 +923,9 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
     resetLogState();
     renderDetail();
     notifyContext();
-    if (job) setSseStatus('● 连接中', 'is-wait');
+    if (!job) hideSseStatus();
+    else if (TERMINAL_STATUSES.has(job.status)) hideSseStatus();
+    else setSseStatus('● 连接中', 'is-wait');
   }
 
   async function selectJob(jobId, { force = false } = {}) {
@@ -860,6 +1028,40 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
     }
     if (detailCancel) detailCancel.addEventListener('click', handleCancel);
     if (detailRetry) detailRetry.addEventListener('click', handleRetry);
+
+    if (fbUp) fbUp.addEventListener('click', handleFeedbackUp);
+    if (fbDown) fbDown.addEventListener('click', handleFeedbackDown);
+    if (fbClose) fbClose.addEventListener('click', closeFeedbackPopover);
+    if (fbSubmit) fbSubmit.addEventListener('click', handleFeedbackSubmit);
+    if (fbTags) {
+      fbTags.addEventListener('click', (event) => {
+        const tag = event.target.closest('.fb-tag');
+        if (!tag) return;
+        tag.classList.toggle('is-active');
+        setFeedbackError('');
+      });
+    }
+    if (fbNote) {
+      fbNote.addEventListener('input', () => {
+        if (fbNote.value.length > 500) fbNote.value = fbNote.value.slice(0, 500);
+        updateFeedbackCount();
+        setFeedbackError('');
+      });
+      fbNote.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          handleFeedbackSubmit();
+        }
+      });
+    }
+    document.addEventListener('click', (event) => {
+      if (state.feedbackOpen && !event.target.closest('#feedback-group')) closeFeedbackPopover();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !state.feedbackOpen) return;
+      closeFeedbackPopover();
+      if (fbDown) fbDown.focus();
+    });
 
     if (logToggle) logToggle.addEventListener('click', toggleLogs);
     if (logStreamSegment) {

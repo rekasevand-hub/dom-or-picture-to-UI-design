@@ -24,8 +24,6 @@ export function createCompareController({ onReuse } = {}) {
   const imgB = document.getElementById('compare-img-b');
   const overlayWrap = document.getElementById('compare-overlay-wrap');
   const divider = document.getElementById('compare-divider');
-  const labelA = document.getElementById('compare-label-a');
-  const labelB = document.getElementById('compare-label-b');
   const percent = document.getElementById('compare-percent');
   const modeGroup = document.getElementById('compare-mode');
   const zoomGroup = document.getElementById('compare-zoom');
@@ -166,8 +164,6 @@ export function createCompareController({ onReuse } = {}) {
     if (!viewA || !imgA || !imgB) return;
     if (imgA.getAttribute('src') !== viewA.url) imgA.src = viewA.url;
     if (imgB.getAttribute('src') !== viewB.url) imgB.src = viewB.url;
-    if (labelA) labelA.textContent = `A · ${viewA.label}`;
-    if (labelB) labelB.textContent = `B · ${viewB.label}`;
     if (baseSelect) baseSelect.value = viewA.key;
     if (overlaySelect) overlaySelect.value = viewB.key;
     applySplit();

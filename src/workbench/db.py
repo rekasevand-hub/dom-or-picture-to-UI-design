@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS events (
     ts REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_job_id ON events(job_id, id);
+CREATE TABLE IF NOT EXISTS job_feedback (
+    job_id TEXT PRIMARY KEY,
+    verdict TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_feedback_updated ON job_feedback(updated_at DESC);
 """
 
 _UPDATABLE_FIELDS = {
@@ -516,3 +525,101 @@ class WorkbenchDB:
                 (str(job_id),),
             ).fetchone()
             return int(row["n"])
+
+    # ── 用户反馈（赞 / 踩） ─────────────────────────────────────────────────
+    @staticmethod
+    def _row_to_feedback(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        try:
+            tags = json.loads(row["tags_json"] or "[]")
+        except (TypeError, ValueError):
+            tags = []
+        return {
+            "verdict": str(row["verdict"]),
+            "tags": [str(tag) for tag in tags] if isinstance(tags, list) else [],
+            "note": str(row["note"] or ""),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def get_feedback(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT job_id, verdict, tags_json, note, created_at, updated_at "
+                "FROM job_feedback WHERE job_id = ?",
+                (str(job_id),),
+            ).fetchone()
+            return self._row_to_feedback(row)
+
+    def upsert_feedback(
+        self,
+        job_id: str,
+        *,
+        verdict: str,
+        tags: list[str] | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        if verdict not in {"up", "down"}:
+            raise ValueError(f"not a feedback verdict: {verdict}")
+        now = time.time()
+        tags_json = json.dumps([str(tag) for tag in (tags or [])], ensure_ascii=False)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT INTO job_feedback (job_id, verdict, tags_json, note, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(job_id) DO UPDATE SET "
+                    "verdict = excluded.verdict, tags_json = excluded.tags_json, "
+                    "note = excluded.note, updated_at = excluded.updated_at",
+                    (str(job_id), verdict, tags_json, str(note or ""), now, now),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            row = self._conn.execute(
+                "SELECT job_id, verdict, tags_json, note, created_at, updated_at "
+                "FROM job_feedback WHERE job_id = ?",
+                (str(job_id),),
+            ).fetchone()
+            return self._row_to_feedback(row) or {
+                "verdict": verdict,
+                "tags": [str(tag) for tag in (tags or [])],
+                "note": str(note or ""),
+                "updated_at": now,
+            }
+
+    def list_feedback(self, *, limit: int = 100) -> tuple[list[dict[str, Any]], int]:
+        with self._lock:
+            total = int(
+                self._conn.execute("SELECT COUNT(*) AS n FROM job_feedback").fetchone()["n"]
+            )
+            rows = self._conn.execute(
+                "SELECT f.job_id, f.verdict, f.tags_json, f.note, f.created_at, f.updated_at, "
+                "j.route, j.tool, j.preset, j.tier, j.submitted_by, j.kind, j.status "
+                "FROM job_feedback f LEFT JOIN jobs j ON j.id = f.job_id "
+                "ORDER BY f.updated_at DESC, f.job_id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            record = self._row_to_feedback(row) or {}
+            items.append(
+                {
+                    "job_id": str(row["job_id"]),
+                    "verdict": record.get("verdict"),
+                    "tags": record.get("tags") or [],
+                    "note": record.get("note") or "",
+                    "created_at": float(row["created_at"]),
+                    "updated_at": record.get("updated_at"),
+                    "route": row["route"],
+                    "tool": row["tool"],
+                    "preset": row["preset"],
+                    "tier": row["tier"],
+                    "submitted_by": row["submitted_by"],
+                    "kind": row["kind"],
+                    "status": row["status"],
+                }
+            )
+        return items, total

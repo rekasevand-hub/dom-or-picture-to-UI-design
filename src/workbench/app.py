@@ -37,6 +37,12 @@ from .config import (
 )
 from .db import JOB_STATUSES, TERMINAL_STATUSES, WorkbenchDB
 from .events import EventLog, SSE_HEADERS, format_sse, parse_last_event_id
+from .feedback import (
+    append_feedback_jsonl,
+    build_feedback_record,
+    normalize_feedback_payload,
+    resolve_feedback_sha256,
+)
 from .schemas import (
     ALL_TOOLS,
     HYBRID_PRESETS,
@@ -148,6 +154,7 @@ def _serialize_job(
         "parent_job_id": job.get("parent_job_id"),
         "reuse_of": job.get("reuse_of"),
         "result_summary": summary,
+        "feedback": db.get_feedback(job["id"]),
     }
     if include_request:
         payload["request"] = _public_request(job)
@@ -1086,6 +1093,66 @@ def create_app(
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    # ── 用户轻量反馈（赞 / 踩） ──────────────────────────────────────────
+    @app.post("/api/jobs/{job_id}/feedback")
+    async def submit_job_feedback(
+        job_id: str, request: Request, _: None = Depends(require_auth)
+    ) -> dict[str, Any]:
+        config_obj: WorkbenchConfig = request.app.state.config
+        db: WorkbenchDB = request.app.state.db
+        job = await run_in_threadpool(db.get_job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if job["status"] not in TERMINAL_STATUSES:
+            raise HTTPException(status_code=409, detail="任务尚未结束，暂不能提交反馈")
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=422, detail="请求体不是合法 JSON") from exc
+        try:
+            normalized = normalize_feedback_payload(body)
+        except WorkbenchInputError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        feedback = await run_in_threadpool(
+            functools.partial(
+                db.upsert_feedback,
+                job_id,
+                verdict=normalized["verdict"],
+                tags=normalized["tags"],
+                note=normalized["note"],
+            )
+        )
+        sha256 = await run_in_threadpool(functools.partial(resolve_feedback_sha256, job, db))
+        record = build_feedback_record(job=job, feedback=normalized, sha256=sha256)
+        try:
+            await run_in_threadpool(append_feedback_jsonl, config_obj.feedback_path, record)
+        except OSError:
+            pass
+        return {"job_id": job_id, "feedback": feedback}
+
+    @app.get("/api/jobs/{job_id}/feedback")
+    async def get_job_feedback(
+        job_id: str, request: Request, _: None = Depends(require_auth)
+    ) -> dict[str, Any]:
+        db: WorkbenchDB = request.app.state.db
+        job = await run_in_threadpool(db.get_job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        feedback = await run_in_threadpool(db.get_feedback, job_id)
+        return {"job_id": job_id, "feedback": feedback}
+
+    @app.get("/api/feedback")
+    async def list_feedback(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        _: None = Depends(require_auth),
+    ) -> dict[str, Any]:
+        db: WorkbenchDB = request.app.state.db
+        items, total = await run_in_threadpool(
+            functools.partial(db.list_feedback, limit=limit)
+        )
+        return {"items": items, "total": total, "limit": limit}
 
     # ── v3.0.1 静态前端托管（零构建原生前端；不影响既有 /api/* 路由） ──
     static_dir = PROJECT_ROOT / "src" / "workbench" / "static"
