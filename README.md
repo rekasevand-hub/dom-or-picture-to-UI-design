@@ -85,6 +85,10 @@ figma-workbench --host 0.0.0.0 --port 8787 --data-dir output/_workbench --open-b
 | `--with-bridge` | 关闭 | — | 旧直连桥模式按需启用：启动前检测 `:8765`，未监听时自启 Figma Bridge 并在退出时回收自启子进程（无头默认不需要） |
 | `--open-browser` | 关闭 | — | 服务就绪后自动打开 `http://127.0.0.1:<port>` |
 
+以上 `WORKBENCH_*` 与下方其他环境变量可直接写进仓库根目录的 `.env`（与 `src.main` 同一份 `.env`）：
+优先级为 **真实环境变量 > `.env` > 默认值**；工作台启动时会自动读取 `.env`（不写 `os.environ`，不影响子进程既有口径），
+`scripts\start_workbench.bat` 与 `python -m src.workbench` 均生效。
+
 其他环境变量：`WORKBENCH_ACCESS_TOKEN`（共享访问口令，可选）、`WORKBENCH_MAX_QUEUE`（默认 50）、
 `WORKBENCH_MAX_UPLOAD_BYTES`（默认 20MB）、`WORKBENCH_ALLOW_LOCAL_PATHS=1`（仅本机回环调试允许 `image_path`）、
 `WORKBENCH_ALLOW_REMOTE_SERVICE_CONTROL=1`（放开服务控制，默认仅宿主机本机）、

@@ -553,5 +553,97 @@ class PluginAndWorkbenchTests(unittest.TestCase):
         self.assertIn("v310 local plan import completed", result.stdout)
 
 
+
+class WorkbenchDotenvConfigTests(unittest.TestCase):
+    """v3.1.0 补丁：工作台 `from_env()` 兜底读取仓库根 `.env`（真实环境变量优先，不写 os.environ）。"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="wb_dotenv_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _clean_env(self) -> mock._patch:
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in list(os.environ.keys()):
+            if key.startswith("WORKBENCH_"):
+                os.environ.pop(key, None)
+        return patcher
+
+    def test_from_env_reads_dotenv_fallback_and_real_env_wins(self) -> None:
+        self._clean_env()
+        dotenv_path = self.tmp / ".env"
+        dotenv_path.write_text(
+            "# 注释行应被跳过\n"
+            "WORKBENCH_HOST=127.0.0.1\n"
+            "WORKBENCH_PORT=9123\n"
+            "WORKBENCH_FIGMA_EMITTER=legacy\n"
+            "WORKBENCH_PLUGIN_DOWNLOAD_URL=\"https://cos.example.com/figma-plugin/plugin-x.zip\"\n"
+            "VISION_API_KEY=should-not-enter-os-environ\n",
+            encoding="utf-8",
+        )
+        before = dict(os.environ)
+        cfg = WorkbenchConfig.from_env(env_path=dotenv_path)
+        self.assertEqual(cfg.host, "127.0.0.1")
+        self.assertEqual(cfg.port, 9123)
+        self.assertEqual(cfg.figma_emitter, "legacy")
+        self.assertFalse(cfg.figma_headless)
+        self.assertEqual(
+            cfg.plugin_download_url, "https://cos.example.com/figma-plugin/plugin-x.zip"
+        )
+        self.assertEqual(cfg.plugin_download_source, "cos")
+        # 不污染进程环境（避免影响子进程 / 其他单测）
+        self.assertEqual(dict(os.environ), before)
+        self.assertNotIn("WORKBENCH_PLUGIN_DOWNLOAD_URL", os.environ)
+        self.assertNotIn("VISION_API_KEY", os.environ)
+
+        # 真实环境变量优先于 .env；空字符串视为未设置 → 回落 .env
+        with mock.patch.dict(
+            os.environ,
+            {
+                "WORKBENCH_PORT": "9999",
+                "WORKBENCH_PLUGIN_DOWNLOAD_URL": "https://override.example.com/o.zip",
+                "WORKBENCH_FIGMA_EMITTER": "",
+            },
+            clear=False,
+        ):
+            cfg2 = WorkbenchConfig.from_env(env_path=dotenv_path)
+        self.assertEqual(cfg2.port, 9999)
+        self.assertEqual(cfg2.plugin_download_url, "https://override.example.com/o.zip")
+        self.assertEqual(cfg2.plugin_download_source, "cos")
+        self.assertEqual(cfg2.figma_emitter, "legacy")
+
+        # 非法 URL 被 __post_init__ 拦掉 → 回退本地打包
+        dotenv_bad = self.tmp / ".env.bad"
+        dotenv_bad.write_text(
+            "WORKBENCH_PLUGIN_DOWNLOAD_URL=ftp://bad.example.com/x.zip\n", encoding="utf-8"
+        )
+        cfg3 = WorkbenchConfig.from_env(env_path=dotenv_bad)
+        self.assertIsNone(cfg3.plugin_download_url)
+        self.assertEqual(cfg3.plugin_download_source, "local")
+
+    def test_from_env_missing_dotenv_keeps_defaults_and_local_source(self) -> None:
+        self._clean_env()
+        cfg = WorkbenchConfig.from_env(env_path=self.tmp / "missing.env")
+        self.assertEqual(cfg.host, "0.0.0.0")
+        self.assertEqual(cfg.port, 8787)
+        self.assertEqual(cfg.figma_emitter, "plan")
+        self.assertTrue(cfg.figma_headless)
+        self.assertIsNone(cfg.plugin_download_url)
+        self.assertEqual(cfg.plugin_download_source, "local")
+
+    def test_env_example_documents_workbench_keys(self) -> None:
+        text = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+        for key in (
+            "WORKBENCH_HOST=",
+            "WORKBENCH_PORT=",
+            "WORKBENCH_ACCESS_TOKEN=",
+            "WORKBENCH_FIGMA_EMITTER=",
+            "WORKBENCH_PLUGIN_DOWNLOAD_URL=",
+            "WORKBENCH_OMNIPARSER_URL=",
+        ):
+            self.assertIn(key, text)
+
+
 if __name__ == "__main__":
     unittest.main()

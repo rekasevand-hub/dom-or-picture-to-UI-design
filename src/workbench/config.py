@@ -16,15 +16,51 @@ DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 DEFAULT_MAX_QUEUE = 50
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
+def _read_dotenv(env_path: Path | None = None) -> dict[str, str]:
+    """轻量解析仓库根 `.env`（不依赖 python-dotenv，不写 `os.environ`）。
+
+    与 `src.config.settings.load_config()` 同口径（KEY=VALUE、跳过注释、剥引号），
+    仅作为 `from_env()` 的兜底：真实环境变量（含 CLI 之前显式 export 的）优先级更高。
+    """
+    path = env_path or (PROJECT_ROOT / ".env")
+    values: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return values
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key:
+            values[key] = value.strip().strip('"').strip("'")
+    return values
+
+
+def _env_lookup(env_path: Path | None = None) -> dict[str, str]:
+    """合并后的只读查表：进程环境变量优先于 `.env`（空字符串视为未设置）。"""
+    merged = _read_dotenv(env_path)
+    for key, value in os.environ.items():
+        if str(value).strip():
+            merged[key] = str(value)
+    return merged
+
+
+def _env_bool(
+    name: str, default: bool = False, env: dict[str, str] | None = None
+) -> bool:
+    source = os.environ if env is None else env
+    value = source.get(name)
     if value is None:
         return default
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _env_int(name: str, default: int) -> int:
-    value = os.getenv(name)
+def _env_int(name: str, default: int, env: dict[str, str] | None = None) -> int:
+    source = os.environ if env is None else env
+    value = source.get(name)
     if value is None or not str(value).strip():
         return default
     try:
@@ -127,34 +163,40 @@ class WorkbenchConfig:
     artifact_poll_seconds: float = 0.8
 
     @classmethod
-    def from_env(cls) -> "WorkbenchConfig":
-        token = os.getenv("WORKBENCH_ACCESS_TOKEN")
+    def from_env(cls, env_path: Path | None = None) -> "WorkbenchConfig":
+        """读取 WORKBENCH_* 配置：真实环境变量 > 项目根 `.env` > 默认值。"""
+        env = _env_lookup(env_path)
+        token = env.get("WORKBENCH_ACCESS_TOKEN")
         if token is not None and not str(token).strip():
             token = None
         return cls(
-            host=(os.getenv("WORKBENCH_HOST", "0.0.0.0").strip() or "0.0.0.0"),
-            port=_env_int("WORKBENCH_PORT", 8787),
-            data_dir=_normalize_data_dir(os.getenv("WORKBENCH_DATA_DIR")),
-            max_queue=max(1, _env_int("WORKBENCH_MAX_QUEUE", DEFAULT_MAX_QUEUE)),
+            host=(str(env.get("WORKBENCH_HOST", "0.0.0.0")).strip() or "0.0.0.0"),
+            port=_env_int("WORKBENCH_PORT", 8787, env),
+            data_dir=_normalize_data_dir(env.get("WORKBENCH_DATA_DIR")),
+            max_queue=max(1, _env_int("WORKBENCH_MAX_QUEUE", DEFAULT_MAX_QUEUE, env)),
             max_upload_bytes=max(
-                1, _env_int("WORKBENCH_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES)
+                1, _env_int("WORKBENCH_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES, env)
             ),
             access_token=token,
-            allow_local_paths=_env_bool("WORKBENCH_ALLOW_LOCAL_PATHS", False),
+            allow_local_paths=_env_bool("WORKBENCH_ALLOW_LOCAL_PATHS", False, env),
             allow_remote_service_control=_env_bool(
-                "WORKBENCH_ALLOW_REMOTE_SERVICE_CONTROL", False
+                "WORKBENCH_ALLOW_REMOTE_SERVICE_CONTROL", False, env
             ),
             figma_bridge_host=(
-                os.getenv("WORKBENCH_FIGMA_BRIDGE_HOST", "127.0.0.1").strip()
+                str(env.get("WORKBENCH_FIGMA_BRIDGE_HOST", "127.0.0.1")).strip()
                 or "127.0.0.1"
             ),
             figma_bridge_port=max(
-                1, _env_int("WORKBENCH_FIGMA_BRIDGE_PORT", 8765)
+                1, _env_int("WORKBENCH_FIGMA_BRIDGE_PORT", 8765, env)
             ),
-            figma_emitter=(os.getenv("WORKBENCH_FIGMA_EMITTER", "plan").strip().lower() or "plan"),
-            plugin_download_url=(os.getenv("WORKBENCH_PLUGIN_DOWNLOAD_URL", "").strip() or None),
+            figma_emitter=(
+                str(env.get("WORKBENCH_FIGMA_EMITTER", "plan")).strip().lower() or "plan"
+            ),
+            plugin_download_url=(
+                str(env.get("WORKBENCH_PLUGIN_DOWNLOAD_URL", "")).strip() or None
+            ),
             omniparser_url=(
-                os.getenv("WORKBENCH_OMNIPARSER_URL", "http://127.0.0.1:8000").rstrip("/")
+                str(env.get("WORKBENCH_OMNIPARSER_URL", "http://127.0.0.1:8000")).rstrip("/")
                 or "http://127.0.0.1:8000"
             ),
         )
