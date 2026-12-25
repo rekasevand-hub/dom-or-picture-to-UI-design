@@ -4,7 +4,7 @@
 - FigmaPlanAdapter：零 bridge 配置 / 零 websocket 产出 figma_plan.json + prototype.svg（schema / assets / fonts / ops）；
 - adapter_factory plan 分支 + RenderingController supports_export_png 门禁；
 - 无 :8765 下 `dom --tool figma` 与 `hybrid --hybrid-reuse`（本地 p4 产物零 LLM 复用）真实 CLI 全通；
-- `/api/plugin/info` & `/api/plugin/download`（COS 重定向 + 本地实时打包兜底）、`/api/health` / `/api/meta` 无头字段；
+- `/api/plugin/info` & `/api/plugin/download`（v3.1.1 起仅 COS：配置时 302、未配置 503 拒绝本地打包）、`/api/health` / `/api/meta` 无头字段；
 - `scripts/build_figma_plugin.py` zip 验真（manifest id / allowedDomains none / README / build 号 / 确定性 sha256）；
 - artifacts 新角色（figma_plan / run_figma/prototype.svg）、bundle.zip 纳入与 result_summary.figma_plan；
 - worker.build_engine_env 为 tool=figma 注入 FIGMA_EMITTER=plan；
@@ -35,7 +35,6 @@ from src.workbench.app import create_app
 from src.workbench.config import PROJECT_ROOT, WorkbenchConfig
 from src.workbench.plugin_package import (
     build_plugin_zip_bytes,
-    plugin_build_info,
     read_bridge_build,
 )
 
@@ -418,42 +417,39 @@ class PluginAndWorkbenchTests(unittest.TestCase):
         self.assertEqual(meta1["sha256"], meta2["sha256"])
         self.assertEqual(meta1["sha256"], hashlib.sha256(zip_path.read_bytes()).hexdigest())
 
-    def test_plugin_endpoints_local_fallback_and_cos_redirect(self) -> None:
+    def test_plugin_endpoints_cos_only_and_unconfigured_rejected(self) -> None:
         cfg = self._base_cfg()
         app = create_app(cfg)
         with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            # 未配置 WORKBENCH_PLUGIN_DOWNLOAD_URL：info 明确未配置，绝不本地实时打包
             info_resp = client.get("/api/plugin/info")
             self.assertEqual(info_resp.status_code, 200)
             info = info_resp.json()
             self.assertEqual(info["bridge_build"], EXPECTED_BRIDGE_BUILD)
             self.assertEqual(info["filename"], f"figma-workbench-plugin-{EXPECTED_BRIDGE_BUILD}.zip")
-            self.assertEqual(info["download_url"], "/api/plugin/download")
-            self.assertEqual(info["local_url"], "/api/plugin/download")
-            self.assertEqual(info["source"], "local")
+            self.assertIs(info["configured"], False)
+            self.assertEqual(info["source"], "unconfigured")
+            self.assertIsNone(info["download_url"])
+            self.assertNotIn("local_url", info)
+            self.assertNotIn("size", info)
+            self.assertNotIn("sha256", info)
             self.assertEqual(info["allowed_domains"], "none")
             self.assertTrue(info["desktop_only"])
             self.assertEqual(len(info["import_steps"]), 3)
-            self.assertGreater(info["size"], 0)
-            self.assertEqual(len(info["sha256"]), 64)
 
             dl = client.get("/api/plugin/download", follow_redirects=False)
-            self.assertEqual(dl.status_code, 200)
-            self.assertIn("application/zip", dl.headers.get("content-type", ""))
-            self.assertIn(
-                f'filename="figma-workbench-plugin-{EXPECTED_BRIDGE_BUILD}.zip"',
-                dl.headers.get("content-disposition", ""),
-            )
-            expected_bytes, _ = build_plugin_zip_bytes(PROJECT_ROOT)
-            self.assertEqual(dl.content, expected_bytes)
-            self.assertEqual(hashlib.sha256(dl.content).hexdigest(), info["sha256"])
-            with zipfile.ZipFile(io.BytesIO(dl.content)) as archive:
-                self.assertIn("manifest.json", archive.namelist())
+            self.assertEqual(dl.status_code, 503)
+            detail = dl.json()["detail"]
+            self.assertIn("未配置插件 COS 下载地址", detail)
+            self.assertIn("WORKBENCH_PLUGIN_DOWNLOAD_URL", detail)
+            self.assertNotIn("application/zip", dl.headers.get("content-type", ""))
 
             health = client.get("/api/health").json()
             self.assertIs(health["figma_headless"], True)
             self.assertEqual(health["figma_emitter"], "plan")
-            self.assertEqual(health["figma_plugin"]["source"], "local")
-            self.assertEqual(health["figma_plugin"]["download_url"], "/api/plugin/download")
+            self.assertEqual(health["figma_plugin"]["source"], "unconfigured")
+            self.assertIsNone(health["figma_plugin"]["download_url"])
+            self.assertIs(health["figma_plugin"]["configured"], False)
             meta = client.get("/api/meta").json()
             self.assertIs(meta["figma_headless"], True)
             self.assertEqual(meta["figma_emitter"], "plan")
@@ -466,15 +462,17 @@ class PluginAndWorkbenchTests(unittest.TestCase):
         cos_app = create_app(cos_cfg)
         with TestClient(cos_app, client=("127.0.0.1", 50000)) as client:
             info = client.get("/api/plugin/info").json()
+            self.assertIs(info["configured"], True)
             self.assertEqual(info["download_url"], cos_url)
             self.assertEqual(info["source"], "cos")
-            self.assertEqual(info["local_url"], "/api/plugin/download")
+            self.assertNotIn("local_url", info)
             dl = client.get("/api/plugin/download", follow_redirects=False)
             self.assertEqual(dl.status_code, 302)
             self.assertEqual(dl.headers.get("location"), cos_url)
             health = client.get("/api/health").json()
             self.assertEqual(health["figma_plugin"]["source"], "cos")
             self.assertEqual(health["figma_plugin"]["download_url"], cos_url)
+            self.assertIs(health["figma_plugin"]["configured"], True)
 
     def test_artifacts_roles_bundle_and_plan_summary(self) -> None:
         from src.workbench.artifacts import (
@@ -595,7 +593,8 @@ class WorkbenchDotenvConfigTests(unittest.TestCase):
         # 不污染进程环境（避免影响子进程 / 其他单测）
         self.assertEqual(dict(os.environ), before)
         self.assertNotIn("WORKBENCH_PLUGIN_DOWNLOAD_URL", os.environ)
-        self.assertNotIn("VISION_API_KEY", os.environ)
+        # 其它用例可能已通过 load_config() 写入 VISION_API_KEY；这里只断言本次解析未改动它的值
+        self.assertEqual(os.environ.get("VISION_API_KEY"), before.get("VISION_API_KEY"))
 
         # 真实环境变量优先于 .env；空字符串视为未设置 → 回落 .env
         with mock.patch.dict(
@@ -620,7 +619,7 @@ class WorkbenchDotenvConfigTests(unittest.TestCase):
         )
         cfg3 = WorkbenchConfig.from_env(env_path=dotenv_bad)
         self.assertIsNone(cfg3.plugin_download_url)
-        self.assertEqual(cfg3.plugin_download_source, "local")
+        self.assertEqual(cfg3.plugin_download_source, "unconfigured")
 
     def test_from_env_missing_dotenv_keeps_defaults_and_local_source(self) -> None:
         self._clean_env()
@@ -630,7 +629,7 @@ class WorkbenchDotenvConfigTests(unittest.TestCase):
         self.assertEqual(cfg.figma_emitter, "plan")
         self.assertTrue(cfg.figma_headless)
         self.assertIsNone(cfg.plugin_download_url)
-        self.assertEqual(cfg.plugin_download_source, "local")
+        self.assertEqual(cfg.plugin_download_source, "unconfigured")
 
     def test_env_example_documents_workbench_keys(self) -> None:
         text = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")

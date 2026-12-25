@@ -333,12 +333,12 @@ class NormalizeFeedbackUnitTests(unittest.TestCase):
 
 
 class ReleaseMetadataTests(unittest.TestCase):
-    def test_version_single_source_is_3_0_0(self) -> None:
+    def test_version_single_source_is_3_1_1(self) -> None:
         from src.app.version import app_version
 
-        self.assertEqual((PROJECT_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "3.0.0")
-        self.assertEqual(wb_version, "3.0.0")
-        self.assertEqual(app_version(), "3.0.0")
+        self.assertEqual((PROJECT_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "3.1.1")
+        self.assertEqual(wb_version, "3.1.1")
+        self.assertEqual(app_version(), "3.1.1")
 
     def test_pyproject_declares_packaging_metadata_and_static_data(self) -> None:
         data = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -480,7 +480,7 @@ class LauncherCliTests(unittest.TestCase):
         cfg = _cfg(Path(tempfile.mkdtemp(prefix="wb_test_v302_banner_")), host="0.0.0.0", port=8787)
         with mock.patch("src.workbench.config.lan_ipv4_addresses", return_value=["192.168.1.50"]):
             banner = format_banner(cfg, bridge_state="已自启 :8765（退出时自动回收）")
-        self.assertIn("v3.0.0", banner)
+        self.assertIn("v3.1.1", banner)
         self.assertIn("http://127.0.0.1:8787", banner)
         self.assertIn("http://192.168.1.50:8787", banner)
         self.assertIn("Windows 防火墙", banner)

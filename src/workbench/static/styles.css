@@ -499,7 +499,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .status-inline.is-running { color: var(--text); }
 .meta-route { font-size: 11px; color: var(--text-2); white-space: nowrap; }
 .meta-tool { font-family: var(--mono); font-size: 10px; letter-spacing: 0.03em; color: var(--text-3); white-space: nowrap; }
-.meta-sub { font-size: 11px; color: var(--text-2); white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+.meta-sub { font-size: 11px; color: var(--text-2); white-space: nowrap; flex: 0 1 auto; min-width: 0; }
 .meta-time { font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .meta-route:empty, .meta-tool:empty, .meta-sub:empty, .meta-time:empty { display: none; }
 
@@ -526,7 +526,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .sse-status:empty { display: none; }
 .sse-status.is-live { color: var(--text-2); }
 
-.delivery-inline { display: flex; align-items: center; gap: 6px; }
+.delivery-inline { display: flex; align-items: center; gap: 4px; }
 .action-btn {
   display: inline-flex;
   align-items: center;
@@ -1160,7 +1160,6 @@ html[data-theme="dark"] .plugin-modal { background: rgba(0, 0, 0, 0.6); }
 }
 @media (max-width: 1360px) {
   .meta-time { display: none; }
-  .meta-sub { max-width: 96px; }
   .steps { margin-left: 0; padding-left: 8px; }
   .stage-node { font-size: 10px; }
   .stage-node + .stage-node { margin-left: 4px; }

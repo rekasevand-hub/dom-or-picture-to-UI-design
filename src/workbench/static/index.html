@@ -55,8 +55,8 @@
       </div>
 
       <div class="health-bar" id="health-bar" aria-live="polite">
-        <span class="h-item is-loading" id="pill-figma"><span class="dot"></span><span class="h-label">Bridge :8765</span></span>
-        <span class="h-item is-loading" id="pill-omniparser"><span class="dot"></span><span class="h-label">OmniParser :8000</span></span>
+        <span class="h-item is-loading" id="pill-figma"><span class="dot"></span><span class="h-label">Figma 桥接</span></span>
+        <span class="h-item is-loading" id="pill-omniparser"><span class="dot"></span><span class="h-label">OmniParser 本地挂载</span></span>
         <span class="h-item is-loading" id="pill-llm"><span class="dot"></span><span class="h-label">LLM</span></span>
       </div>
 
@@ -110,26 +110,18 @@
               <div class="field">
                 <span class="field-label">复刻路线</span>
                 <div class="segmented" id="route-segment" role="group" aria-label="复刻路线">
-                  <button type="button" class="seg-btn active" data-route="hybrid">Hybrid</button>
+                  <button type="button" class="seg-btn active" data-route="hybrid">LLM</button>
                   <button type="button" class="seg-btn" data-route="omni-cv">Omni-CV</button>
                 </div>
               </div>
 
-              <div class="form-row-2 hybrid-options" id="hybrid-options">
+              <div class="hybrid-options" id="hybrid-options">
                 <label class="field">
                   <span class="field-label">档位 <span class="hint" id="tier-hint"></span></span>
                   <select id="hybrid-tier" class="select">
-                    <option value="economy">economy</option>
-                    <option value="medium" selected>medium</option>
-                    <option value="flagship">flagship</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span class="field-label">预设 <span class="hint" id="preset-hint"></span></span>
-                  <select id="hybrid-preset" class="select">
-                    <option value="fast" selected>fast</option>
-                    <option value="quality">quality</option>
-                    <option value="refine">refine</option>
+                    <option value="economy">economy · $0.20</option>
+                    <option value="medium" selected>medium · $0.50 · ~2 min</option>
+                    <option value="flagship">flagship · $0.70 · ~3-4 min</option>
                   </select>
                 </label>
               </div>
@@ -145,7 +137,7 @@
 
               <div class="inline-note hidden" id="figma-warning" role="status">
                 <span class="dot"></span>
-                <span title="Figma 无头交付：计划包由本地 Figma 插件导入，SVG 可零插件直接拖入 Figma">输出 .figma-plan.json 导入包（配插件高保真）+ prototype.svg（零插件兜底）</span>
+                <span title="Figma 交付：计划包由本地 Figma 插件导入，prototype.svg 可零插件直接拖入 Figma">输出 .figma-plan.json 导入包（配插件高保真）+ prototype.svg（零插件兜底）</span>
               </div>
             </div>
 
@@ -169,7 +161,7 @@
 
               <div class="inline-note hidden" id="page-figma-warning" role="status">
                 <span class="dot"></span>
-                <span title="Figma 无头交付：计划包由本地 Figma 插件导入，SVG 可零插件直接拖入 Figma">输出 .figma-plan.json 导入包（配插件高保真）+ prototype.svg（零插件兜底）</span>
+                <span title="Figma 交付：计划包由本地 Figma 插件导入，prototype.svg 可零插件直接拖入 Figma">输出 .figma-plan.json 导入包（配插件高保真）+ prototype.svg（零插件兜底）</span>
               </div>
 
               <div class="inline-note">

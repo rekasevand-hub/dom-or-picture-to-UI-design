@@ -1,5 +1,7 @@
-"""Figma 插件包打包（纯标准库）：供 `/api/plugin/info`、`/api/plugin/download` 与
-`scripts/build_figma_plugin.py` 共用。
+"""Figma 插件包离线打包（纯标准库）：供 `scripts/build_figma_plugin.py` 生成待上传 COS 的 zip。
+
+v3.1.1 起工作台运行期不再实时打包（插件分发只走 `WORKBENCH_PLUGIN_DOWNLOAD_URL` 的 COS 链接），
+本模块仅在离线构建脚本 / 单测中使用。
 
 单一真源：`figma_bridge/code.js` 里的 `BRIDGE_BUILD` 常量。打包产物
 `figma-workbench-plugin-<BRIDGE_BUILD>.zip` 根目录含 `manifest.json / code.js / ui.html / README.txt`。

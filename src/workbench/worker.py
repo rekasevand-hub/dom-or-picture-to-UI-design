@@ -24,7 +24,7 @@ from .config import (
 from .db import TERMINAL_STATUSES, WorkbenchDB
 from .events import EventLog
 from .preflight import run_preflight
-from .schemas import STAGE_LABELS
+from .schemas import STAGE_LABELS, derive_hybrid_preset
 
 logger = logging.getLogger(__name__)
 
@@ -105,9 +105,11 @@ def build_engine_command(job: dict[str, Any], config: WorkbenchConfig) -> list[s
                 str(out_dir),
             ]
         )
-        preset = str(job.get("preset") or request.get("preset") or "fast")
-        cmd.extend(["--hybrid-preset", preset])
         tier = job.get("tier") or request.get("tier")
+        preset = str(job.get("preset") or request.get("preset") or "").strip().lower()
+        if not preset:
+            preset = derive_hybrid_preset(tier)
+        cmd.extend(["--hybrid-preset", preset])
         if tier:
             cmd.extend(["--tier", str(tier)])
         cmd.append("--hybrid-reuse")
@@ -149,9 +151,11 @@ def build_engine_command(job: dict[str, Any], config: WorkbenchConfig) -> list[s
     if route == "hybrid":
         if not tool:
             raise ValueError("hybrid 任务缺少 tool")
-        preset = str(job.get("preset") or request.get("preset") or "fast")
-        cmd.extend(["--hybrid-preset", preset])
         tier = job.get("tier") or request.get("tier")
+        preset = str(job.get("preset") or request.get("preset") or "").strip().lower()
+        if not preset:
+            preset = derive_hybrid_preset(tier)
+        cmd.extend(["--hybrid-preset", preset])
         if tier:
             cmd.extend(["--tier", str(tier)])
         if request.get("generate_twice") and tool == "axure":

@@ -305,7 +305,7 @@ class WorkbenchAuthAndMetaTests(unittest.TestCase):
             self.assertEqual(health.status_code, 200)
             hbody = health.json()
             self.assertEqual(hbody["status"], "ok")
-            self.assertEqual(hbody["version"], "3.0.0")
+            self.assertEqual(hbody["version"], "3.1.1")
             self.assertTrue(hbody["lan_mode"])
             self.assertEqual(hbody["bind"], {"host": "0.0.0.0", "port": cfg.port})
             self.assertEqual(hbody["queue"]["queued"], 0)

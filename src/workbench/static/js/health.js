@@ -1,4 +1,4 @@
-/* 顶部状态条：10s 轮询 /api/health，内联展示 Bridge :8765 / OmniParser :8000 / LLM / 队列 */
+/* 顶部状态条：10s 轮询 /api/health，内联展示 Figma 桥接 / OmniParser 本地挂载 / LLM / 队列 */
 
 import { getHealth, startService } from './api.js';
 import { escapeHtml, toast } from './ui.js';
@@ -11,7 +11,7 @@ function itemHtml({ id, dotClass, label, title, startName, starting }) {
 }
 
 function loadingHtml() {
-  return ['Bridge :8765', 'OmniParser :8000', 'LLM']
+  return ['Figma 桥接', 'OmniParser 本地挂载', 'LLM']
     .map(
       (label, i) =>
         `<span class="h-item is-loading" id="${['pill-figma', 'pill-omniparser', 'pill-llm'][i]}"><span class="dot"></span><span class="h-label">${label}</span></span>`
@@ -52,8 +52,8 @@ export function createHealthController({ onUpdate } = {}) {
       ? itemHtml({
           id: 'pill-figma',
           dotClass: '',
-          label: 'Figma 无头',
-          title: 'Figma 无头交付：figma_plan.json 导入包 + prototype.svg 零插件兜底（插件可选，旧 Bridge :8765 为高级选项）',
+          label: 'Figma 桥接',
+          title: 'Figma 桥接：服务端默认无头产出 figma_plan.json 导入包 + prototype.svg 零插件兜底（本地插件导入，旧 Bridge :8765 为高级选项）',
           startName: '',
           starting,
         })
@@ -76,7 +76,7 @@ export function createHealthController({ onUpdate } = {}) {
       itemHtml({
         id: 'pill-omniparser',
         dotClass: omniReady ? 'ok' : omniOk ? 'warn' : '',
-        label: 'OmniParser :8000',
+        label: 'OmniParser 本地挂载',
         title: `OmniParser · ${omniSub}（${omni.url || 'http://127.0.0.1:8000'}）`,
         startName: local && !omniReady ? 'omniparser' : '',
         starting,

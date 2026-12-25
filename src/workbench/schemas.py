@@ -12,6 +12,20 @@ PAGE_ROUTES = ("dom",)
 ALL_TOOLS = ("svg", "figma", "axure")
 HYBRID_PRESETS = ("fast", "quality", "refine")
 HYBRID_TIERS = ("economy", "medium", "flagship")
+#: v3.1.1 前端移除「预设」下拉后：未显式指定 preset 时按档位自动推导
+#: （economy → fast；medium / flagship → refine；未给 tier 时按引擎默认 medium → refine）。
+TIER_DEFAULT_PRESET: dict[str, str] = {
+    "economy": "fast",
+    "medium": "refine",
+    "flagship": "refine",
+}
+DEFAULT_TIER_PRESET = "refine"
+
+
+def derive_hybrid_preset(tier: Any = None) -> str:
+    """按档位推导 hybrid 预设；未知/缺省档位按 medium 口径返回 refine。"""
+    tier_value = str(tier or "").strip().lower()
+    return TIER_DEFAULT_PRESET.get(tier_value, DEFAULT_TIER_PRESET)
 
 ALLOWED_TOOLS_BY_ROUTE: dict[str, tuple[str, ...]] = {
     "hybrid": ("figma", "axure"),
@@ -156,12 +170,6 @@ def normalize_image_job_options(
     }
 
     if route_value == "hybrid":
-        preset_value = str(preset or "").strip().lower() or "fast"
-        if preset_value not in HYBRID_PRESETS:
-            raise WorkbenchInputError(
-                f"hybrid preset 只支持 {' / '.join(HYBRID_PRESETS)}"
-            )
-        result["preset"] = preset_value
         tier_value = str(tier or "").strip().lower()
         if tier_value:
             if tier_value not in HYBRID_TIERS:
@@ -169,6 +177,17 @@ def normalize_image_job_options(
                     f"tier 只支持 {' / '.join(HYBRID_TIERS)}"
                 )
             result["tier"] = tier_value
+        preset_value = str(preset or "").strip().lower()
+        if preset_value:
+            # 显式传入 hybrid_preset 仍按原值校验（API 向后兼容）
+            if preset_value not in HYBRID_PRESETS:
+                raise WorkbenchInputError(
+                    f"hybrid preset 只支持 {' / '.join(HYBRID_PRESETS)}"
+                )
+            result["preset"] = preset_value
+        else:
+            # 未显式指定 → 按档位自动映射（economy→fast / medium→refine / flagship→refine）
+            result["preset"] = derive_hybrid_preset(tier_value or None)
         if tool_value == "axure":
             result["generate_twice"] = parse_bool(generate_twice)
     else:

@@ -23,7 +23,7 @@ def _resolve_version() -> str:
             return value
     except Exception:
         pass
-    return "3.0.0"
+    return "3.1.1"
 
 
 __version__ = _resolve_version()

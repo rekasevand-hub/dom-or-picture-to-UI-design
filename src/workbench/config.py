@@ -268,7 +268,8 @@ class WorkbenchConfig:
 
     @property
     def plugin_download_source(self) -> str:
-        return "cos" if self.plugin_download_url else "local"
+        """v3.1.1 起服务端不再本地实时打包：已配 COS → cos；未配 → unconfigured。"""
+        return "cos" if self.plugin_download_url else "unconfigured"
 
     def advertised_urls(self) -> list[str]:
         """启动横幅 / health 里展示的可访问地址。"""

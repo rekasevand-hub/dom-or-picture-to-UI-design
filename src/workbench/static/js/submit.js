@@ -8,16 +8,11 @@ const ALLOWED_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const ALLOWED_EXT = /\.(png|jpe?g|webp)$/i;
 const STORAGE_KEY = 'workbench.submittedBy';
 
+// 档位 → 自动预设映射（与后端 schemas.TIER_DEFAULT_PRESET 一致；前端不再提交 preset）
 const TIER_HINTS = {
-  economy: '$0.20',
-  medium: '$0.50',
-  flagship: '$0.70',
-};
-
-const PRESET_HINTS = {
-  fast: '~2 min',
-  quality: '~8 min',
-  refine: '4 轮',
+  economy: '自动 fast',
+  medium: '自动 refine',
+  flagship: '自动 refine',
 };
 
 export function createSubmitController({ getHealth, onJobCreated } = {}) {
@@ -38,9 +33,7 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
   const routeSegment = document.getElementById('route-segment');
   const hybridOptions = document.getElementById('hybrid-options');
   const hybridTier = document.getElementById('hybrid-tier');
-  const hybridPreset = document.getElementById('hybrid-preset');
   const tierHint = document.getElementById('tier-hint');
-  const presetHint = document.getElementById('preset-hint');
   const imageTool = document.getElementById('image-tool');
   const pageUrl = document.getElementById('page-url');
   const pageTool = document.getElementById('page-tool');
@@ -200,8 +193,7 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
   }
 
   function updateHints() {
-    if (tierHint) tierHint.textContent = TIER_HINTS[hybridTier.value] || '';
-    if (presetHint) presetHint.textContent = PRESET_HINTS[hybridPreset.value] || '';
+    if (tierHint && hybridTier) tierHint.textContent = TIER_HINTS[hybridTier.value] || '';
   }
 
   function syncToolOptions() {
@@ -267,9 +259,9 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
         formData.append('image', state.imageFile, state.imageFile.name || 'clipboard.png');
         formData.append('route', state.route);
         formData.append('tool', imageTool.value);
-        if (state.route === 'hybrid') {
-          formData.append('preset', hybridPreset.value);
-          if (hybridTier.value) formData.append('tier', hybridTier.value);
+        if (state.route === 'hybrid' && hybridTier.value) {
+          // 仅提交档位；预设由后端按档位自动映射（economy→fast / medium·flagship→refine）
+          formData.append('tier', hybridTier.value);
         }
         formData.append('submitted_by', currentSubmittedBy());
         refInfo = {
@@ -324,7 +316,6 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
       });
     }
     if (hybridTier) hybridTier.addEventListener('change', updateHints);
-    if (hybridPreset) hybridPreset.addEventListener('change', updateHints);
     if (imageTool) imageTool.addEventListener('change', updateFigmaWarnings);
     if (pageTool) pageTool.addEventListener('change', updateFigmaWarnings);
 

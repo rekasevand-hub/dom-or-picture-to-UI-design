@@ -1,4 +1,4 @@
-/* Figma 本地插件引导弹层：插件包下载（COS 优先 / 本地兜底）+ 3 步导入说明 */
+/* Figma 本地插件引导弹层：仅 COS 分发（未配置时置灰并提示在 .env 配置 WORKBENCH_PLUGIN_DOWNLOAD_URL）+ 3 步导入说明 */
 
 import { getPluginInfo } from './api.js';
 import { escapeHtml, formatBytes, icon, toast } from './ui.js';
@@ -31,7 +31,9 @@ function ensureModal() {
 
 function renderInfo(info) {
   if (!bodyEl) return;
-  const sourceText = info.source === 'cos' ? 'COS 分发' : '本地实时打包';
+  const configured = Boolean(info.configured) || info.source === 'cos';
+  const downloadUrl = configured && info.download_url ? info.download_url : null;
+  const sourceText = configured ? 'COS 分发' : '未配置';
   const steps = Array.isArray(info.import_steps) && info.import_steps.length
     ? info.import_steps
     : [
@@ -42,20 +44,29 @@ function renderInfo(info) {
   const stepsHtml = steps
     .map((step, index) => `<li><span class="pm-step-no">${index + 1}</span><span>${escapeHtml(step)}</span></li>`)
     .join('');
-  const localFallback = info.source === 'cos' && info.local_url
-    ? `<a class="btn pm-btn-secondary" href="${escapeHtml(info.local_url)}" download title="从工作台直接下载插件包（COS 不可用时的兜底）">${icon('i-download')}<span>使用本地打包兜底</span></a>`
+  const downloadControl = downloadUrl
+    ? `<a class="btn btn-primary" id="plugin-download-link" href="${escapeHtml(downloadUrl)}" target="_blank" rel="noopener" data-source="cos" title="从 COS 下载 Figma 本地插件包 zip">${icon('i-download')}<span>下载 Figma 插件包</span></a>`
+    : `<button type="button" class="btn btn-primary" id="plugin-download-link" disabled title="未配置插件 COS 下载地址（WORKBENCH_PLUGIN_DOWNLOAD_URL）">${icon('i-download')}<span>下载 Figma 插件包</span></button>`;
+  const sizeItem = info.size
+    ? `<div class="pm-meta-item"><span class="pm-k">大小</span><span class="pm-v">${escapeHtml(formatBytes(info.size))}</span></div>`
     : '';
+  const unconfiguredTip = configured
+    ? ''
+    : `<div class="pm-tip" id="plugin-unconfigured-tip">
+        <span class="dot warn"></span>
+        <span>未配置插件 COS 下载地址：请在仓库根 <code>.env</code> 中设置 <code>WORKBENCH_PLUGIN_DOWNLOAD_URL=&lt;插件 zip 的 COS 链接&gt;</code> 后重启工作台。管理员可运行 <code>python scripts/build_figma_plugin.py</code> 打包后上传 COS。</span>
+      </div>`;
   bodyEl.innerHTML = `
     <div class="pm-meta">
       <div class="pm-meta-item"><span class="pm-k">Build</span><code class="pm-v">${escapeHtml(info.bridge_build || '—')}</code></div>
       <div class="pm-meta-item"><span class="pm-k">文件</span><span class="pm-v">${escapeHtml(info.filename || '—')}</span></div>
-      <div class="pm-meta-item"><span class="pm-k">大小</span><span class="pm-v">${info.size ? escapeHtml(formatBytes(info.size)) : '—'}</span></div>
       <div class="pm-meta-item"><span class="pm-k">来源</span><span class="pm-v">${escapeHtml(sourceText)} · 零网络（allowedDomains: none）</span></div>
+      ${sizeItem}
     </div>
     <div class="pm-actions">
-      <a class="btn btn-primary" id="plugin-download-link" href="${escapeHtml(info.download_url || '/api/plugin/download')}" download data-source="${escapeHtml(info.source || 'local')}" title="下载 Figma 本地插件包 zip">${icon('i-download')}<span>下载 Figma 插件包</span></a>
-      ${localFallback}
+      ${downloadControl}
     </div>
+    ${unconfiguredTip}
     <ol class="pm-steps">${stepsHtml}</ol>
     <div class="pm-tip">
       <span class="dot"></span>

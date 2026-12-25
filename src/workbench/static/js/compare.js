@@ -1,7 +1,6 @@
 /* 卷帘像素验收台（卷帘 / 并排 / 适应 / 100%）+ 动作条内联交付按钮 */
 
 import { bundleUrl } from './api.js';
-import { openPluginGuide } from './plugin.js';
 import { escapeHtml, formatBytes, icon, toast } from './ui.js';
 
 function openReuseMenu(open) {
@@ -238,17 +237,12 @@ export function createCompareController({ onReuse } = {}) {
     }
     if (figmaPlan) {
       parts.push(
-        `<a class="action-btn" href="${escapeHtml(figmaPlan.url)}" download data-artifact-role="figma_plan" title="下载 Figma 计划包，拖入本地插件 1~2 秒原生落画布">${icon('i-download')}<span>下载 .figma-plan.json</span><span class="ab-meta">${formatBytes(figmaPlan.size)}</span></a>`
+        `<a class="action-btn" href="${escapeHtml(figmaPlan.url)}" download data-artifact-role="figma_plan" title="下载 Figma 计划包 .figma-plan.json，拖入本地插件 1~2 秒原生落画布">${icon('i-download')}<span>导入包</span><span class="ab-meta">${formatBytes(figmaPlan.size)}</span></a>`
       );
     }
     if (prototypeSvg) {
       parts.push(
-        `<a class="action-btn" href="${escapeHtml(prototypeSvg.url)}" download data-artifact-role="prototype_svg" title="下载零插件兜底 SVG，可直接拖入 Figma">${icon('i-download')}<span>下载 SVG</span><span class="ab-meta">${formatBytes(prototypeSvg.size)}</span></a>`
-      );
-    }
-    if (figmaPlan || String(job.tool || '').toLowerCase() === 'figma') {
-      parts.push(
-        `<button type="button" class="action-btn" data-action="plugin_guide" title="获取 Figma 本地插件包与导入指南">${icon('i-package')}<span>获取 Figma 插件</span></button>`
+        `<a class="action-btn" href="${escapeHtml(prototypeSvg.url)}" download data-artifact-role="prototype_svg" title="下载零插件兜底 prototype.svg，可直接拖入 Figma">${icon('i-download')}<span>SVG</span><span class="ab-meta">${formatBytes(prototypeSvg.size)}</span></a>`
       );
     }
     if (finalHtml) {
@@ -309,12 +303,6 @@ export function createCompareController({ onReuse } = {}) {
   }
 
   function handleDeliveryClick(event) {
-    const pluginButton = event.target.closest('[data-action="plugin_guide"]');
-    if (pluginButton) {
-      event.stopPropagation();
-      openPluginGuide();
-      return;
-    }
     const menuButton = event.target.closest('#reuse-menu-btn');
     if (menuButton) {
       event.stopPropagation();

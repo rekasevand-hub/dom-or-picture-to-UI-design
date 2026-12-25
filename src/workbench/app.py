@@ -37,7 +37,6 @@ from .config import (
 )
 from .db import JOB_STATUSES, TERMINAL_STATUSES, WorkbenchDB
 from .events import EventLog, SSE_HEADERS, format_sse, parse_last_event_id
-from .plugin_package import build_plugin_zip_bytes, plugin_build_info
 from .plugin_package import read_bridge_build as read_plugin_bridge_build
 from .feedback import (
     append_feedback_jsonl,
@@ -52,6 +51,7 @@ from .schemas import (
     STAGE_LABELS,
     LoginRequest,
     WorkbenchInputError,
+    derive_hybrid_preset,
     normalize_image_job_options,
     normalize_page_job_options,
     normalize_submitted_by,
@@ -76,19 +76,22 @@ PLUGIN_IMPORT_STEPS = [
 ]
 
 
-def _plugin_download_url(config_obj: WorkbenchConfig) -> str:
-    return config_obj.plugin_download_url or "/api/plugin/download"
+PLUGIN_UNCONFIGURED_DETAIL = (
+    "未配置插件 COS 下载地址（WORKBENCH_PLUGIN_DOWNLOAD_URL）：请在仓库根 .env 中填入插件包 COS 链接"
+    "后重启工作台；离线打包可运行 python scripts/build_figma_plugin.py 生成 zip 上传 COS。"
+)
 
 
 def _plugin_public_info(config_obj: WorkbenchConfig) -> dict[str, Any]:
-    """轻量插件信息（不现场压 zip，供 /api/health 与 /api/meta 高频调用）。"""
+    """轻量插件信息（v3.1.1 起不打包、不提供本地回退；供 /api/health 与 /api/meta 高频调用）。"""
     build = read_plugin_bridge_build(PROJECT_ROOT)
+    configured = bool(config_obj.plugin_download_url)
     return {
+        "configured": configured,
+        "source": config_obj.plugin_download_source,
+        "download_url": config_obj.plugin_download_url,
         "bridge_build": build,
         "filename": f"figma-workbench-plugin-{build}.zip",
-        "download_url": _plugin_download_url(config_obj),
-        "local_url": "/api/plugin/download",
-        "source": config_obj.plugin_download_source,
         "allowed_domains": "none",
     }
 
@@ -518,22 +521,14 @@ def create_app(
             },
         }
 
-    # ── Figma 本地插件包分发（v3.1.0：COS 优先 / 本地实时打包兜底） ────────
+    # ── Figma 插件分发（v3.1.1：仅 COS 链接；未配置不打包、不提供本地回退） ──
     @app.get("/api/plugin/info")
     async def plugin_info(
         request: Request, _: None = Depends(require_auth)
     ) -> dict[str, Any]:
         config_obj: WorkbenchConfig = request.app.state.config
-        try:
-            meta = await run_in_threadpool(plugin_build_info, PROJECT_ROOT)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"插件包信息不可用：{exception_for_output(exc)}") from exc
         return {
-            **meta,
-            "download_url": _plugin_download_url(config_obj),
-            "local_url": "/api/plugin/download",
-            "source": config_obj.plugin_download_source,
-            "allowed_domains": "none",
+            **_plugin_public_info(config_obj),
             "desktop_only": True,
             "import_steps": list(PLUGIN_IMPORT_STEPS),
         }
@@ -541,21 +536,12 @@ def create_app(
     @app.get("/api/plugin/download")
     async def plugin_download(request: Request, _: None = Depends(require_auth)):
         config_obj: WorkbenchConfig = request.app.state.config
-        if config_obj.plugin_download_url:
-            return RedirectResponse(url=config_obj.plugin_download_url, status_code=302)
-        try:
-            payload, meta = await run_in_threadpool(build_plugin_zip_bytes, PROJECT_ROOT)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"插件包打包失败：{exception_for_output(exc)}") from exc
-        return Response(
-            content=payload,
-            media_type="application/zip",
-            headers={
-                "Content-Disposition": f'attachment; filename="{meta["filename"]}"',
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-store",
-            },
-        )
+        if not config_obj.plugin_download_url:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=PLUGIN_UNCONFIGURED_DETAIL,
+            )
+        return RedirectResponse(url=config_obj.plugin_download_url, status_code=302)
 
     # ── 前置服务（宿主机本机专享启动） ────────────────────────────────────
     @app.post("/api/services/{name}/start")
@@ -939,10 +925,13 @@ def create_app(
         if new_tool not in ("figma", "axure"):
             raise HTTPException(status_code=422, detail="reuse 的 tool 只支持 figma / axure")
         submitted_by = body.get("submitted_by", source.get("submitted_by") or "anonymous")
+        source_preset = str(
+            source.get("preset") or source_request.get("preset") or ""
+        ).strip().lower()
         payload: dict[str, Any] = {
             "route": "hybrid",
             "tool": new_tool,
-            "preset": source.get("preset") or source_request.get("preset") or "fast",
+            "preset": source_preset or derive_hybrid_preset(source.get("tier")),
             "tier": source.get("tier"),
             "image_path": image_path,
             "input_filename": source_request.get("input_filename")

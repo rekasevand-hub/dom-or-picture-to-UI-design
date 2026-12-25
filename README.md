@@ -1,6 +1,6 @@
 # Figma Auto Agent · UI Workbench
 
-**版本：`3.0.0`（v3.0 工作台系列 + v3.1.0 服务端彻底无头 Figma 交付）**
+**版本：`3.1.1`（v3.0 工作台系列 + v3.1.0 服务端彻底无头 Figma 交付 + v3.1.1 工作台精简与文案优化）**
 
 把一张 UI 截图或一个网页 URL，自动还原为**可编辑的 Figma / Axure / SVG 原型**。
 `v3.0` 在冻结的 v2.8.1 算法基线之上补齐了**局域网 Web 工作台**：单车道异步任务队列、
@@ -45,7 +45,7 @@ Axure `--tool axure` 保持 `.rp` 产线 100% 不变。
 - **不要使用系统 Python 3.13**：其中的 `cv2 >= 5.0` 会改变 `HoughLinesP` 返回形状，导致感知链路异常。
   工作台启动时会检测 `cv2` 版本，若 `>= 5.0` 会打印醒目中文警告（提示切换 `omni` 环境）。
 - 可选前置服务：OmniParser（`:8000`，`omni-cv` 路线必需）；Figma Bridge（`:8765`）**仅旧直连桥模式需要**，
-  v3.1.0 默认无头模式下不再检查也不再要求它在线。工作台顶栏实时显示 `Figma 无头` / `OmniParser :8000` / `LLM`
+  v3.1.0 默认无头模式下不再检查也不再要求它在线。工作台顶栏实时显示 `Figma 桥接` / `OmniParser 本地挂载` / `LLM`
   与队列状态；仅宿主机本机（`127.0.0.1`）可点「启动」一键拉起所需本地服务。
 
 ### 2.2 一键启动（Windows）
@@ -93,7 +93,7 @@ figma-workbench --host 0.0.0.0 --port 8787 --data-dir output/_workbench --open-b
 `WORKBENCH_MAX_UPLOAD_BYTES`（默认 20MB）、`WORKBENCH_ALLOW_LOCAL_PATHS=1`（仅本机回环调试允许 `image_path`）、
 `WORKBENCH_ALLOW_REMOTE_SERVICE_CONTROL=1`（放开服务控制，默认仅宿主机本机）、
 `WORKBENCH_FIGMA_EMITTER`（默认 `plan` 无头；设 `legacy|auto|batch` 回退旧 WS 直连桥）、
-`WORKBENCH_PLUGIN_DOWNLOAD_URL`（Figma 插件包 COS 下载链接；留空时回退 `/api/plugin/download` 实时打包）、
+`WORKBENCH_PLUGIN_DOWNLOAD_URL`（Figma 插件包 COS 下载链接；v3.1.1 起为唯一插件分发来源：未配置时 `/api/plugin/download` 返回 503，服务端不再本地打包）、
 `WORKBENCH_FIGMA_BRIDGE_HOST/PORT`、`WORKBENCH_OMNIPARSER_URL`。
 
 启动横幅会打印：版本号（与根 `VERSION` 单一真源）、本机地址 `http://127.0.0.1:<port>`、
@@ -117,16 +117,19 @@ netsh advfirewall firewall add rule name="Figma Workbench" dir=in action=allow p
 
 ### 2.5 页面布局与工作流（极简双主题）
 
-- **顶栏**：`Figma 无头`（旧桥模式显示 `Bridge :8765`）/ `OmniParser :8000` / `LLM` / 队列与版本号
-  （读取 `/api/health.version`），10 秒轮询 + 手动刷新；右端「Figma 插件」入口、明暗主题（记忆在浏览器
-  `localStorage`）与退出按钮。
-- **左栏**：上段提交台（主 Tab「截图复刻」：`hybrid` 三档 / `omni-cv`，拖拽 / 点击 / `Ctrl+V` 粘贴截图；
+- **顶栏**：`Figma 桥接` / `OmniParser 本地挂载` / `LLM` / 队列与版本号（读取 `/api/health.version`，当前 `v3.1.1`），
+  10 秒轮询 + 手动刷新；右端「Figma 插件」入口、明暗主题（记忆在浏览器 `localStorage`）与退出按钮。
+- **左栏**：上段提交台（主 Tab「截图复刻」：复刻路线 `LLM`（提交 `route=hybrid`）/ `Omni-CV`，
+  拖拽 / 点击 / `Ctrl+V` 粘贴截图；`LLM` 路线只选档位（`economy · $0.20` / `medium · $0.50 · ~2 min` /
+  `flagship · $0.70 · ~3-4 min`），**v3.1.1 起已去掉「预设」下拉**，由后端按档位自动映射
+  `economy → fast`、`medium → refine`、`flagship → refine`（API 显式传 `preset` 仍生效）；
   次 Tab「网页直出」：`dom` URL 零 Token；选 Figma 时显示一行克制说明，不再弹 `:8765` 离线警告）；
   下段单车道任务队列，按署名与排队位次辨认归属。
-- **右栏**：动作条（状态、7 节点进度、交付按钮 `.rp` / `下载 .figma-plan.json` / `下载 SVG` / `获取 Figma 插件` /
-  `HTML` / `bundle.zip` / `零成本复用` / `重试` / `取消` 与赞 / 踩按钮）→ 单行指标带（无 Figma 导出分时不显示
-  空 `—`，改为展示 `Figma 计划包 N ops · M 图` 体量）→ 全幅**卷帘像素验收台**（支持 REF / 浏览器截图 /
-  Figma 导出 / `prototype.svg` 对照；卷帘 / 并排、适应 / 100%、拖拽分割线 0–100%）→ 底部可折叠等宽终端日志抽屉。
+- **右栏**：动作条（状态、7 节点进度、交付按钮 `.rp` / `导入包` / `SVG` / `HTML` / `bundle.zip` /
+  `零成本复用` / `重试` / `取消` 与赞 / 踩按钮；`获取 Figma 插件` 已收敛到顶栏「Figma 插件」入口）→
+  单行指标带（无 Figma 导出分时不显示空 `—`，改为展示 `Figma 计划包 N ops · M 图` 体量）→ 全幅
+  **卷帘像素验收台**（支持 REF / 浏览器截图 / Figma 导出 / `prototype.svg` 对照；卷帘 / 并排、适应 / 100%、
+  拖拽分割线 0–100%）→ 底部可折叠等宽终端日志抽屉。
 - 任务状态机：`queued → running(preparing → perception → r1 → loop → emit) → succeeded | failed | cancelled | interrupted`；
   服务重启时残留的 `running` 任务自动标为 `interrupted`（不会自动重跑付费任务）。
 - 关键 API：`/api/health`、`/api/meta`、`/api/jobs`（提交/列表/详情/取消/重试/复用）、
@@ -178,10 +181,15 @@ netsh advfirewall firewall add rule name="Figma Workbench" dir=in action=allow p
   rem 产物：figma-workbench-plugin-2026-12-25-v310-headless-plan-import.zip
   rem 根目录含 manifest.json / code.js / ui.html / README.txt（3 步导入指南）
   ```
-- **COS 分发**：把 zip 上传腾讯云 COS 后设置 `WORKBENCH_PLUGIN_DOWNLOAD_URL=https://<cos>/figma-workbench-plugin-....zip`；
-  工作台 `/api/plugin/info` 返回 `download_url`（COS 优先，未配置回退 `/api/plugin/download` 实时打包）、
-  `bridge_build / filename / size / sha256 / import_steps`；`/api/plugin/download` 在配置 COS 时 302 跳转、否则实时下发 zip。
-  前端顶栏「Figma 插件」与交付栏「获取 Figma 插件」会弹出引导卡片（build、下载、3 步说明、Desktop 专用提示）。
+- **COS 分发（v3.1.1 起仅此一条路）**：把 zip 上传腾讯云 COS 后（离线打包脚本 `scripts/build_figma_plugin.py` 保留，
+  供管理员打包上传）设置 `WORKBENCH_PLUGIN_DOWNLOAD_URL=https://<cos>/figma-workbench-plugin-....zip`；
+  - `/api/plugin/info`：已配置返回 `configured: true, source: "cos", download_url: <url>`；未配置返回
+    `configured: false, source: "unconfigured", download_url: null`（不再打包、不返回本地回退链接），
+    并附 `bridge_build / filename / import_steps`；
+  - `/api/plugin/download`：已配置时 `302` 重定向到 COS；未配置时直接 `503` 并提示
+    「未配置插件 COS 下载地址（WORKBENCH_PLUGIN_DOWNLOAD_URL）」，**服务端绝不实时打包**；
+  - 前端顶栏「Figma 插件」入口弹出引导卡片（build、3 步说明、Desktop 专用提示）：已配置展示 COS 下载按钮，
+    未配置时按钮置灰并提示在 `.env` 配置 `WORKBENCH_PLUGIN_DOWNLOAD_URL`。
 - **三步导入（用户侧）**：
   1. 解压插件 zip 到一个新目录 → 打开 **Figma Desktop**（仅桌面版；Figma 网页版请直接把 `prototype.svg` 拖入画布）；
   2. 菜单 `Plugins → Development → Import plugin from manifest...`，选择目录内 `manifest.json`；
@@ -224,6 +232,8 @@ python -m src.main --image path/to/shot.png --output-dir output/run_cv --route o
 | `medium` | ~$0.50 | 默认均衡档 | `quality` | low 思考 + 2 次（~8 min） |
 | `flagship` | ~$0.70 | 复杂版式 / 高保真 | `refine` | R1 fast + 4 轮局部闭环（更慢更稳） |
 
+> 工作台提交台（v3.1.1 起）不再显示「预设」下拉：未显式传 `hybrid_preset` / `preset` 时由后端按档位自动映射
+> `economy → fast`、`medium → refine`、`flagship → refine`（未给档位按 `medium → refine`）；外部 API 显式传 `preset` 仍按原值生效。
 > 渠道约定：裸模型 ID 等价于 `-high`；`-low` 才是最低档；降档链严禁剥后缀。
 > 详细参数以 `python -m src.main --help` 为准。
 
@@ -310,6 +320,8 @@ docs/
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| `v3.1.1`（`feat/v311-workbench-ui-polish`） | 2026-12-25 | 工作台精简与文案优化：插件仅走 COS（未配置 503、去掉本地实时打包）；顶栏 `Figma 桥接` / `OmniParser 本地挂载`、路线 `LLM`（route 仍 hybrid）；移除预设下拉、档位整行展示并自动映射 `economy→fast / medium·flagship→refine`；交付栏简化（去重复「获取 Figma 插件」、`导入包 / SVG / bundle.zip`）；`VERSION 3.1.1` |
+| `v3.1.1-workbench-dotenv`（`9968eac`） | 2026-12-25 | 工作台配置只读兜底读取根 `.env`（真实环境变量 > `.env` > 默认值，不写 `os.environ`）；`.env.example` 补 `WORKBENCH_*` 段 |
 | `v3.1.0`（`feat/v310-headless-figma-delivery`） | 2026-12-25 | 服务端彻底无头 Figma 交付：`--figma-emitter plan` 落盘 `figma_plan.json` + `prototype.svg`；`figma_bridge/` 本地导入入口（`import-local-plan`，复用物化核心）；`scripts/build_figma_plugin.py` + `/api/plugin/info\|download`（COS 优先/本地兜底）；工作台默认 `WORKBENCH_FIGMA_EMITTER=plan` 不再卡 `:8765`；交付栏/卷帘/插件引导弹层 |
 | `v3.0.2`（`VERSION 3.0.0`） | 2026-12-25 | 点赞/吐槽反馈闭环、2 处 UI 微调（去 A/B 浮标遮挡、终态隐藏重复「已结束」+ 动态版本号）、一键启动器、`pyproject.toml` 打包、README 重写与 39 份根文档归档 |
 | `v3.0.1-workbench-frontend` | 2026-12-16 | 零构建双主题 App-Shell 前端、44px 极简顶栏、320px 双段侧栏、首屏卷帘像素验收台、可折叠终端日志抽屉 |
