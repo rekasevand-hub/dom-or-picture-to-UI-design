@@ -110,7 +110,12 @@ class RenderingController:
         adapter.connect()
         try:
             # 只有 Figma 画板能导出真机图；axure 走 .rp，不在这里。
-            export_hook = tool == "figma" and hasattr(adapter, "_send")
+            # v3.1.0：无头 plan 发射器（supports_export_png=False）跳过二次 connect 与导出。
+            export_hook = (
+                tool == "figma"
+                and hasattr(adapter, "_send")
+                and getattr(adapter, "supports_export_png", True)
+            )
             if export_hook:
                 _record_root_frame(adapter)
             # 正常走完 render_design：末尾的 flush() 会 finalize + 断开连接，

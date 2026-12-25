@@ -157,6 +157,10 @@ class FigmaBatchAdapter(FigmaBridgeAdapter):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._init_collection_state()
+
+    def _init_collection_state(self) -> None:
+        """纯内存收集状态（v3.1.0 抽出，供离线 FigmaPlanAdapter 零 WS/零配置复用）。"""
         self._collecting = True
         self._ops: list[dict[str, Any]] = []
         self._assets: dict[str, str] = {}

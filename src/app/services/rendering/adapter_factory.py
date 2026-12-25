@@ -6,6 +6,7 @@ from pathlib import Path
 from src.app.services.rendering.axure_adapter import AxureRPAdapter
 from src.app.services.rendering.figma_adapter import FigmaBridgeAdapter
 from src.app.services.rendering.figma_batch_adapter import FigmaBatchAdapter
+from src.app.services.rendering.figma_plan_adapter import FigmaPlanAdapter
 from src.app.services.rendering.html_adapter import HTMLAdapter
 from src.app.services.rendering.js_design_adapter import JSDesignAdapter
 from src.app.services.rendering.mocking_bot_adapter import MockingBotAdapter
@@ -34,6 +35,13 @@ def build_adapter(tool: str, config: Config) -> "PrototypeAdapter":
     """根据配置创建对应的原型工具适配器。"""
     if tool == "figma":
         emitter = str(getattr(config, "figma_emitter", "auto") or "auto").lower()
+        if emitter == "plan":
+            # v3.1.0 无头：零 WS / 零 bridge 配置，落盘 figma_plan.json + prototype.svg
+            output_dir = getattr(config, "output_dir", None) or Path("output")
+            return FigmaPlanAdapter(
+                output_dir,
+                svg_font_stack=getattr(config, "svg_font_stack", None),
+            )
         if emitter == "batch":
             return FigmaBatchAdapter(config.figma_bridge_url)
         if emitter == "legacy":

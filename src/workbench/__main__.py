@@ -22,7 +22,7 @@ BRIDGE_MODULE = "src.app.services.bridge_server"
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="figma-workbench",
-        description="Figma Auto Agent v3.0 局域网 Web 工作台（单车道异步任务队列 + 卷帘像素验收台）",
+        description="Figma Auto Agent v3.1 局域网 Web 工作台（单车道异步任务队列 + 卷帘验收台 + Figma 无头计划包）",
     )
     parser.add_argument("--host", default=None, help="监听地址（默认读 WORKBENCH_HOST 或 0.0.0.0）")
     parser.add_argument("--port", type=int, default=None, help="监听端口（默认读 WORKBENCH_PORT 或 8787）")
@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--with-bridge",
         action="store_true",
-        help="启动前检测 Figma Bridge :8765，未监听时一并拉起并在退出时回收自启子进程",
+        help="旧版直连桥模式按需启用：启动前检测 Figma Bridge :8765，未监听时一并拉起并在退出时回收自启子进程（v3.1 默认无头不需要）",
     )
     parser.add_argument(
         "--open-browser",
@@ -191,8 +191,12 @@ def format_banner(
         f"dir=in action=allow protocol=TCP localport={config.port}"
     )
     lines.append(
-        "  Figma 路线     : 需宿主机打开 Figma Desktop 并运行插件连接 Bridge :8765"
-        "（Axure / SVG 路线可离手离线出）"
+        "  Figma 路线     : 默认无头交付（figma_plan.json 导入包 + prototype.svg 零插件兜底），"
+        "不依赖 :8765"
+    )
+    lines.append(
+        "                   本地 Figma Desktop 导入插件后拖入计划包 1~2 秒出画板；"
+        "旧直连桥模式可加 --with-bridge 按需启用"
     )
     if config.auth_required:
         lines.append("  访问口令       : 已启用（Cookie / Bearer）")

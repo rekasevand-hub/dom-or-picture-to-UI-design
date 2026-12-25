@@ -135,7 +135,7 @@ function build() {
 async function main() {
   // ① build 号：探针靠它确认插件真的重载了。
   assert(
-    build() === "2026-12-13-v270-bridge-upgrade",
+    build() === "2026-12-25-v310-headless-plan-import",
     `bridge build not bumped: ${build()}`,
   );
 

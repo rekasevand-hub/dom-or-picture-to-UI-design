@@ -519,7 +519,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .stage-node.is-warn .stage-dot { background: var(--dot-warn); }
 .stage-node.is-skipped .stage-dot { background: transparent; border: 1px solid var(--border-strong); width: 5px; height: 5px; box-sizing: border-box; }
 .stage-node.is-skipped .stage-label { text-decoration: line-through; text-decoration-color: var(--border-strong); opacity: 0.65; }
-.stage-msg { font-size: 11px; color: var(--text-3); min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.stage-msg { font-size: 11px; color: var(--text-3); min-width: 0; flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .stage-msg:empty { display: none; }
 
 .sse-status { font-size: 10px; color: var(--text-3); white-space: nowrap; margin-right: 2px; }
@@ -1022,6 +1022,94 @@ html[data-theme="dark"] .auth-overlay { background: rgba(0, 0, 0, 0.58); }
 .auth-card form { display: flex; flex-direction: column; gap: 8px; }
 .auth-error { font-size: 11px; line-height: 1.4; color: var(--dot-err); }
 
+/* ── Figma plugin guide modal ──────────────────────────── */
+.plugin-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(9, 9, 11, 0.32);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+html[data-theme="dark"] .plugin-modal { background: rgba(0, 0, 0, 0.6); }
+.plugin-card {
+  width: 560px;
+  max-width: 100%;
+  max-height: calc(100vh - 64px);
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-float);
+}
+.plugin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.plugin-head-title { display: flex; align-items: center; gap: 8px; }
+.plugin-head-title .icon { width: 15px; height: 15px; color: var(--text-2); }
+.plugin-head h2 { margin: 0; font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; }
+.plugin-body { padding: 14px 16px 16px; }
+.pm-loading, .pm-error { padding: 12px 0; font-size: 12px; color: var(--text-2); }
+.pm-error { color: var(--dot-err); }
+.pm-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  margin-bottom: 12px;
+}
+.pm-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pm-k { font-size: 10px; color: var(--text-3); letter-spacing: 0.02em; }
+.pm-v { font-size: 11.5px; color: var(--text); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.pm-v code, .pm-tip code { font-family: var(--mono); font-size: 10.5px; }
+.pm-actions { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+.pm-btn-secondary {
+  background: var(--bg);
+  color: var(--text);
+  border-color: var(--border-strong);
+  text-decoration: none;
+}
+.pm-btn-secondary:hover { background: var(--bg-hover); }
+.pm-steps { margin: 0 0 12px; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 7px; }
+.pm-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; line-height: 1.55; color: var(--text-2); }
+.pm-step-no {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  display: inline-grid;
+  place-items: center;
+  margin-top: 1px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  font-size: 10px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.pm-tip {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.pm-tip .dot { margin-top: 4px; flex: none; }
+.pm-tip strong { color: var(--text); font-weight: 600; }
+
 /* ── Toast ─────────────────────────────────────────────── */
 .toast-container {
   position: fixed;
@@ -1060,10 +1148,15 @@ html[data-theme="dark"] .auth-overlay { background: rgba(0, 0, 0, 0.58); }
 /* ── Compact viewport ──────────────────────────────────── */
 @media (max-width: 1520px) {
   .meta-time { display: none; }
-  .steps { margin-left: 2px; padding-left: 8px; }
+  .action-bar { gap: 8px; padding: 0 10px 0 12px; }
+  .ab-left { gap: 5px; }
+  .ab-right { gap: 4px; }
+  .action-btn { padding: 0 6px; }
+  .delivery-inline .ab-meta { display: none; }
+  .steps { margin-left: 2px; padding-left: 7px; }
   .stage-node { font-size: 10px; }
-  .stage-node + .stage-node { margin-left: 5px; }
-  .stage-node:not(:last-child)::after { width: 4px; margin-left: 3px; }
+  .stage-node + .stage-node { margin-left: 4px; }
+  .stage-node:not(:last-child)::after { width: 3px; margin-left: 2px; }
 }
 @media (max-width: 1360px) {
   .meta-time { display: none; }

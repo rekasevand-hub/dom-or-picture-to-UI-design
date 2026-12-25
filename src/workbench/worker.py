@@ -161,6 +161,19 @@ def build_engine_command(job: dict[str, Any], config: WorkbenchConfig) -> list[s
     return cmd
 
 
+def build_engine_env(
+    job: dict[str, Any],
+    config: WorkbenchConfig,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """子进程环境：v3.1.0 起为 tool == "figma" 注入配置的无头发射器（默认 plan）。"""
+    env = dict(os.environ if base_env is None else base_env)
+    env["PYTHONUNBUFFERED"] = "1"
+    if str(job.get("tool") or "").strip().lower() == "figma":
+        env["FIGMA_EMITTER"] = str(getattr(config, "figma_emitter", "plan") or "plan")
+    return env
+
+
 def _copy_reuse_inputs(src_out: Path, dst_out: Path) -> None:
     """把源任务复用所需产物复制到新任务目录（保留 assets 相对资源）。"""
     dst_out.mkdir(parents=True, exist_ok=True)
@@ -538,8 +551,7 @@ class JobWorker:
                     pass
 
         try:
-            env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
+            env = build_engine_env(job, self.config)
             creationflags = 0
             if os.name == "nt":
                 creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

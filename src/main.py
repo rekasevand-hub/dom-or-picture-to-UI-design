@@ -70,8 +70,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tool", default=None,
                         choices=["svg", "figma", "jsdesign", "mockingbot", "axure"],
                         help="原型工具（axure：从零生成 .rp；多输入时生成多页）")
-    parser.add_argument("--figma-emitter", default=None, choices=["auto", "batch", "legacy"],
-                        help="Figma 发射端：auto=握手探测（支持则 batch）/ batch / legacy")
+    parser.add_argument("--figma-emitter", default=None, choices=["auto", "batch", "legacy", "plan"],
+                        help="Figma 发射端：auto=握手探测（支持则 batch）/ batch / legacy / "
+                             "plan=无头离线（落盘 figma_plan.json + prototype.svg，不连 :8765）")
     parser.add_argument("--ocr-engine", default=None, choices=["none", "easyocr", "tesseract"], help="OCR 引擎")
     parser.add_argument("--output-dir", default=None, help="中间产物输出目录")
     parser.add_argument("--direct-render", action="store_true", help="跳过 LLM，直接把检测组件渲染到原型工具")

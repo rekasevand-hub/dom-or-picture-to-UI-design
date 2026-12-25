@@ -134,7 +134,8 @@ def test_bridge_build_bumped_for_baseline_release() -> None:
     而改单测又会盖掉"忘了改 build 号"这个真正的护栏作用）。
     """
     source = Path("figma_bridge/code.js").read_text(encoding="utf-8")
-    assert 'BRIDGE_BUILD = "2026-12-13-v270-bridge-upgrade"' in source
+    assert 'BRIDGE_BUILD = "2026-12-25-v310-headless-plan-import"' in source
+    assert 'BRIDGE_BUILD = "2026-12-13-v270-bridge-upgrade"' not in source
     assert 'BRIDGE_BUILD = "2026-12-01-v201-baseline"' not in source
 
 

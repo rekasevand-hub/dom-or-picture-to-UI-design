@@ -923,7 +923,8 @@ class WorkbenchQueueAndWorkerTests(unittest.TestCase):
             marker.write_text("called", encoding="utf-8")
             return [sys.executable, "-u", "-c", "print('should not run')"]
 
-        cfg = _base_cfg(self.tmp)
+        # v3.1.0：默认无头（plan）不再检查 :8765；旧直连桥模式通过显式 figma_emitter 验证 fail-fast
+        cfg = _base_cfg(self.tmp, figma_emitter="legacy")
         app = create_app(cfg, command_builder=sentinel_builder)
         with TestClient(app, client=("127.0.0.1", 50000)) as client:
             figma_job = client.post(
@@ -950,6 +951,33 @@ class WorkbenchQueueAndWorkerTests(unittest.TestCase):
 
         self.assertFalse(marker.exists())
         self.assertEqual(called, [])
+
+    def test_preflight_headless_plan_skips_bridge_and_legacy_keeps_fail_fast(self) -> None:
+        from src.workbench import preflight as preflight_mod
+
+        cfg = _base_cfg(self.tmp)  # 默认 figma_emitter="plan"（无头）
+        self.assertEqual(cfg.figma_emitter, "plan")
+        with mock.patch.object(
+            preflight_mod,
+            "probe_llm_key",
+            return_value={"name": "llm_key", "ok": True, "present": True, "env": "VISION_API_KEY"},
+        ) as llm_probe, mock.patch.object(
+            preflight_mod, "probe_figma_bridge"
+        ) as bridge_probe:
+            plan = preflight_mod.run_preflight(
+                {"route": "hybrid", "tool": "figma", "kind": "image"}, cfg
+            )
+            self.assertTrue(plan["ok"], plan)
+            self.assertFalse(bridge_probe.called)
+            self.assertTrue(llm_probe.called)
+
+            legacy_cfg = _base_cfg(self.tmp, figma_emitter="legacy")
+            bridge_probe.return_value = {"reachable": False, "ok": False, "ws_ok": False}
+            legacy = preflight_mod.run_preflight(
+                {"route": "hybrid", "tool": "figma", "kind": "image"}, legacy_cfg
+            )
+            self.assertFalse(legacy["ok"])
+            self.assertTrue(any("Figma Bridge" in err for err in legacy["errors"]))
 
     def test_preflight_llm_key_and_reuse_skip(self) -> None:
         from src.workbench import preflight as preflight_mod

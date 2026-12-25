@@ -26,6 +26,13 @@ const elements = {
   "save-connect": element(),
   status: element(),
   error: element(),
+  // v3.1.0 本地导入区元素（ui.html 对新增元素均有防御性判空，这里补齐 mock 走完整脚本）
+  "plan-file": element(),
+  "plan-dropzone": element(),
+  "local-status": element(),
+  "local-error": element(),
+  "local-result": element(),
+  "plugin-build": element(),
 };
 elements["bridge-url"].value = "ws://localhost:8765";
 

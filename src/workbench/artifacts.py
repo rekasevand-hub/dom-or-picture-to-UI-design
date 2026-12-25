@@ -30,11 +30,12 @@ ARTIFACT_ROLES: tuple[tuple[str, tuple[str, ...], bool], ...] = (
         ("run_figma/figma/export.png", "figma/export.png", "run_figma/figma_render.png"),
         True,
     ),
+    ("figma_plan", ("figma_plan.json", "run_figma/figma_plan.json"), False),
     ("hybrid_report", ("hybrid_report.json",), True),
     ("manifest", ("manifest.json",), False),
     ("grounding_pack", ("grounding_pack.json",), False),
     ("axure_evidence", ("axure_evidence.json", "ax1/axure_evidence.json"), False),
-    ("prototype_svg", ("prototype.svg",), False),
+    ("prototype_svg", ("prototype.svg", "run_figma/prototype.svg"), False),
     ("render_png", ("render.png",), False),
 )
 
@@ -51,9 +52,10 @@ BUNDLE_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "figma_export.png",
         ("run_figma/figma/export.png", "figma/export.png", "run_figma/figma_render.png"),
     ),
+    ("figma_plan.json", ("figma_plan.json", "run_figma/figma_plan.json")),
     ("hybrid_report.json", ("hybrid_report.json",)),
     ("manifest.json", ("manifest.json",)),
-    ("prototype.svg", ("prototype.svg",)),
+    ("prototype.svg", ("prototype.svg", "run_figma/prototype.svg")),
 )
 
 #: 列表时跳过的高速中间产物目录（仍可通过精确路径取，只是不铺满列表）
@@ -342,6 +344,7 @@ def build_result_summary(
         "winner_label": None,
         "figma_vs_ref": None,
         "figma_vs_browser": None,
+        "figma_plan": None,
         "axure_widgets": None,
         "axure": None,
     }
@@ -417,7 +420,47 @@ def build_result_summary(
             summary["axure_widgets"] = axure.get("widgets")
 
     roles = role_paths_present(out_path)
+    plan_summary = _figma_plan_summary(out_path, roles)
+    if plan_summary is not None:
+        summary["figma_plan"] = plan_summary
     summary["artifacts"] = [
         {"role": role, "path": rel} for role, rel in sorted(roles.items())
     ]
     return summary
+
+
+def _figma_plan_summary(
+    out_dir: Path, roles: dict[str, str]
+) -> dict[str, Any] | None:
+    """无头 Figma 计划包轻量统计（只读根 stats，避免把 1~2MB ops 整份塞进摘要）。"""
+    rel = roles.get("figma_plan")
+    if not rel:
+        return None
+    path = out_dir / rel
+    try:
+        size_bytes = int(path.stat().st_size)
+    except OSError:
+        size_bytes = None
+    payload = _read_json(path)
+    if payload is None:
+        return {"path": rel, "size_bytes": size_bytes}
+    stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
+    ops = stats.get("ops")
+    if ops is None:
+        ops = len(payload.get("ops") or [])
+    images = stats.get("images")
+    if images is None:
+        images = len(payload.get("assets") or {})
+    fonts = stats.get("fonts")
+    if fonts is None:
+        fonts = len(payload.get("fonts") or [])
+    return {
+        "path": rel,
+        "size_bytes": size_bytes,
+        "schema": payload.get("schema"),
+        "bridge_build": payload.get("bridge_build"),
+        "design_name": payload.get("design_name"),
+        "ops": int(ops or 0),
+        "images": int(images or 0),
+        "fonts": int(fonts or 0),
+    }

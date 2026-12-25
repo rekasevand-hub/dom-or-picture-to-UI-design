@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 from starlette.concurrency import run_in_threadpool
@@ -37,6 +37,8 @@ from .config import (
 )
 from .db import JOB_STATUSES, TERMINAL_STATUSES, WorkbenchDB
 from .events import EventLog, SSE_HEADERS, format_sse, parse_last_event_id
+from .plugin_package import build_plugin_zip_bytes, plugin_build_info
+from .plugin_package import read_bridge_build as read_plugin_bridge_build
 from .feedback import (
     append_feedback_jsonl,
     build_feedback_record,
@@ -65,6 +67,30 @@ SANDBOX_CSP = (
     "img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
     "font-src 'self' data:; script-src 'none'; object-src 'none'"
 )
+
+
+PLUGIN_IMPORT_STEPS = [
+    "解压插件包到本地新目录（内含 manifest.json / code.js / ui.html / README.txt）。",
+    "打开 Figma Desktop → 菜单 Plugins → Development → Import plugin from manifest...，选择目录中的 manifest.json。",
+    "运行插件，点击「导入 Figma 计划包（.figma-plan.json）」选择工作台下载的计划包，1~2 秒原生落画布。",
+]
+
+
+def _plugin_download_url(config_obj: WorkbenchConfig) -> str:
+    return config_obj.plugin_download_url or "/api/plugin/download"
+
+
+def _plugin_public_info(config_obj: WorkbenchConfig) -> dict[str, Any]:
+    """轻量插件信息（不现场压 zip，供 /api/health 与 /api/meta 高频调用）。"""
+    build = read_plugin_bridge_build(PROJECT_ROOT)
+    return {
+        "bridge_build": build,
+        "filename": f"figma-workbench-plugin-{build}.zip",
+        "download_url": _plugin_download_url(config_obj),
+        "local_url": "/api/plugin/download",
+        "source": config_obj.plugin_download_source,
+        "allowed_domains": "none",
+    }
 
 
 # ── 通用工具 ──────────────────────────────────────────────────────────────
@@ -374,6 +400,9 @@ def create_app(
             "app_version": app_version(),
             "lan_mode": config_obj.lan_mode,
             "client_is_local": auth.is_loopback_ip(client_host),
+            "figma_headless": config_obj.figma_headless,
+            "figma_emitter": config_obj.figma_emitter,
+            "figma_plugin": _plugin_public_info(config_obj),
             "bind": {"host": config_obj.host, "port": config_obj.port},
             "urls": config_obj.advertised_urls(),
             "auth_required": config_obj.auth_required,
@@ -480,11 +509,53 @@ def create_app(
             },
             "services": list(SERVICE_SPECS.keys()),
             "auth_required": config_obj.auth_required,
+            "figma_headless": config_obj.figma_headless,
+            "figma_emitter": config_obj.figma_emitter,
+            "figma_plugin": _plugin_public_info(config_obj),
             "limits": {
                 "max_upload_bytes": config_obj.max_upload_bytes,
                 "max_queue": config_obj.max_queue,
             },
         }
+
+    # ── Figma 本地插件包分发（v3.1.0：COS 优先 / 本地实时打包兜底） ────────
+    @app.get("/api/plugin/info")
+    async def plugin_info(
+        request: Request, _: None = Depends(require_auth)
+    ) -> dict[str, Any]:
+        config_obj: WorkbenchConfig = request.app.state.config
+        try:
+            meta = await run_in_threadpool(plugin_build_info, PROJECT_ROOT)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"插件包信息不可用：{exception_for_output(exc)}") from exc
+        return {
+            **meta,
+            "download_url": _plugin_download_url(config_obj),
+            "local_url": "/api/plugin/download",
+            "source": config_obj.plugin_download_source,
+            "allowed_domains": "none",
+            "desktop_only": True,
+            "import_steps": list(PLUGIN_IMPORT_STEPS),
+        }
+
+    @app.get("/api/plugin/download")
+    async def plugin_download(request: Request, _: None = Depends(require_auth)):
+        config_obj: WorkbenchConfig = request.app.state.config
+        if config_obj.plugin_download_url:
+            return RedirectResponse(url=config_obj.plugin_download_url, status_code=302)
+        try:
+            payload, meta = await run_in_threadpool(build_plugin_zip_bytes, PROJECT_ROOT)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"插件包打包失败：{exception_for_output(exc)}") from exc
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{meta["filename"]}"',
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
 
     # ── 前置服务（宿主机本机专享启动） ────────────────────────────────────
     @app.post("/api/services/{name}/start")

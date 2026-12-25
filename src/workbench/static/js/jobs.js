@@ -14,6 +14,7 @@ import {
 import {
   copyText,
   escapeHtml,
+  formatBytes,
   formatDuration,
   formatMoney,
   formatPercent,
@@ -329,7 +330,7 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
       total += Number(emit.dom_figma.seconds);
       found = true;
     }
-    if (emit.figma_export && !emit.figma_export.reused_dom_export && Number.isFinite(Number(emit.figma_export.seconds))) {
+    if (emit.figma_export && emit.figma_export.mode !== 'plan' && !emit.figma_export.reused_dom_export && Number.isFinite(Number(emit.figma_export.seconds))) {
       total += Number(emit.figma_export.seconds);
       found = true;
     }
@@ -424,6 +425,21 @@ export function createJobsController({ onContext, onQueueChange } = {}) {
           : '折后价';
       }
       tiles.push(metricTile('折后成本', formatMoney(cost), costSub));
+    }
+    const figmaPlan = summary.figma_plan || null;
+    if (figmaPlan && (figmaPlan.ops !== undefined || figmaPlan.images !== undefined)) {
+      const planOps = Number(figmaPlan.ops || 0);
+      const planImages = Number(figmaPlan.images || 0);
+      const planFonts = Number(figmaPlan.fonts || 0);
+      const planSize = figmaPlan.size_bytes ? formatBytes(figmaPlan.size_bytes) : '';
+      tiles.push(
+        metricTile(
+          'Figma 计划包',
+          `${planOps} ops · ${planImages} 图`,
+          planSize ? `字体 ${planFonts} · ${planSize}` : `字体 ${planFonts}`,
+          'figma_plan.json 无头导入包（与 Figma 批次物化同源）'
+        )
+      );
     }
     const axure = summary.axure || {};
     const axureWidgets = summary.axure_widgets ?? axure.widgets;

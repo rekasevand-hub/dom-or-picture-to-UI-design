@@ -87,6 +87,10 @@ export function startService(name) {
   return apiPost(`/api/services/${encodeURIComponent(name)}/start`);
 }
 
+export function getPluginInfo() {
+  return apiGet('/api/plugin/info');
+}
+
 export function createJobWithImage(formData) {
   return request('/api/jobs', { method: 'POST', body: formData });
 }

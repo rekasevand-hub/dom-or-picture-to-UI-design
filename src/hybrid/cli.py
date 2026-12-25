@@ -367,14 +367,28 @@ def run_hybrid_from_main(args, config, *, tool: str, images: list[str]) -> int:
     )
     if tool == "figma":
         export = emit_report.get("figma_export") or {}
-        print(
-            "[hybrid] figma=%s  browser->figma=%s  ref->figma=%s"
-            % (
-                export.get("exit"),
-                (emit_report.get("figma_vs_browser") or {}).get("within30"),
-                (emit_report.get("figma_vs_ref") or {}).get("within30"),
+        if export.get("mode") == "plan":
+            plan_stats = export.get("stats") or {}
+            print(
+                "[hybrid] figma(plan)=%s plan=%sB svg=%sB ops=%s images=%s fonts=%s"
+                % (
+                    export.get("exit"),
+                    export.get("plan_bytes", 0),
+                    export.get("svg_bytes", 0),
+                    plan_stats.get("ops"),
+                    plan_stats.get("images"),
+                    plan_stats.get("fonts"),
+                )
             )
-        )
+        else:
+            print(
+                "[hybrid] figma=%s  browser->figma=%s  ref->figma=%s"
+                % (
+                    export.get("exit"),
+                    (emit_report.get("figma_vs_browser") or {}).get("within30"),
+                    (emit_report.get("figma_vs_ref") or {}).get("within30"),
+                )
+            )
     else:
         axure = emit_report.get("axure") or {}
         print(

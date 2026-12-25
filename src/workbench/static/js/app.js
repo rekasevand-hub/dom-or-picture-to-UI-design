@@ -10,6 +10,7 @@ import { createHealthController } from './health.js';
 import { createSubmitController } from './submit.js';
 import { createJobsController } from './jobs.js';
 import { createCompareController } from './compare.js';
+import { initPluginGuide } from './plugin.js';
 import { toast } from './ui.js';
 
 const authOverlay = document.getElementById('auth-overlay');
@@ -124,6 +125,7 @@ function startWorkbench() {
     },
   });
 
+  initPluginGuide();
   submitCtl.init();
   compareCtl.init();
 

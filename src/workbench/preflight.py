@@ -42,7 +42,10 @@ def run_preflight(job: dict[str, Any], config: WorkbenchConfig) -> dict[str, Any
     checks: list[dict[str, Any]] = []
     errors: list[str] = []
 
-    if tool == "figma":
+    emitter = str(getattr(config, "figma_emitter", "plan") or "plan").strip().lower()
+    if tool == "figma" and emitter != "plan":
+        # 仅显式旧直连桥模式（legacy/auto/batch/ws）才检查 :8765；
+        # v3.1.0 默认无头（plan）直接放行，产出 figma_plan.json + prototype.svg。
         probe = probe_figma_bridge(config)
         ok = bool(probe.get("reachable") and probe.get("ws_ok", True))
         if not ok:

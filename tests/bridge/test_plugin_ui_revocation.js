@@ -27,6 +27,13 @@ const elements = {
   "save-connect": element(),
   status: element(),
   error: element(),
+  // v3.1.0 本地导入区元素 mock
+  "plan-file": element(),
+  "plan-dropzone": element(),
+  "local-status": element(),
+  "local-error": element(),
+  "local-result": element(),
+  "plugin-build": element(),
 };
 const posted = [];
 const windows = [];

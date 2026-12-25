@@ -192,10 +192,9 @@ export function createSubmitController({ getHealth, onJobCreated } = {}) {
   }
 
   function updateFigmaWarnings() {
-    const bridge = state.health && state.health.services && state.health.services.figma_bridge;
-    const offline = Boolean(state.health && bridge && bridge.ok === false);
-    const showImage = offline && state.activeTab === 'screenshot' && imageTool && imageTool.value === 'figma';
-    const showPage = offline && state.activeTab === 'webpage' && pageTool && pageTool.value === 'figma';
+    // v3.1.0 无头交付：Figma 不再依赖 :8765，选 Figma 时只给一行克制说明，不再弹离线警告。
+    const showImage = state.activeTab === 'screenshot' && imageTool && imageTool.value === 'figma';
+    const showPage = state.activeTab === 'webpage' && pageTool && pageTool.value === 'figma';
     if (figmaWarning) figmaWarning.classList.toggle('hidden', !showImage);
     if (pageFigmaWarning) pageFigmaWarning.classList.toggle('hidden', !showPage);
   }

@@ -1,6 +1,7 @@
 /* 卷帘像素验收台（卷帘 / 并排 / 适应 / 100%）+ 动作条内联交付按钮 */
 
 import { bundleUrl } from './api.js';
+import { openPluginGuide } from './plugin.js';
 import { escapeHtml, formatBytes, icon, toast } from './ui.js';
 
 function openReuseMenu(open) {
@@ -62,7 +63,10 @@ export function createCompareController({ onReuse } = {}) {
       seen.add('ref');
     }
     for (const artifact of artifacts || []) {
-      if (!artifact || artifact.kind !== 'image' || !artifact.url) continue;
+      if (!artifact || !artifact.url) continue;
+      const isImage = artifact.kind === 'image';
+      const isSvg = artifact.kind === 'svg' || artifact.role === 'prototype_svg';
+      if (!isImage && !isSvg) continue;
       const key = `art:${artifact.path}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -73,6 +77,8 @@ export function createCompareController({ onReuse } = {}) {
           : '浏览器截图 · 00_screenshot.png';
       } else if (artifact.role === 'figma_export') {
         label = 'Figma 导出 · export.png';
+      } else if (artifact.role === 'prototype_svg') {
+        label = 'SVG 兜底 · prototype.svg';
       } else if (artifact.role === 'render_png' || artifact.path === 'render.png') {
         label = '渲染预览 · render.png';
       } else if (artifact.path.endsWith('11_som.png')) {
@@ -100,6 +106,7 @@ export function createCompareController({ onReuse } = {}) {
     const base = views.find((v) => v.key === 'ref') || views.find((v) => v.role === 'screenshot') || views[0];
     const overlay =
       views.find((v) => v.role === 'figma_export') ||
+      views.find((v) => v.key !== base.key && v.role === 'prototype_svg') ||
       views.find((v) => v.key !== base.key && v.role === 'screenshot') ||
       views.find((v) => v.key !== base.key) ||
       base;
@@ -221,10 +228,27 @@ export function createCompareController({ onReuse } = {}) {
     }
     const rp = artifacts.find((item) => item && item.role === 'prototype_rp');
     const finalHtml = artifacts.find((item) => item && item.role === 'final_html');
+    const figmaPlan = artifacts.find((item) => item && item.role === 'figma_plan');
+    const prototypeSvg = artifacts.find((item) => item && item.role === 'prototype_svg');
     const parts = [];
     if (rp) {
       parts.push(
         `<a class="action-btn" href="${escapeHtml(rp.url)}" download data-artifact-role="prototype_rp" title="下载 Axure 原型 .rp">${icon('i-download')}<span>下载 .rp</span><span class="ab-meta">${formatBytes(rp.size)}</span></a>`
+      );
+    }
+    if (figmaPlan) {
+      parts.push(
+        `<a class="action-btn" href="${escapeHtml(figmaPlan.url)}" download data-artifact-role="figma_plan" title="下载 Figma 计划包，拖入本地插件 1~2 秒原生落画布">${icon('i-download')}<span>下载 .figma-plan.json</span><span class="ab-meta">${formatBytes(figmaPlan.size)}</span></a>`
+      );
+    }
+    if (prototypeSvg) {
+      parts.push(
+        `<a class="action-btn" href="${escapeHtml(prototypeSvg.url)}" download data-artifact-role="prototype_svg" title="下载零插件兜底 SVG，可直接拖入 Figma">${icon('i-download')}<span>下载 SVG</span><span class="ab-meta">${formatBytes(prototypeSvg.size)}</span></a>`
+      );
+    }
+    if (figmaPlan || String(job.tool || '').toLowerCase() === 'figma') {
+      parts.push(
+        `<button type="button" class="action-btn" data-action="plugin_guide" title="获取 Figma 本地插件包与导入指南">${icon('i-package')}<span>获取 Figma 插件</span></button>`
       );
     }
     if (finalHtml) {
@@ -285,6 +309,12 @@ export function createCompareController({ onReuse } = {}) {
   }
 
   function handleDeliveryClick(event) {
+    const pluginButton = event.target.closest('[data-action="plugin_guide"]');
+    if (pluginButton) {
+      event.stopPropagation();
+      openPluginGuide();
+      return;
+    }
     const menuButton = event.target.closest('#reuse-menu-btn');
     if (menuButton) {
       event.stopPropagation();

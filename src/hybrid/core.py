@@ -6610,7 +6610,7 @@ def emit_dom(
         str(run_dir),
     ]
     emitter = os.environ.get("FIGMA_EMITTER", "").strip().lower()
-    if emitter in {"auto", "batch", "legacy"}:
+    if emitter in {"auto", "batch", "legacy", "plan"}:
         cmd.extend(["--figma-emitter", emitter])
     started = time.time()
     result = _run(cmd, cwd=PROJECT_ROOT, env=_viewport_env(viewport))
@@ -7279,13 +7279,44 @@ def _emit_phase(
             stale.unlink()   # 防止把上一次跑的同名旧图当成这次的产物
         except FileNotFoundError:
             pass
-        result["emit"]["dom_figma"] = emit_dom(
+        dom_figma = emit_dom(
             final_html, run_dir, tool="figma", viewport=viewport
         )
-        export = reuse_dom_figma_export(run_dir) or export_figma(
-            run_dir, screen_name=_screen_name(image_path)
-        )
+        result["emit"]["dom_figma"] = dom_figma
+        emitter = os.environ.get("FIGMA_EMITTER", "").strip().lower()
+        if emitter == "plan":
+            # v3.1.0 无头：不跑 reuse_dom_figma_export / export_figma（figma_replay.py 需要
+            # :8765 与插件在线）。dom 子进程已顺带产出 run_figma/figma_plan.json + prototype.svg。
+            plan_path = run_dir / "figma_plan.json"
+            svg_path = run_dir / "prototype.svg"
+            plan_stats: dict = {}
+            plan_bytes = 0
+            if plan_path.is_file():
+                try:
+                    plan_bytes = plan_path.stat().st_size
+                    loaded = json.loads(plan_path.read_text(encoding="utf-8"))
+                    plan_stats = dict(loaded.get("stats") or {})
+                except Exception:  # noqa: BLE001 - 统计失败不影响主结果
+                    plan_stats = {}
+            export = {
+                "mode": "plan",
+                "exit": dom_figma.get("exit"),
+                "seconds": dom_figma.get("seconds"),
+                "plan_path": "run_figma/figma_plan.json" if plan_path.is_file() else None,
+                "svg_path": "run_figma/prototype.svg" if svg_path.is_file() else None,
+                "plan_bytes": plan_bytes,
+                "svg_bytes": svg_path.stat().st_size if svg_path.is_file() else 0,
+                "stats": plan_stats,
+            }
+        else:
+            export = reuse_dom_figma_export(run_dir) or export_figma(
+                run_dir, screen_name=_screen_name(image_path)
+            )
         result["emit"]["figma_export"] = export
+        if emitter == "plan":
+            # 复用旧报告（--hybrid-reuse）时可能残留上一轮 WS 导出的分数/对照图，无头模式清零
+            result["emit"]["figma_vs_browser"] = None
+            result["emit"]["figma_vs_ref"] = None
         result["emit"]["figma_screen_name"] = _screen_name(image_path)
         # 胜出稿的渲染图必须从记录里取：Round 1 有重试时文件名是 r1a1/r1a2，
         # 按 "round{n}_browser.png" 拼路径会取不到（resume 时踩过一次）。

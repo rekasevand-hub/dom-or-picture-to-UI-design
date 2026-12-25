@@ -1,6 +1,6 @@
 // Figma 插件主线程：接收来自 UI 的命令，调用 Figma API 创建/修改节点。
 
-figma.showUI(__html__, { width: 320, height: 220 });
+figma.showUI(__html__, { width: 360, height: 420 });
 
 let actionQueue = Promise.resolve();
 const PLUGIN_CONFIG_KEY = "figmaBridgePluginConfig";
@@ -58,6 +58,12 @@ figma.ui.onmessage = (msg) => {
     actionQueue = saveTask.catch(() => {});
     return saveTask;
   }
+  if (msg && msg.type === "import-local-plan") {
+    // v3.1.0 本地导入：走同一个串行队列，复用既有批处理物化核心，零网络。
+    const importTask = actionQueue.then(() => handleImportLocalPlan(msg.plan));
+    actionQueue = importTask.catch(() => {});
+    return importTask;
+  }
   // Figma dispatches UI messages as independent async tasks. Serializing here
   // keeps multi-client edit batches from interleaving on the same nodes.
   const task = actionQueue.then(() => handleIncomingMessage(msg));
@@ -78,7 +84,7 @@ async function loadPluginConfig() {
   } catch (err) {
     // Development plugin storage may be unavailable in a test harness.
   }
-  figma.ui.postMessage({ type: "plugin-config", config });
+  figma.ui.postMessage({ type: "plugin-config", config, bridgeBuild: BRIDGE_BUILD });
 }
 
 async function savePluginConfig(config) {
@@ -2969,7 +2975,7 @@ function readNodeTree(node, depth) {
 // 回读真实节点树：Smoke B 用它验证写入后的属性，而不是只看导出 PNG。
 // 参数：{ nodeId?, depth? }；省略 nodeId 时回读当前页。
 // 构建标记：验证插件加载的是哪一份 bundle（调试期用，回读里原样带出）
-const BRIDGE_BUILD = "2026-12-13-v270-bridge-upgrade";
+const BRIDGE_BUILD = "2026-12-25-v310-headless-plan-import";
 
 function getNodeTree(params) {
   const nodeId = params && params.nodeId;
@@ -3329,6 +3335,125 @@ async function materializePlan(params) {
     silentInterFallbackCount: health.silentInterFallbackCount,
     elapsedMs: Date.now() - started,
   };
+}
+
+// ── v3.1.0 本地导入计划包：零网络复用批处理物化核心 ─────────────────────
+// 顺序与 WS _emit_plan 完全一致：uploadImageAssets → preloadFonts → planChunk → materializePlan。
+// 只新增入口与分片助手，不改任何既有 create*/apply*/resolveFont/materializePlan 实现。
+function _localPlanResultError(message) {
+  return {
+    type: "local-plan-result",
+    ok: false,
+    error: String(message || "本地导入失败"),
+    bridgeBuild: BRIDGE_BUILD,
+  };
+}
+
+function _splitPlanTextByBytes(text, limit) {
+  const encoded = (typeof TextEncoder === "function")
+    ? new TextEncoder().encode(text)
+    : null;
+  if (!encoded) {
+    // 极端兜底：无 TextEncoder 时按字符数切（Figma 插件 iframe 恒有 TextEncoder）
+    const chunks = [];
+    for (let i = 0; i < text.length; i += limit) chunks.push(text.slice(i, i + limit));
+    return chunks.length ? chunks : [""];
+  }
+  const decoder = (typeof TextDecoder === "function") ? new TextDecoder() : null;
+  const chunks = [];
+  let start = 0;
+  const total = encoded.length;
+  while (start < total) {
+    let end = Math.min(start + limit, total);
+    while (end > start && end < total && (encoded[end] & 0xC0) === 0x80) end -= 1;
+    if (end <= start) end = Math.min(start + limit, total);
+    const slice = encoded.subarray(start, end);
+    chunks.push(decoder ? decoder.decode(slice) : String.fromCharCode.apply(null, slice));
+    start = end;
+  }
+  return chunks.length ? chunks : [""];
+}
+
+function _normalizePlanAssets(plan) {
+  const raw = plan && plan.assets;
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => ({
+        sha256: String((item && (item.sha256 || item.sha)) || "").toLowerCase(),
+        imageBase64: String((item && (item.imageBase64 || item.base64)) || ""),
+      }))
+      .filter((item) => item.sha256 && item.imageBase64);
+  }
+  if (typeof raw === "object") {
+    return Object.keys(raw)
+      .map((sha) => ({ sha256: String(sha).toLowerCase(), imageBase64: String(raw[sha] || "") }))
+      .filter((item) => item.sha256 && item.imageBase64);
+  }
+  return [];
+}
+
+async function handleImportLocalPlan(plan) {
+  try {
+    if (!plan || typeof plan !== "object" || Array.isArray(plan) || !Array.isArray(plan.ops)) {
+      const message = "计划包格式无效：需要包含 ops 数组的 figma-plan/1.0 对象";
+      figma.ui.postMessage(_localPlanResultError(message));
+      return { ok: false, error: message };
+    }
+    if (plan.schema && String(plan.schema) !== "figma-plan/1.0") {
+      const message = `不支持的 schema：${plan.schema}（需要 figma-plan/1.0）`;
+      figma.ui.postMessage(_localPlanResultError(message));
+      return { ok: false, error: message };
+    }
+    if (!plan.ops.length) {
+      const message = "计划包不含任何节点（ops 为空）";
+      figma.ui.postMessage(_localPlanResultError(message));
+      return { ok: false, error: message };
+    }
+    const assets = _normalizePlanAssets(plan);
+    if (assets.length) await uploadImageAssets({ assets });
+    const fonts = Array.isArray(plan.fonts) ? plan.fonts : [];
+    let fontReport = { loadedCount: 0, cachedCount: 0, fallbacks: [], elapsedMs: 0 };
+    if (fonts.length) {
+      const reported = await preloadFonts({ fonts });
+      if (reported && typeof reported === "object") fontReport = reported;
+    }
+    const runId = `local-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
+    const text = JSON.stringify({ ops: plan.ops });
+    const chunks = _splitPlanTextByBytes(text, PLAN_CHUNK_LIMIT_BYTES);
+    chunks.forEach((data, index) => {
+      planChunk({ runId, chunkIndex: index, totalChunks: chunks.length, data });
+    });
+    const result = (await materializePlan({ runId })) || {};
+    const summary = {
+      runId,
+      designName: String(plan.design_name || plan.name || ""),
+      nodeCount: Number(result.nodeCount || 0),
+      typeCounts: result.typeCounts || {},
+      emptyTextCount: Number(result.emptyTextCount || 0),
+      zeroWidthNonEmptyTextCount: Number(result.zeroWidthNonEmptyTextCount || 0),
+      zeroWidthTextCount: Number(result.zeroWidthTextCount || 0),
+      silentInterFallbackCount: Number(result.silentInterFallbackCount || 0),
+      elapsedMs: Number(result.elapsedMs || 0),
+      chunks: chunks.length,
+      images: assets.length,
+      fonts: fonts.length,
+      fontsLoaded: Number(fontReport.loadedCount || 0),
+      fontFallbacks: Array.isArray(fontReport.fallbacks) ? fontReport.fallbacks : [],
+      bridgeBuild: BRIDGE_BUILD,
+    };
+    figma.ui.postMessage({
+      type: "local-plan-result",
+      ok: true,
+      bridgeBuild: BRIDGE_BUILD,
+      result: summary,
+    });
+    return { ok: true, result: summary };
+  } catch (err) {
+    const message = String((err && err.message) || err || "本地导入失败");
+    figma.ui.postMessage(_localPlanResultError(message));
+    return { ok: false, error: message };
+  }
 }
 
 function toBase64(bytes) {

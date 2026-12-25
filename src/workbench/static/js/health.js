@@ -42,11 +42,29 @@ export function createHealthController({ onUpdate } = {}) {
     const omni = services.omniparser || {};
     const llm = services.llm_key || {};
     const local = Boolean(health.client_is_local);
+    const headless = health.figma_headless === true || health.figma_emitter === 'plan';
 
     const bridgeOk = Boolean(bridge.ok);
     const bridgeSub = bridgeOk
       ? `在线 · ${bridge.plugin_connected === true ? '插件已连接' : bridge.plugin_connected === false ? '插件未连接' : '插件连接态未知'}`
       : '离线 · :8765 不可达';
+    const figmaItem = headless
+      ? itemHtml({
+          id: 'pill-figma',
+          dotClass: '',
+          label: 'Figma 无头',
+          title: 'Figma 无头交付：figma_plan.json 导入包 + prototype.svg 零插件兜底（插件可选，旧 Bridge :8765 为高级选项）',
+          startName: '',
+          starting,
+        })
+      : itemHtml({
+          id: 'pill-figma',
+          dotClass: bridgeOk ? 'ok' : '',
+          label: 'Bridge :8765',
+          title: `Figma Bridge · ${bridgeSub}（${bridge.url || 'ws://127.0.0.1:8765'}）`,
+          startName: local && !bridgeOk ? 'figma_bridge' : '',
+          starting,
+        });
     const omniOk = Boolean(omni.ok);
     const omniReady = omniOk && Boolean(omni.model_loaded);
     const omniSub = omniOk ? (omniReady ? '就绪 · 模型已加载' : '运行中 · 模型加载中') : '离线 · :8000 不可达';
@@ -54,14 +72,7 @@ export function createHealthController({ onUpdate } = {}) {
     const llmSub = llmReady ? 'LLM Key 已配置' : 'LLM Key 未配置 · hybrid 不可用';
 
     bar.innerHTML = [
-      itemHtml({
-        id: 'pill-figma',
-        dotClass: bridgeOk ? 'ok' : '',
-        label: 'Bridge :8765',
-        title: `Figma Bridge · ${bridgeSub}（${bridge.url || 'ws://127.0.0.1:8765'}）`,
-        startName: local && !bridgeOk ? 'figma_bridge' : '',
-        starting,
-      }),
+      figmaItem,
       itemHtml({
         id: 'pill-omniparser',
         dotClass: omniReady ? 'ok' : omniOk ? 'warn' : '',

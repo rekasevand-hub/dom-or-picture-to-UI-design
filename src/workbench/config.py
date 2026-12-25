@@ -117,6 +117,10 @@ class WorkbenchConfig:
     allow_remote_service_control: bool = False
     figma_bridge_host: str = "127.0.0.1"
     figma_bridge_port: int = 8765
+    # v3.1.0 无头交付：默认 plan（落盘 figma_plan.json + prototype.svg，不连 :8765）；
+    # 显式设 WORKBENCH_FIGMA_EMITTER=legacy/auto/batch/ws 可回退旧直连桥模式。
+    figma_emitter: str = "plan"
+    plugin_download_url: str | None = None
     omniparser_url: str = "http://127.0.0.1:8000"
     sse_poll_seconds: float = 0.15
     sse_heartbeat_seconds: float = 15.0
@@ -147,6 +151,8 @@ class WorkbenchConfig:
             figma_bridge_port=max(
                 1, _env_int("WORKBENCH_FIGMA_BRIDGE_PORT", 8765)
             ),
+            figma_emitter=(os.getenv("WORKBENCH_FIGMA_EMITTER", "plan").strip().lower() or "plan"),
+            plugin_download_url=(os.getenv("WORKBENCH_PLUGIN_DOWNLOAD_URL", "").strip() or None),
             omniparser_url=(
                 os.getenv("WORKBENCH_OMNIPARSER_URL", "http://127.0.0.1:8000").rstrip("/")
                 or "http://127.0.0.1:8000"
@@ -163,6 +169,14 @@ class WorkbenchConfig:
             self.access_token = None
         if not self.omniparser_url.startswith(("http://", "https://")):
             self.omniparser_url = "http://127.0.0.1:8000"
+        emitter = str(self.figma_emitter or "plan").strip().lower() or "plan"
+        if emitter == "ws":
+            emitter = "legacy"
+        if emitter not in {"plan", "auto", "batch", "legacy"}:
+            emitter = "plan"
+        self.figma_emitter = emitter
+        url = str(self.plugin_download_url or "").strip()
+        self.plugin_download_url = url if url.startswith(("http://", "https://")) else None
 
     # ── 目录布局 ──────────────────────────────────────────────────────────
     @property
@@ -205,6 +219,14 @@ class WorkbenchConfig:
     @property
     def figma_bridge_url(self) -> str:
         return f"ws://{self.figma_bridge_host}:{self.figma_bridge_port}"
+
+    @property
+    def figma_headless(self) -> bool:
+        return self.figma_emitter == "plan"
+
+    @property
+    def plugin_download_source(self) -> str:
+        return "cos" if self.plugin_download_url else "local"
 
     def advertised_urls(self) -> list[str]:
         """启动横幅 / health 里展示的可访问地址。"""

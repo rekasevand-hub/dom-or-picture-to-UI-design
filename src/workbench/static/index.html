@@ -64,6 +64,7 @@
         <span class="queue-inline" id="queue-pill" title="单车道 FIFO 队列">
           <span class="dot" id="queue-dot"></span><span id="queue-text">队列 —</span>
         </span>
+        <button type="button" id="plugin-guide-btn" class="btn-text" title="获取 Figma 本地插件与导入指南">Figma 插件</button>
         <button type="button" id="health-refresh" class="icon-btn" title="刷新服务与队列状态" aria-label="刷新服务与队列状态">
           <svg class="icon"><use href="#i-refresh"></use></svg>
         </button>
@@ -142,9 +143,9 @@
                 </select>
               </label>
 
-              <div class="inline-note warn hidden" id="figma-warning" role="status">
-                <span class="dot dot-warn"></span>
-                <span title="可通知宿主机同事在顶部状态条点「启动」拉起 Figma Bridge">Figma Bridge 离线 · 可切换 Axure / SVG</span>
+              <div class="inline-note hidden" id="figma-warning" role="status">
+                <span class="dot"></span>
+                <span title="Figma 无头交付：计划包由本地 Figma 插件导入，SVG 可零插件直接拖入 Figma">输出 .figma-plan.json 导入包（配插件高保真）+ prototype.svg（零插件兜底）</span>
               </div>
             </div>
 
@@ -166,9 +167,9 @@
                 </select>
               </label>
 
-              <div class="inline-note warn hidden" id="page-figma-warning" role="status">
-                <span class="dot dot-warn"></span>
-                <span title="可通知宿主机同事在顶部状态条点「启动」拉起 Figma Bridge">Figma Bridge 离线 · 可切换 Axure / SVG</span>
+              <div class="inline-note hidden" id="page-figma-warning" role="status">
+                <span class="dot"></span>
+                <span title="Figma 无头交付：计划包由本地 Figma 插件导入，SVG 可零插件直接拖入 Figma">输出 .figma-plan.json 导入包（配插件高保真）+ prototype.svg（零插件兜底）</span>
               </div>
 
               <div class="inline-note">
@@ -350,6 +351,23 @@
         <div class="auth-error hidden" id="auth-error" role="alert"></div>
         <button type="submit" id="auth-login-btn" class="btn btn-primary btn-block">进入工作台</button>
       </form>
+    </div>
+  </div>
+
+  <div id="plugin-modal" class="plugin-modal hidden" role="dialog" aria-modal="true" aria-labelledby="plugin-modal-title">
+    <div class="plugin-card">
+      <div class="plugin-head">
+        <div class="plugin-head-title">
+          <svg class="icon"><use href="#i-package"></use></svg>
+          <h2 id="plugin-modal-title">Figma 本地插件 · 导入指南</h2>
+        </div>
+        <button type="button" id="plugin-modal-close" class="fb-close" aria-label="关闭 Figma 插件引导">
+          <svg class="icon"><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <div class="plugin-body" id="plugin-modal-body">
+        <div class="pm-loading">正在获取插件包信息…</div>
+      </div>
     </div>
   </div>
 
